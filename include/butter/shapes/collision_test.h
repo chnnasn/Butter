@@ -863,21 +863,45 @@ inline bool mesh_triangle(const MeshCollider& mesh, const math::Transform& trans
     return (b - a).cross(c - a).length_squared() > 1.0e-14f;
 }
 
+inline math::AABB transform_aabb_to_local(const math::AABB& world_box,
+                                          const math::Transform& target_world) {
+    if (world_box.is_empty()) return math::AABB::empty();
+    const math::Quat inv_rot = target_world.rotation.conjugate();
+    const math::Vec3 local_center = inv_rot.rotate(world_box.center() - target_world.position);
+    const math::Vec3 h = world_box.half_extents();
+    const math::Mat3 r = inv_rot.to_mat3();
+    const math::Vec3 local_h{
+        std::abs(r.m[0][0]) * h.x + std::abs(r.m[0][1]) * h.y + std::abs(r.m[0][2]) * h.z,
+        std::abs(r.m[1][0]) * h.x + std::abs(r.m[1][1]) * h.y + std::abs(r.m[1][2]) * h.z,
+        std::abs(r.m[2][0]) * h.x + std::abs(r.m[2][1]) * h.y + std::abs(r.m[2][2]) * h.z,
+    };
+    return {local_center - local_h, local_center + local_h};
+}
+
 inline bool test_sphere_mesh(const SphereCollider& sphere,
                              const math::Transform& sphere_transform,
                              const MeshCollider& mesh,
                              const math::Transform& mesh_transform,
                              ContactInfo& contact) {
     const math::Vec3 centre = collider_center(sphere, sphere_transform);
+    const math::Transform mesh_world = mesh_transform * mesh.offset;
+    const math::Vec3 local_centre = mesh_world.world_to_local(centre);
+    const float query_r = sphere.radius() + 1.0e-5f;
+    const math::AABB local_query{
+        local_centre - math::Vec3{query_r, query_r, query_r},
+        local_centre + math::Vec3{query_r, query_r, query_r},
+    };
     float best_distance_squared = std::numeric_limits<float>::infinity();
     math::Vec3 best_normal{0, 1, 0};
-    for (const auto& triangle : mesh.triangles()) {
+    const auto& triangles = mesh.triangles();
+    mesh.query_local_aabb(local_query, [&](std::uint32_t tri_index) {
+        const auto& triangle = triangles[tri_index];
         math::Vec3 a, b, c;
-        if (!mesh_triangle(mesh, mesh_transform, triangle, a, b, c)) continue;
+        if (!mesh_triangle(mesh, mesh_transform, triangle, a, b, c)) return;
         const math::Vec3 point = closest_point_on_triangle(centre, a, b, c);
         const math::Vec3 delta = point - centre;
         const float distance_squared = delta.length_squared();
-        if (distance_squared >= best_distance_squared) continue;
+        if (distance_squared >= best_distance_squared) return;
         best_distance_squared = distance_squared;
         const math::Vec3 face_normal = (b - a).cross(c - a).normalized();
         best_normal = distance_squared > 1.0e-12f
@@ -891,7 +915,7 @@ inline bool test_sphere_mesh(const SphereCollider& sphere,
             best_normal.dot(((a + b + c) / 3.0f) - centre) < 0.0f) {
             best_normal = -best_normal;
         }
-    }
+    });
     if (best_distance_squared == std::numeric_limits<float>::infinity() ||
         best_distance_squared > sphere.radius() * sphere.radius()) return false;
     const float distance = std::sqrt(std::max(0.0f, best_distance_squared));
@@ -909,14 +933,24 @@ inline bool test_capsule_mesh(const CapsuleCollider& capsule,
                               ContactInfo& contact) {
     math::Vec3 segment_a, segment_b;
     segment_endpoints(capsule, capsule_transform, segment_a, segment_b);
+    const math::Transform mesh_world = mesh_transform * mesh.offset;
+    const math::Vec3 local_a = mesh_world.world_to_local(segment_a);
+    const math::Vec3 local_b = mesh_world.world_to_local(segment_b);
+    const float query_r = capsule.radius() + 1.0e-5f;
+    const math::AABB local_query{
+        local_a.component_min(local_b) - math::Vec3{query_r, query_r, query_r},
+        local_a.component_max(local_b) + math::Vec3{query_r, query_r, query_r},
+    };
     float best_distance_squared = std::numeric_limits<float>::infinity();
     math::Vec3 best_segment{};
     math::Vec3 best_triangle{};
     math::Vec3 best_face_normal{0, 1, 0};
     math::Vec3 best_face_center{};
-    for (const auto& triangle : mesh.triangles()) {
+    const auto& triangles = mesh.triangles();
+    mesh.query_local_aabb(local_query, [&](std::uint32_t tri_index) {
+        const auto& triangle = triangles[tri_index];
         math::Vec3 a, b, c;
-        if (!mesh_triangle(mesh, mesh_transform, triangle, a, b, c)) continue;
+        if (!mesh_triangle(mesh, mesh_transform, triangle, a, b, c)) return;
         const math::Vec3 plane_normal = (b - a).cross(c - a);
         const float plane_length_squared = plane_normal.length_squared();
         const math::Vec3 face_normal = plane_length_squared > 1.0e-12f
@@ -992,8 +1026,7 @@ inline bool test_capsule_mesh(const CapsuleCollider& capsule,
                                            segment_point, edge_point);
             consider(segment_point, edge_point);
         }
-
-    }
+    });
     if (best_distance_squared == std::numeric_limits<float>::infinity() ||
         best_distance_squared > capsule.radius() * capsule.radius()) return false;
     const float distance = std::sqrt(std::max(0.0f, best_distance_squared));
@@ -1019,14 +1052,25 @@ inline bool test_box_mesh(const BoxCollider& box,
     const math::Quat box_rotation = collider_rotation(box, box_transform);
     const math::Quat inverse_rotation = box_rotation.conjugate();
     const math::Vec3 h = box.half_extents();
+    const math::Transform mesh_world = mesh_transform * mesh.offset;
+    const math::Vec3 local_box_center = mesh_world.world_to_local(box_center);
+    const math::Mat3 rel_rot = (mesh_world.rotation.conjugate() * box_rotation).to_mat3();
+    const math::Vec3 local_h{
+        std::abs(rel_rot.m[0][0]) * h.x + std::abs(rel_rot.m[0][1]) * h.y + std::abs(rel_rot.m[0][2]) * h.z + 1.0e-5f,
+        std::abs(rel_rot.m[1][0]) * h.x + std::abs(rel_rot.m[1][1]) * h.y + std::abs(rel_rot.m[1][2]) * h.z + 1.0e-5f,
+        std::abs(rel_rot.m[2][0]) * h.x + std::abs(rel_rot.m[2][1]) * h.y + std::abs(rel_rot.m[2][2]) * h.z + 1.0e-5f,
+    };
+    const math::AABB local_query{local_box_center - local_h, local_box_center + local_h};
     float best_overlap = std::numeric_limits<float>::infinity();
     math::Vec3 best_normal_local{0, 1, 0};
     math::Vec3 best_triangle_center{};
     bool hit = false;
 
-    for (const auto& triangle : mesh.triangles()) {
+    const auto& triangles = mesh.triangles();
+    mesh.query_local_aabb(local_query, [&](std::uint32_t tri_index) {
+        const auto& triangle = triangles[tri_index];
         math::Vec3 wa, wb, wc;
-        if (!mesh_triangle(mesh, mesh_transform, triangle, wa, wb, wc)) continue;
+        if (!mesh_triangle(mesh, mesh_transform, triangle, wa, wb, wc)) return;
         const math::Vec3 a = inverse_rotation.rotate(wa - box_center);
         const math::Vec3 b = inverse_rotation.rotate(wb - box_center);
         const math::Vec3 c = inverse_rotation.rotate(wc - box_center);
@@ -1084,14 +1128,14 @@ inline bool test_box_mesh(const BoxCollider& box,
                 triangle_axis = axis;
             }
         }
-        if (separated || triangle_overlap >= best_overlap) continue;
+        if (separated || triangle_overlap >= best_overlap) return;
         const math::Vec3 centre = (a + b + c) / 3.0f;
         if (centre.dot(triangle_axis) < 0.0f) triangle_axis = -triangle_axis;
         best_overlap = triangle_overlap;
         best_normal_local = triangle_axis;
         best_triangle_center = (wa + wb + wc) / 3.0f;
         hit = true;
-    }
+    });
     if (!hit) return false;
     const math::Vec3 normal = box_rotation.rotate(best_normal_local).normalized();
     const float box_radius = h.x * std::abs(best_normal_local.x) +
@@ -1178,16 +1222,34 @@ inline bool test_triangle_triangle(const math::Vec3& a0, const math::Vec3& a1,
 inline bool test_mesh_mesh(const MeshCollider& a, const math::Transform& ta,
                            const MeshCollider& b, const math::Transform& tb,
                            ContactInfo& contact) {
-    for (const auto& triangle_a : a.triangles()) {
+    const math::Transform world_a = ta * a.offset;
+    const math::Transform world_b = tb * b.offset;
+    const math::AABB b_world_bounds = b.compute_aabb(tb);
+    if (b_world_bounds.is_empty()) return false;
+    const math::AABB b_in_a = transform_aabb_to_local(b_world_bounds, world_a).expanded(1.0e-5f);
+    const auto& tris_a = a.triangles();
+    const auto& tris_b = b.triangles();
+    bool hit = false;
+    a.query_local_aabb(b_in_a, [&](std::uint32_t ia) -> bool {
         math::Vec3 a0, a1, a2;
-        if (!mesh_triangle(a, ta, triangle_a, a0, a1, a2)) continue;
-        for (const auto& triangle_b : b.triangles()) {
+        if (!mesh_triangle(a, ta, tris_a[ia], a0, a1, a2)) return true;
+        math::AABB tri_in_b;
+        tri_in_b.encapsulate(world_b.world_to_local(a0));
+        tri_in_b.encapsulate(world_b.world_to_local(a1));
+        tri_in_b.encapsulate(world_b.world_to_local(a2));
+        tri_in_b = tri_in_b.expanded(1.0e-5f);
+        b.query_local_aabb(tri_in_b, [&](std::uint32_t ib) -> bool {
             math::Vec3 b0, b1, b2;
-            if (!mesh_triangle(b, tb, triangle_b, b0, b1, b2)) continue;
-            if (test_triangle_triangle(a0, a1, a2, b0, b1, b2, contact)) return true;
-        }
-    }
-    return false;
+            if (!mesh_triangle(b, tb, tris_b[ib], b0, b1, b2)) return true;
+            if (test_triangle_triangle(a0, a1, a2, b0, b1, b2, contact)) {
+                hit = true;
+                return false;
+            }
+            return true;
+        });
+        return !hit;
+    });
+    return hit;
 }
 
 inline bool test_convex_mesh(const Collider& convex,
@@ -1195,9 +1257,15 @@ inline bool test_convex_mesh(const Collider& convex,
                              const MeshCollider& mesh,
                              const math::Transform& mesh_transform,
                              ContactInfo& contact) {
-    for (const auto& triangle : mesh.triangles()) {
+    const math::AABB convex_world = convex.compute_aabb(convex_transform);
+    if (convex_world.is_empty()) return false;
+    const math::Transform mesh_world = mesh_transform * mesh.offset;
+    const math::AABB local_query = transform_aabb_to_local(convex_world, mesh_world).expanded(1.0e-5f);
+    const auto& triangles = mesh.triangles();
+    bool hit = false;
+    mesh.query_local_aabb(local_query, [&](std::uint32_t tri_index) -> bool {
         math::Vec3 a, b, c;
-        if (!mesh_triangle(mesh, mesh_transform, triangle, a, b, c)) continue;
+        if (!mesh_triangle(mesh, mesh_transform, triangles[tri_index], a, b, c)) return true;
         // A triangle is itself a convex support shape. GJK handles the
         // convex-vs-triangle case without reducing the mesh to its AABB.
         // Keep the triangle in a local frame and carry its world-space
@@ -1207,9 +1275,13 @@ inline bool test_convex_mesh(const Collider& convex,
         const math::Vec3 centre = (a + b + c) / 3.0f;
         ConvexCollider triangle_shape({a - centre, b - centre, c - centre});
         if (test_convex_pair(convex, convex_transform, triangle_shape,
-                             math::Transform{centre}, contact)) return true;
-    }
-    return false;
+                             math::Transform{centre}, contact)) {
+            hit = true;
+            return false;
+        }
+        return true;
+    });
+    return hit;
 }
 
 inline void obb_axes(const math::Quat& rotation, math::Vec3 axes[3]) {

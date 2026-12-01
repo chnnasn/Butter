@@ -8,7 +8,6 @@
 #include <memory>
 #include <optional>
 #include <ranges>
-#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -18,6 +17,7 @@
 #include "butter/constraints/joint.h"
 #include "butter/constraints/spring.h"
 #include "butter/core/body_builder.h"
+#include "butter/core/broadphase3d.h"
 #include "butter/query/overlap.h"
 #include "butter/query/raycast.h"
 #include "butter/shapes/collision_test.h"
@@ -271,17 +271,18 @@ public:
         RaycastHit best;
         best.distance = max_distance;
 
-        for (auto& body_ptr : bodies_) {
-            Body* body = body_ptr.get();
-            if (body->is_destroyed()) continue;
-            if (dynamic_only && !body->is_dynamic()) continue;
-            if (std::find(ignore_list.begin(), ignore_list.end(), body) != ignore_list.end()) continue;
-
+        auto test_body = [&](Body* body) {
+            if (!body || body->is_destroyed()) return;
+            if (dynamic_only && !body->is_dynamic()) return;
+            if (!ignore_list.empty() &&
+                std::find(ignore_list.begin(), ignore_list.end(), body) != ignore_list.end()) {
+                return;
+            }
             const math::Transform transform{body->position, body->rotation};
             for (const auto& collider : body->colliders()) {
                 float t = 0;
                 math::Vec3 normal;
-                bool hit = ray_cast_shape(*collider, transform, origin, dir, max_distance, t, normal);
+                const bool hit = ray_cast_shape(*collider, transform, origin, dir, best.distance, t, normal);
                 if (hit && t < best.distance) {
                     best.body = body;
                     best.distance = t;
@@ -290,6 +291,22 @@ public:
                     best.hit = true;
                 }
             }
+        };
+
+        if (config.enable_broadphase) {
+            sync_broadphase();
+            broadphase_tree_.raycast_clipped(origin, dir, best.distance,
+                [&](std::uint32_t payload, float /*entry*/) -> float {
+                    if (payload < bodies_.size()) test_body(bodies_[payload].get());
+                    return best.distance;
+                });
+            for (const int idx : broadphase_nonfinite_) {
+                if (idx >= 0 && static_cast<std::size_t>(idx) < bodies_.size()) {
+                    test_body(bodies_[static_cast<std::size_t>(idx)].get());
+                }
+            }
+        } else {
+            for (auto& body_ptr : bodies_) test_body(body_ptr.get());
         }
 
         if (!best.hit) return std::nullopt;
@@ -304,12 +321,13 @@ public:
         std::vector<RaycastHit> hits;
         const math::Vec3 dir = direction.normalized();
 
-        for (auto& body_ptr : bodies_) {
-            Body* body = body_ptr.get();
-            if (body->is_destroyed()) continue;
-            if (dynamic_only && !body->is_dynamic()) continue;
-            if (std::find(ignore_list.begin(), ignore_list.end(), body) != ignore_list.end()) continue;
-
+        auto test_body = [&](Body* body) {
+            if (!body || body->is_destroyed()) return;
+            if (dynamic_only && !body->is_dynamic()) return;
+            if (!ignore_list.empty() &&
+                std::find(ignore_list.begin(), ignore_list.end(), body) != ignore_list.end()) {
+                return;
+            }
             const math::Transform transform{body->position, body->rotation};
             for (const auto& collider : body->colliders()) {
                 float t = 0;
@@ -324,6 +342,22 @@ public:
                     hits.push_back(hit);
                 }
             }
+        };
+
+        if (config.enable_broadphase) {
+            sync_broadphase();
+            broadphase_tree_.raycast_clipped(origin, dir, max_distance,
+                [&](std::uint32_t payload, float /*entry*/) -> float {
+                    if (payload < bodies_.size()) test_body(bodies_[payload].get());
+                    return max_distance;
+                });
+            for (const int idx : broadphase_nonfinite_) {
+                if (idx >= 0 && static_cast<std::size_t>(idx) < bodies_.size()) {
+                    test_body(bodies_[static_cast<std::size_t>(idx)].get());
+                }
+            }
+        } else {
+            for (auto& body_ptr : bodies_) test_body(body_ptr.get());
         }
 
         std::sort(hits.begin(), hits.end(), [](const RaycastHit& a, const RaycastHit& b) {
@@ -412,33 +446,6 @@ public:
     const std::vector<std::unique_ptr<Joint>>& joints() const { return joints_; }
 
 private:
-    struct BroadphaseCell {
-        int x{0};
-        int y{0};
-        int z{0};
-
-        bool operator==(const BroadphaseCell& other) const {
-            return x == other.x && y == other.y && z == other.z;
-        }
-    };
-
-    struct BroadphaseCellHash {
-        std::size_t operator()(const BroadphaseCell& cell) const noexcept {
-            // SplitMix-style integer mixing gives a good distribution for
-            // both positive and negative grid coordinates.
-            const auto mix = [](std::uint64_t value) {
-                value += 0x9e3779b97f4a7c15ull;
-                value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ull;
-                value = (value ^ (value >> 27)) * 0x94d049bb133111ebull;
-                return value ^ (value >> 31);
-            };
-            const std::uint64_t x = static_cast<std::uint32_t>(cell.x);
-            const std::uint64_t y = static_cast<std::uint32_t>(cell.y);
-            const std::uint64_t z = static_cast<std::uint32_t>(cell.z);
-            return static_cast<std::size_t>(mix(x) ^ (mix(y) << 1) ^ (mix(z) >> 1));
-        }
-    };
-
     struct ContactPair {
         Body* a{nullptr};
         Body* b{nullptr};
@@ -475,13 +482,20 @@ private:
     std::vector<std::unique_ptr<Body>> bodies_;
     std::vector<std::unique_ptr<Joint>> joints_;
     std::vector<ContactPair> contacts_;
-    // The broad-phase is intentionally stored as body indices instead of
-    // Body* values.  Indices remain stable for the duration of a step, while
-    // cleanup only erases bodies after the step has finished.
-    std::unordered_map<BroadphaseCell, std::vector<int>, BroadphaseCellHash>
-        broadphase_cells_;
-    std::vector<int> broadphase_large_bodies_;
+    // Persistent 3D dynamic AABB tree and symmetric neighbour lists, indexed
+    // by body slot. Unchanged static/sleeping bodies cost O(1) per step.
+    detail::DynamicTree3D broadphase_tree_;
+    std::vector<std::uint32_t> broadphase_proxies_;
+    std::vector<const Body*> broadphase_body_ptrs_;
+    std::vector<math::Vec3> broadphase_sync_pos_;
+    std::vector<math::Quat> broadphase_sync_rot_;
+    std::vector<std::size_t> broadphase_sync_collider_count_;
+    std::vector<std::vector<int>> broadphase_neighbors_;
+    std::vector<int> broadphase_nonfinite_;
     std::vector<math::AABB> broadphase_bounds_;
+    std::vector<std::pair<int, int>> broadphase_candidates_scratch_;
+    bool broadphase_dirty_{true};
+    float broadphase_synced_margin_{-1.0f};
     std::size_t broadphase_candidate_count_{0};
     // Contacts are rebuilt every frame (and repeatedly during PBD
     // projection), so trigger events must be compared with the prior fixed
@@ -529,6 +543,19 @@ private:
                 return detail::ray_capsule(origin, direction, center, rotation,
                                            capsule.half_height(), capsule.radius(),
                                            max_distance, out_t, out_normal);
+            }
+            case Collider::Type::Mesh: {
+                const auto& mesh = static_cast<const MeshCollider&>(collider);
+                const math::Transform world = transform * mesh.offset;
+                const math::Quat inv_rot = world.rotation.conjugate();
+                const math::Vec3 local_origin = inv_rot.rotate(origin - world.position);
+                const math::Vec3 local_dir = inv_rot.rotate(direction);
+                math::Vec3 local_normal{};
+                if (!mesh.raycast_local(local_origin, local_dir, max_distance, out_t, local_normal)) {
+                    return false;
+                }
+                out_normal = world.rotation.rotate(local_normal).normalized();
+                return true;
             }
             default: {
                 // Convex/mesh fallback: test against the world-space AABB.
@@ -581,7 +608,7 @@ private:
             }
 
             body.velocity += body.force_accumulator_ * (body.inverse_mass() * dt);
-            body.angular_velocity += body.torque_accumulator_ * dt;
+            body.angular_velocity += (body.world_inverse_inertia_tensor() * body.torque_accumulator_) * dt;
 
             if (body.linear_damping > 0.0f) {
                 body.velocity *= 1.0f / (1.0f + body.linear_damping * dt);
@@ -618,25 +645,6 @@ private:
         }
     }
 
-    static int broadphase_cell_coordinate(float value, float cell_size) {
-        const double coordinate = std::floor(static_cast<double>(value) /
-                                              static_cast<double>(cell_size));
-        // Avoid implementation-defined float-to-int overflow for malformed
-        // user transforms. Such a body is handled as a large proxy instead.
-        constexpr double min_int = static_cast<double>(std::numeric_limits<int>::min());
-        constexpr double max_int = static_cast<double>(std::numeric_limits<int>::max());
-        if (!std::isfinite(coordinate) || coordinate < min_int || coordinate > max_int) {
-            return 0;
-        }
-        return static_cast<int>(coordinate);
-    }
-
-    static std::uint64_t broadphase_pair_key(int a, int b) {
-        if (a > b) std::swap(a, b);
-        return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(a)) << 32) |
-               static_cast<std::uint32_t>(b);
-    }
-
     static bool body_has_trigger(const Body& body) {
         for (const auto& collider : body.colliders()) {
             if (collider && collider->material.is_trigger) return true;
@@ -651,129 +659,219 @@ private:
         return false;
     }
 
+    static bool same_quat(const math::Quat& a, const math::Quat& b) {
+        return a.w == b.w && a.x == b.x && a.y == b.y && a.z == b.z;
+    }
+
+    static void insert_sorted_int(std::vector<int>& list, int value) {
+        auto it = std::lower_bound(list.begin(), list.end(), value);
+        if (it == list.end() || *it != value) list.insert(it, value);
+    }
+
+    static void erase_sorted_int(std::vector<int>& list, int value) {
+        auto it = std::lower_bound(list.begin(), list.end(), value);
+        if (it != list.end() && *it == value) list.erase(it);
+    }
+
+    static math::AABB compute_body_bounds(const Body& body) {
+        const math::Transform transform{body.position, body.rotation};
+        math::AABB bounds;
+        for (const auto& collider : body.colliders()) {
+            if (collider) bounds.encapsulate(collider->compute_aabb(transform));
+        }
+        return bounds;
+    }
+
+    float broadphase_margin() const {
+        return std::isfinite(config.broadphase_fat_margin)
+                   ? std::max(config.broadphase_fat_margin, 0.0f)
+                   : 0.0f;
+    }
+
+    void detach_broadphase_neighbors(int index) {
+        if (index < 0 || static_cast<std::size_t>(index) >= broadphase_neighbors_.size()) return;
+        for (const int other : broadphase_neighbors_[static_cast<std::size_t>(index)]) {
+            if (other >= 0 && static_cast<std::size_t>(other) < broadphase_neighbors_.size()) {
+                erase_sorted_int(broadphase_neighbors_[static_cast<std::size_t>(other)], index);
+            }
+        }
+        broadphase_neighbors_[static_cast<std::size_t>(index)].clear();
+    }
+
+    void refresh_broadphase_neighbors(int index, float margin) {
+        detach_broadphase_neighbors(index);
+        const std::uint32_t proxy = broadphase_proxies_[static_cast<std::size_t>(index)];
+        if (proxy == detail::DynamicTree3D::null_node) return;
+        const math::AABB& tight = broadphase_bounds_[static_cast<std::size_t>(index)];
+        if (!detail::aabb_is_finite(tight)) return;
+        broadphase_tree_.query(tight, margin, [&](std::uint32_t payload) {
+            const int other = static_cast<int>(payload);
+            if (other == index || other < 0 ||
+                static_cast<std::size_t>(other) >= broadphase_neighbors_.size()) {
+                return;
+            }
+            insert_sorted_int(broadphase_neighbors_[static_cast<std::size_t>(index)], other);
+            insert_sorted_int(broadphase_neighbors_[static_cast<std::size_t>(other)], index);
+        });
+    }
+
     void rebuild_broadphase() {
-        broadphase_cells_.clear();
-        broadphase_large_bodies_.clear();
+        broadphase_tree_.reset();
+        broadphase_nonfinite_.clear();
+        const std::size_t count = bodies_.size();
+        broadphase_proxies_.assign(count, detail::DynamicTree3D::null_node);
+        broadphase_body_ptrs_.resize(count);
+        broadphase_sync_pos_.resize(count);
+        broadphase_sync_rot_.resize(count);
+        broadphase_sync_collider_count_.resize(count);
+        broadphase_bounds_.assign(count, math::AABB{});
+        broadphase_neighbors_.assign(count, {});
 
-        const int count = static_cast<int>(bodies_.size());
-        broadphase_bounds_.assign(static_cast<std::size_t>(count), math::AABB{});
+        const float margin = broadphase_margin();
+        broadphase_synced_margin_ = margin;
+        broadphase_dirty_ = false;
 
-        const float configured_cell_size = config.broadphase_cell_size;
-        const float cell_size = std::isfinite(configured_cell_size) &&
-                                        configured_cell_size > 1.0e-4f
-                                    ? configured_cell_size
-                                    : 2.0f;
-        const float margin = std::isfinite(config.broadphase_fat_margin)
-                                 ? std::max(config.broadphase_fat_margin, 0.0f)
-                                 : 0.0f;
-        const int configured_limit = config.broadphase_max_cells_per_body;
-        const std::int64_t max_cells = configured_limit > 0
-                                           ? configured_limit
-                                           : 1024;
-
-        for (int i = 0; i < count; ++i) {
-            Body* body = bodies_[static_cast<std::size_t>(i)].get();
-            if (!body || body->is_destroyed()) continue;
-
-            const math::Transform transform{body->position, body->rotation};
-            math::AABB bounds;
-            for (const auto& collider : body->colliders()) {
-                if (collider) bounds.encapsulate(collider->compute_aabb(transform));
+        for (std::size_t i = 0; i < count; ++i) {
+            Body* body = bodies_[i].get();
+            broadphase_body_ptrs_[i] = body;
+            if (!body || body->is_destroyed()) {
+                broadphase_sync_collider_count_[i] = 0;
+                continue;
             }
-            broadphase_bounds_[static_cast<std::size_t>(i)] = bounds;
+            broadphase_sync_pos_[i] = body->position;
+            broadphase_sync_rot_[i] = body->rotation;
+            broadphase_sync_collider_count_[i] = body->colliders().size();
+            const math::AABB bounds = compute_body_bounds(*body);
+            broadphase_bounds_[i] = bounds;
             if (bounds.is_empty()) continue;
-
-            // A non-finite public transform must not be allowed to produce a
-            // gigantic/undefined grid range. Treat it as a large proxy; the
-            // exact narrow phase can then reject it safely (or report a
-            // contact if the shape implementation supports it).
-            const bool finite_bounds = std::isfinite(bounds.min.x) &&
-                                       std::isfinite(bounds.min.y) &&
-                                       std::isfinite(bounds.min.z) &&
-                                       std::isfinite(bounds.max.x) &&
-                                       std::isfinite(bounds.max.y) &&
-                                       std::isfinite(bounds.max.z);
-            if (!finite_bounds) {
-                broadphase_large_bodies_.push_back(i);
+            if (!detail::aabb_is_finite(bounds)) {
+                broadphase_nonfinite_.push_back(static_cast<int>(i));
                 continue;
             }
+            broadphase_proxies_[i] =
+                broadphase_tree_.create_proxy(bounds, static_cast<std::uint32_t>(i), margin);
+        }
 
-            const math::AABB fat_bounds = bounds.expanded(margin);
-            const int min_x = broadphase_cell_coordinate(fat_bounds.min.x, cell_size);
-            const int min_y = broadphase_cell_coordinate(fat_bounds.min.y, cell_size);
-            const int min_z = broadphase_cell_coordinate(fat_bounds.min.z, cell_size);
-            const int max_x = broadphase_cell_coordinate(fat_bounds.max.x, cell_size);
-            const int max_y = broadphase_cell_coordinate(fat_bounds.max.y, cell_size);
-            const int max_z = broadphase_cell_coordinate(fat_bounds.max.z, cell_size);
-
-            const std::int64_t span_x = static_cast<std::int64_t>(max_x) - min_x + 1;
-            const std::int64_t span_y = static_cast<std::int64_t>(max_y) - min_y + 1;
-            const std::int64_t span_z = static_cast<std::int64_t>(max_z) - min_z + 1;
-            const bool invalid_range = span_x <= 0 || span_y <= 0 || span_z <= 0;
-            bool too_many_cells = invalid_range;
-            if (!too_many_cells) {
-                // Compare against the limit before multiplying. This avoids
-                // signed 64-bit overflow for extreme user coordinates.
-                too_many_cells = span_x > max_cells || span_y > max_cells ||
-                                 span_z > max_cells ||
-                                 span_x > max_cells / std::max<std::int64_t>(span_y, 1) ||
-                                 span_x * span_y > max_cells / std::max<std::int64_t>(span_z, 1);
-            }
-            if (too_many_cells) {
-                // Huge ground planes and malformed/infinite proxies should
-                // not explode the hash table. They are few and are tested
-                // against the ordinary candidate list below.
-                broadphase_large_bodies_.push_back(i);
-                continue;
-            }
-
-            for (std::int64_t x = min_x; x <= static_cast<std::int64_t>(max_x); ++x) {
-                for (std::int64_t y = min_y; y <= static_cast<std::int64_t>(max_y); ++y) {
-                    for (std::int64_t z = min_z; z <= static_cast<std::int64_t>(max_z); ++z) {
-                        broadphase_cells_[BroadphaseCell{static_cast<int>(x),
-                                                         static_cast<int>(y),
-                                                         static_cast<int>(z)}].push_back(i);
-                    }
-                }
-            }
+        for (std::size_t i = 0; i < count; ++i) {
+            if (broadphase_proxies_[i] == detail::DynamicTree3D::null_node) continue;
+            broadphase_tree_.query(broadphase_bounds_[i], margin, [&](std::uint32_t payload) {
+                const int other = static_cast<int>(payload);
+                if (other <= static_cast<int>(i)) return;
+                insert_sorted_int(broadphase_neighbors_[i], other);
+                insert_sorted_int(broadphase_neighbors_[static_cast<std::size_t>(other)],
+                                  static_cast<int>(i));
+            });
         }
     }
 
-    std::vector<std::pair<int, int>> broadphase_candidates() {
-        std::vector<std::pair<int, int>> candidates;
-        const int count = static_cast<int>(bodies_.size());
+    void sync_broadphase() {
+        const std::size_t count = bodies_.size();
+        const float margin = broadphase_margin();
+        if (broadphase_dirty_ || margin != broadphase_synced_margin_ ||
+            count < broadphase_body_ptrs_.size()) {
+            rebuild_broadphase();
+            return;
+        }
+        const std::size_t old_count = broadphase_body_ptrs_.size();
+        for (std::size_t i = 0; i < old_count; ++i) {
+            if (broadphase_body_ptrs_[i] != bodies_[i].get()) {
+                rebuild_broadphase();
+                return;
+            }
+        }
+        if (count > old_count) {
+            broadphase_proxies_.resize(count, detail::DynamicTree3D::null_node);
+            broadphase_body_ptrs_.resize(count, nullptr);
+            broadphase_sync_pos_.resize(count);
+            broadphase_sync_rot_.resize(count);
+            broadphase_sync_collider_count_.resize(count, 0);
+            broadphase_bounds_.resize(count, math::AABB{});
+            broadphase_neighbors_.resize(count);
+        }
 
-        // A cell can contain the same pair in many neighbouring cells. Keep a
-        // compact integer key and sort/unique once instead of allocating a
-        // hash set for every pair insertion.
-        std::vector<std::uint64_t> keys;
-        for (const auto& entry : broadphase_cells_) {
-            const auto& occupants = entry.second;
-            for (std::size_t i = 0; i < occupants.size(); ++i) {
-                for (std::size_t j = i + 1; j < occupants.size(); ++j) {
-                    const int a = occupants[i];
-                    const int b = occupants[j];
-                    if (a != b) keys.push_back(broadphase_pair_key(a, b));
+        std::vector<int> moved_indices;
+        for (std::size_t i = 0; i < count; ++i) {
+            Body* body = bodies_[i].get();
+            const bool is_new = i >= old_count;
+            broadphase_body_ptrs_[i] = body;
+            if (!body || body->is_destroyed()) {
+                if (broadphase_proxies_[i] != detail::DynamicTree3D::null_node) {
+                    broadphase_tree_.destroy_proxy(broadphase_proxies_[i]);
+                    broadphase_proxies_[i] = detail::DynamicTree3D::null_node;
+                    detach_broadphase_neighbors(static_cast<int>(i));
+                }
+                erase_sorted_int(broadphase_nonfinite_, static_cast<int>(i));
+                broadphase_bounds_[i] = math::AABB{};
+                continue;
+            }
+            const bool changed = is_new ||
+                                 body->position != broadphase_sync_pos_[i] ||
+                                 !same_quat(body->rotation, broadphase_sync_rot_[i]) ||
+                                 body->colliders().size() != broadphase_sync_collider_count_[i];
+            if (!changed) continue;
+
+            const math::Vec3 displacement = is_new ? math::Vec3{} : (body->position - broadphase_sync_pos_[i]);
+            broadphase_sync_pos_[i] = body->position;
+            broadphase_sync_rot_[i] = body->rotation;
+            broadphase_sync_collider_count_[i] = body->colliders().size();
+
+            const math::AABB bounds = compute_body_bounds(*body);
+            broadphase_bounds_[i] = bounds;
+            if (bounds.is_empty()) {
+                if (broadphase_proxies_[i] != detail::DynamicTree3D::null_node) {
+                    broadphase_tree_.destroy_proxy(broadphase_proxies_[i]);
+                    broadphase_proxies_[i] = detail::DynamicTree3D::null_node;
+                }
+                detach_broadphase_neighbors(static_cast<int>(i));
+                erase_sorted_int(broadphase_nonfinite_, static_cast<int>(i));
+                continue;
+            }
+            if (!detail::aabb_is_finite(bounds)) {
+                if (broadphase_proxies_[i] != detail::DynamicTree3D::null_node) {
+                    broadphase_tree_.destroy_proxy(broadphase_proxies_[i]);
+                    broadphase_proxies_[i] = detail::DynamicTree3D::null_node;
+                }
+                detach_broadphase_neighbors(static_cast<int>(i));
+                insert_sorted_int(broadphase_nonfinite_, static_cast<int>(i));
+                continue;
+            }
+            erase_sorted_int(broadphase_nonfinite_, static_cast<int>(i));
+            if (broadphase_proxies_[i] == detail::DynamicTree3D::null_node) {
+                broadphase_proxies_[i] =
+                    broadphase_tree_.create_proxy(bounds, static_cast<std::uint32_t>(i), margin);
+            } else {
+                broadphase_tree_.move_proxy(broadphase_proxies_[i], bounds, displacement, margin);
+            }
+            moved_indices.push_back(static_cast<int>(i));
+        }
+
+        // Refresh neighbour lists after all proxy boxes have been updated so
+        // mutual pairs observe each other's latest bounds.
+        for (const int idx : moved_indices) {
+            refresh_broadphase_neighbors(idx, margin);
+        }
+    }
+
+    const std::vector<std::pair<int, int>>& broadphase_candidates() {
+        auto& candidates = broadphase_candidates_scratch_;
+        candidates.clear();
+        const int count = static_cast<int>(bodies_.size());
+        for (int i = 0; i < count; ++i) {
+            for (const int j : broadphase_neighbors_[static_cast<std::size_t>(i)]) {
+                if (j > i) candidates.emplace_back(i, j);
+            }
+        }
+        if (!broadphase_nonfinite_.empty()) {
+            for (const int nf : broadphase_nonfinite_) {
+                for (int other = 0; other < count; ++other) {
+                    if (nf == other) continue;
+                    const int a = std::min(nf, other);
+                    const int b = std::max(nf, other);
+                    candidates.emplace_back(a, b);
                 }
             }
-        }
-
-        // Large proxies are intentionally paired with every body. The final
-        // exact-AABB test still rejects distant pairs and the sorted key pass
-        // removes duplicates with regular grid cells.
-        for (const int large : broadphase_large_bodies_) {
-            for (int other = 0; other < count; ++other) {
-                if (large != other) keys.push_back(broadphase_pair_key(large, other));
-            }
-        }
-
-        std::sort(keys.begin(), keys.end());
-        keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
-        candidates.reserve(keys.size());
-        for (const std::uint64_t key : keys) {
-            const int a = static_cast<int>(static_cast<std::uint32_t>(key >> 32));
-            const int b = static_cast<int>(static_cast<std::uint32_t>(key & 0xFFFFFFFFu));
-            candidates.emplace_back(a, b);
+            std::sort(candidates.begin(), candidates.end());
+            candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
         }
         broadphase_candidate_count_ = candidates.size();
         return candidates;
@@ -782,82 +880,21 @@ private:
     std::vector<int> broadphase_query_indices(const math::AABB& query) {
         std::vector<int> indices;
         if (query.is_empty()) return indices;
-        rebuild_broadphase();
+        sync_broadphase();
 
-        const float configured_cell_size = config.broadphase_cell_size;
-        const float cell_size = std::isfinite(configured_cell_size) &&
-                                        configured_cell_size > 1.0e-4f
-                                    ? configured_cell_size
-                                    : 2.0f;
-        const int configured_limit = config.broadphase_max_cells_per_body;
-        const std::int64_t max_cells = configured_limit > 0
-                                           ? configured_limit
-                                           : 1024;
-        const bool finite_query = std::isfinite(query.min.x) &&
-                                  std::isfinite(query.min.y) &&
-                                  std::isfinite(query.min.z) &&
-                                  std::isfinite(query.max.x) &&
-                                  std::isfinite(query.max.y) &&
-                                  std::isfinite(query.max.z);
-
-        std::vector<std::uint64_t> unique_keys;
-        if (finite_query) {
-            const int min_x = broadphase_cell_coordinate(query.min.x, cell_size);
-            const int min_y = broadphase_cell_coordinate(query.min.y, cell_size);
-            const int min_z = broadphase_cell_coordinate(query.min.z, cell_size);
-            const int max_x = broadphase_cell_coordinate(query.max.x, cell_size);
-            const int max_y = broadphase_cell_coordinate(query.max.y, cell_size);
-            const int max_z = broadphase_cell_coordinate(query.max.z, cell_size);
-            const std::int64_t span_x = static_cast<std::int64_t>(max_x) - min_x + 1;
-            const std::int64_t span_y = static_cast<std::int64_t>(max_y) - min_y + 1;
-            const std::int64_t span_z = static_cast<std::int64_t>(max_z) - min_z + 1;
-            bool too_many_cells = span_x <= 0 || span_y <= 0 || span_z <= 0;
-            if (!too_many_cells) {
-                too_many_cells = span_x > max_cells || span_y > max_cells ||
-                                 span_z > max_cells ||
-                                 span_x > max_cells / std::max<std::int64_t>(span_y, 1) ||
-                                 span_x * span_y > max_cells / std::max<std::int64_t>(span_z, 1);
-            }
-            if (!too_many_cells) {
-                for (std::int64_t x = min_x; x <= static_cast<std::int64_t>(max_x); ++x) {
-                    for (std::int64_t y = min_y; y <= static_cast<std::int64_t>(max_y); ++y) {
-                        for (std::int64_t z = min_z; z <= static_cast<std::int64_t>(max_z); ++z) {
-                            const auto it = broadphase_cells_.find(
-                                BroadphaseCell{static_cast<int>(x), static_cast<int>(y),
-                                               static_cast<int>(z)});
-                            if (it == broadphase_cells_.end()) continue;
-                            for (const int body_index : it->second) {
-                                unique_keys.push_back(static_cast<std::uint32_t>(body_index));
-                            }
-                        }
-                    }
-                }
-            } else {
-                // A huge query (for example an unbounded editor selection)
-                // is cheaper and safer to answer by scanning all proxies.
-                unique_keys.reserve(bodies_.size());
-                for (std::size_t i = 0; i < bodies_.size(); ++i) {
-                    unique_keys.push_back(static_cast<std::uint32_t>(i));
-                }
-            }
+        if (detail::aabb_is_finite(query)) {
+            broadphase_tree_.query(query, 0.0f, [&](std::uint32_t payload) {
+                indices.push_back(static_cast<int>(payload));
+            });
+            for (const int idx : broadphase_nonfinite_) indices.push_back(idx);
         } else {
-            unique_keys.reserve(bodies_.size());
+            indices.reserve(bodies_.size());
             for (std::size_t i = 0; i < bodies_.size(); ++i) {
-                unique_keys.push_back(static_cast<std::uint32_t>(i));
+                indices.push_back(static_cast<int>(i));
             }
         }
-
-        // Large proxies are not in ordinary cells, so they always need to be
-        // considered for a query.
-        for (const int body_index : broadphase_large_bodies_) {
-            unique_keys.push_back(static_cast<std::uint32_t>(body_index));
-        }
-        std::sort(unique_keys.begin(), unique_keys.end());
-        unique_keys.erase(std::unique(unique_keys.begin(), unique_keys.end()), unique_keys.end());
-        indices.reserve(unique_keys.size());
-        for (const std::uint64_t key : unique_keys) {
-            indices.push_back(static_cast<int>(static_cast<std::uint32_t>(key)));
-        }
+        std::sort(indices.begin(), indices.end());
+        indices.erase(std::unique(indices.begin(), indices.end()), indices.end());
         return indices;
     }
 
@@ -869,20 +906,23 @@ private:
             return;
         }
 
-        std::vector<std::pair<int, int>> candidates;
+        const std::vector<std::pair<int, int>>* candidates_ptr = nullptr;
         if (config.enable_broadphase) {
-            rebuild_broadphase();
-            candidates = broadphase_candidates();
+            sync_broadphase();
+            candidates_ptr = &broadphase_candidates();
         } else {
             broadphase_candidate_count_ =
                 static_cast<std::size_t>(count) * static_cast<std::size_t>(count - 1) / 2;
-            candidates.reserve(broadphase_candidate_count_);
+            broadphase_candidates_scratch_.clear();
+            broadphase_candidates_scratch_.reserve(broadphase_candidate_count_);
             for (int i = 0; i < count; ++i) {
-                for (int j = i + 1; j < count; ++j) candidates.emplace_back(i, j);
+                for (int j = i + 1; j < count; ++j)
+                    broadphase_candidates_scratch_.emplace_back(i, j);
             }
+            candidates_ptr = &broadphase_candidates_scratch_;
         }
 
-        for (const auto& candidate : candidates) {
+        for (const auto& candidate : *candidates_ptr) {
             const int i = candidate.first;
             const int j = candidate.second;
             if (i < 0 || j < 0 || i >= count || j >= count || i == j) continue;
@@ -1090,9 +1130,11 @@ private:
                 const math::Vec3 rb = contact - b.position;
                 const math::Vec3 ra_cross_n = ra.cross(normal);
                 const math::Vec3 rb_cross_n = rb.cross(normal);
+                const math::Mat3 inv_ia = a.world_inverse_inertia_tensor();
+                const math::Mat3 inv_ib = b.world_inverse_inertia_tensor();
                 const float effective_mass = a.inverse_mass() + b.inverse_mass() +
-                    ra_cross_n.dot(a.inverse_inertia_tensor() * ra_cross_n) +
-                    rb_cross_n.dot(b.inverse_inertia_tensor() * rb_cross_n);
+                    ra_cross_n.dot(inv_ia * ra_cross_n) +
+                    rb_cross_n.dot(inv_ib * rb_cross_n);
                 if (effective_mass <= 0.0f) continue;
 
                 constexpr float slop = 0.005f;
@@ -1153,9 +1195,11 @@ private:
                 const math::Vec3 rb = contact - b.position;
                 const math::Vec3 ra_cross_n = ra.cross(normal);
                 const math::Vec3 rb_cross_n = rb.cross(normal);
+                const math::Mat3 inv_ia = a.world_inverse_inertia_tensor();
+                const math::Mat3 inv_ib = b.world_inverse_inertia_tensor();
                 const float normal_mass = a.inverse_mass() + b.inverse_mass() +
-                    ra_cross_n.dot(a.inverse_inertia_tensor() * ra_cross_n) +
-                    rb_cross_n.dot(b.inverse_inertia_tensor() * rb_cross_n);
+                    ra_cross_n.dot(inv_ia * ra_cross_n) +
+                    rb_cross_n.dot(inv_ib * rb_cross_n);
                 if (normal_mass <= 0.0f) continue;
 
                 const math::Vec3 relative =
@@ -1208,8 +1252,8 @@ private:
                 const math::Vec3 ra_cross_t = ra.cross(tangent);
                 const math::Vec3 rb_cross_t = rb.cross(tangent);
                 const float tangent_mass = a.inverse_mass() + b.inverse_mass() +
-                    ra_cross_t.dot(a.inverse_inertia_tensor() * ra_cross_t) +
-                    rb_cross_t.dot(b.inverse_inertia_tensor() * rb_cross_t);
+                    ra_cross_t.dot(inv_ia * ra_cross_t) +
+                    rb_cross_t.dot(inv_ib * rb_cross_t);
                 if (tangent_mass <= 0.0f) continue;
 
                 float friction_impulse = -after_normal.dot(tangent) / tangent_mass;
@@ -1302,9 +1346,11 @@ private:
 
         const math::Vec3 ra_cross_n = ra.cross(normal);
         const math::Vec3 rb_cross_n = rb.cross(normal);
+        const math::Mat3 inv_ia = a.world_inverse_inertia_tensor();
+        const math::Mat3 inv_ib = b.world_inverse_inertia_tensor();
         const float effective_mass = inverse_mass +
-            ra_cross_n.dot(a.inverse_inertia_tensor() * ra_cross_n) +
-            rb_cross_n.dot(b.inverse_inertia_tensor() * rb_cross_n);
+            ra_cross_n.dot(inv_ia * ra_cross_n) +
+            rb_cross_n.dot(inv_ib * rb_cross_n);
         if (effective_mass <= 0.0f) return;
 
         const float restitution = pair.restitution;
@@ -1407,11 +1453,15 @@ private:
             if (on_body_removed) on_body_removed(*body);
         }
 
+        const std::size_t before = bodies_.size();
         bodies_.erase(std::remove_if(bodies_.begin(), bodies_.end(),
                                      [](const auto& body) {
                                          return !body || body->is_destroyed();
                                      }),
                        bodies_.end());
+        if (bodies_.size() != before) {
+            broadphase_dirty_ = true;
+        }
     }
 
     friend class BodyBuilder;

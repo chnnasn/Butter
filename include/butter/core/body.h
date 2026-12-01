@@ -113,7 +113,7 @@ public:
 
         velocity += impulse * inverse_mass_;
         const math::Vec3 r = point - position;
-        angular_velocity += inverse_inertia_tensor_ * r.cross(impulse);
+        angular_velocity += world_inverse_inertia_tensor() * r.cross(impulse);
     }
 
     void apply_torque(const math::Vec3& torque) {
@@ -157,6 +157,13 @@ public:
 
     const math::Mat3& inertia_tensor() const { return inertia_tensor_; }
     const math::Mat3& inverse_inertia_tensor() const { return inverse_inertia_tensor_; }
+
+    // World-space inverse inertia tensor: R * I_local^-1 * R^T.
+    math::Mat3 world_inverse_inertia_tensor() const {
+        if (inverse_mass_ <= 0.0f) return math::Mat3::zero();
+        const math::Mat3 r = rotation.normalized().to_mat3();
+        return r * inverse_inertia_tensor_ * r.transposed();
+    }
 
     void update_mass_properties() {
         if (mass_ <= 0.0f || type_ == BodyType::Static) {

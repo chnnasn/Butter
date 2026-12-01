@@ -60,6 +60,36 @@ int main() {
     check(large_collisions > 0, "large proxy still collides");
     check(ball.position.y >= -0.01f, "large proxy contact is solved");
 
+    // Incremental 3D DynamicTree updates, body destruction, and raycast pruning.
+    World tree_world(config);
+    std::vector<Body*> grid_bodies;
+    for (int i = 0; i < 200; ++i) {
+        const float x = static_cast<float>((i % 20) * 5);
+        const float z = static_cast<float>((i / 20) * 5);
+        grid_bodies.push_back(&tree_world.create_body().dynamic()
+            .at(x, 0, z).box(0.5f, 0.5f, 0.5f).build());
+    }
+    tree_world.step();
+    check(tree_world.broadphase_candidate_count() == 0,
+          "dynamic tree emits zero candidates for separated 3D grid");
+
+    // Move one body onto its neighbour and verify incremental proxy update.
+    grid_bodies[0]->position = {4.8f, 0, 0};
+    int moved_hits = 0;
+    tree_world.on_collision = [&](const CollisionEvent&) { ++moved_hits; };
+    tree_world.step();
+    check(moved_hits > 0, "incremental proxy move detects new collision");
+    check(tree_world.broadphase_candidate_count() == 1,
+          "dynamic tree emits only the single overlapping pair");
+
+    // Raycast through z=0 row hits the closest box first and skips destroyed bodies.
+    const auto ray_hit = tree_world.raycast({-5, 0, 0}, {1, 0, 0}, 200.0f);
+    check(ray_hit.has_value() && ray_hit->hit, "dynamic tree raycast hits row");
+    tree_world.destroy(*grid_bodies[0]);
+    tree_world.step();
+    const auto after_destroy = tree_world.query_aabb({{4.0f, -1.0f, -1.0f}, {6.0f, 1.0f, 1.0f}});
+    check(after_destroy.size() == 1, "destroyed body removed from dynamic tree");
+
     if (failures == 0) {
         std::cout << "test_broadphase: OK\n";
         return 0;

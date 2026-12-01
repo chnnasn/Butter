@@ -235,5 +235,53 @@ int main() {
     assert(Collider::test(sphere, Transform{{0, 0, 0}},
                           reversed_mesh, Transform::identity(), contact));
     assert(contact.normal.y > 0.0f);
+
+    // Large indexed mesh exercises the internal BVH for all narrow-phase pairs
+    // and triangle-accurate raycasts (not just the coarse mesh AABB).
+    constexpr int grid = 32;
+    std::vector<Vec3> terrain_verts;
+    terrain_verts.reserve((grid + 1) * (grid + 1));
+    for (int gz = 0; gz <= grid; ++gz) {
+        for (int gx = 0; gx <= grid; ++gx) {
+            const float x = static_cast<float>(gx - grid / 2);
+            const float z = static_cast<float>(gz - grid / 2);
+            // Bowl surface: y = 0 at center, rising toward the outer rim (y = 4 at rim).
+            const float r2 = (x * x + z * z) / static_cast<float>((grid / 2) * (grid / 2));
+            terrain_verts.push_back({x, 2.0f * r2, z});
+        }
+    }
+    std::vector<MeshCollider::Triangle> terrain_tris;
+    terrain_tris.reserve(grid * grid * 2);
+    for (int gz = 0; gz < grid; ++gz) {
+        for (int gx = 0; gx < grid; ++gx) {
+            const std::uint32_t v00 = static_cast<std::uint32_t>(gz * (grid + 1) + gx);
+            const std::uint32_t v10 = v00 + 1;
+            const std::uint32_t v01 = v00 + (grid + 1);
+            const std::uint32_t v11 = v01 + 1;
+            terrain_tris.push_back({v00, v01, v10});
+            terrain_tris.push_back({v10, v01, v11});
+        }
+    }
+    MeshCollider terrain(terrain_verts, terrain_tris);
+    assert(terrain.bvh_node_count() > 64);
+
+    // Sphere touching the bowl center at y=0 hits; sphere hovering above center at y=1.5
+    // (still inside the bowl's coarse AABB y in [0, 4]!) must NOT hit.
+    contact.reset();
+    assert(Collider::test(sphere, Transform{{0, 0.3f, 0}},
+                          terrain, Transform::identity(), contact));
+    contact.reset();
+    assert(!Collider::test(sphere, Transform{{0, 1.5f, 0}},
+                           terrain, Transform::identity(), contact));
+
+    // Ray straight down into the bowl center must hit the actual triangle at y=0
+    // (distance = 10.0), NOT the coarse AABB top at y=4 (distance = 6.0).
+    World mesh_ray_world;
+    mesh_ray_world.create_body().static_body()
+        .mesh(terrain_verts, terrain_tris).build();
+    const auto mesh_hit = mesh_ray_world.raycast({0, 10, 0}, {0, -1, 0}, 20.0f);
+    assert(mesh_hit.has_value() && mesh_hit->hit);
+    assert(std::abs(mesh_hit->distance - 10.0f) < 0.05f);
+    assert(mesh_hit->normal.y > 0.9f);
     return 0;
 }
