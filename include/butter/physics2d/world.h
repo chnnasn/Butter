@@ -1991,11 +1991,23 @@ class World {
     };
     using ContactKey = std::array<std::uintptr_t, 4>;
     // Structure-of-arrays storage for every live contact point. The solver
-    // sweeps the whole point set several times per step; keeping the anchors
-    // and accumulators in separate contiguous arrays means that sweep does not
-    // pull per-contact metadata (transforms, manifolds, shape pointers) through
-    // the cache alongside each point.
+    // sweeps the whole point set twice per window with `solver_iterations`
+    // each, and what that sweep touches splits cleanly in two:
+    //
+    //   hot  -- the accumulated impulses and the restitution target. Read and
+    //           written on every visit of every iteration.
+    //   cold -- the local anchors, which only the build, the warm start, the
+    //           position pass and the cache save read, and the feature id,
+    //           which only the warm-start match reads.
+    //
+    // The hot triple is therefore interleaved in one array, so one cache line
+    // carries five points' worth of solver state instead of one field of five
+    // points; the cold fields stay in their own arrays so they are not dragged
+    // through the cache alongside each visit.
     struct ContactPoints {
+        struct Hot {
+            float normal_impulse{}, tangent_impulse{}, target{};
+        };
         struct Point {
             Vec2 &local_a;
             Vec2 &local_b;
@@ -2013,44 +2025,38 @@ class World {
             const unsigned &feature;
         };
         std::vector<Vec2> local_a, local_b;
-        std::vector<float> normal_impulse, tangent_impulse, target;
+        std::vector<Hot> hot;
         std::vector<unsigned> feature;
         void clear() {
             local_a.clear();
             local_b.clear();
-            normal_impulse.clear();
-            tangent_impulse.clear();
-            target.clear();
+            hot.clear();
             feature.clear();
         }
         std::size_t size() const { return local_a.size(); }
         void reserve(std::size_t count) {
             local_a.reserve(count);
             local_b.reserve(count);
-            normal_impulse.reserve(count);
-            tangent_impulse.reserve(count);
-            target.reserve(count);
+            hot.reserve(count);
             feature.reserve(count);
         }
         void push(const ConstraintPoint &point) {
             local_a.push_back(point.local_a);
             local_b.push_back(point.local_b);
-            normal_impulse.push_back(point.normal_impulse);
-            tangent_impulse.push_back(point.tangent_impulse);
-            target.push_back(point.target);
+            hot.push_back({point.normal_impulse, point.tangent_impulse, point.target});
             feature.push_back(point.feature);
         }
         ConstraintPoint value(std::size_t index) const {
-            return {local_a[index],      local_b[index],   normal_impulse[index],
-                    tangent_impulse[index], target[index], feature[index]};
+            return {local_a[index],      local_b[index],   hot[index].normal_impulse,
+                    hot[index].tangent_impulse, hot[index].target, feature[index]};
         }
         Point at(std::size_t index) {
-            return {local_a[index],      local_b[index],          normal_impulse[index],
-                    tangent_impulse[index], target[index],        feature[index]};
+            return {local_a[index],      local_b[index],          hot[index].normal_impulse,
+                    hot[index].tangent_impulse, hot[index].target,        feature[index]};
         }
         ConstPoint at(std::size_t index) const {
-            return {local_a[index],      local_b[index],          normal_impulse[index],
-                    tangent_impulse[index], target[index],        feature[index]};
+            return {local_a[index],      local_b[index],          hot[index].normal_impulse,
+                    hot[index].tangent_impulse, hot[index].target,        feature[index]};
         }
     };
     struct Constraint {
@@ -2242,8 +2248,29 @@ class World {
     struct VelocityGeometry {
         Vec2 ra[2], rb[2], tangent;
         float normal_mass[2]{}, tangent_mass[2]{};
-        float k01{}, determinant{};
+        // Reciprocals of the masses above, and of the 2x2 block's determinant.
+        // A Gauss-Seidel sweep divides by the effective mass on every visit of
+        // every point of every iteration; a divide is an order of magnitude
+        // dearer than the multiply the reciprocal turns it into, and the
+        // denominators cannot change inside the sweep, so the reciprocals are
+        // paid for once per solve instead.
+        float normal_inv[2]{}, tangent_inv[2]{};
+        float k01{}, determinant{}, inv_determinant{};
         float bias[2]{};
+        // Everything the velocity sweep reads off its constraint and its two
+        // bodies, copied in once by `build_velocity_geometry`. A `Constraint`
+        // is a few hundred bytes of build-time state (keys, hashes, fixture
+        // transforms, the manifold) that the sweep used to pull through the
+        // cache for the handful of fields it actually uses; here those fields
+        // -- and the endpoints' mass properties, which nothing inside the
+        // velocity phase can change -- sit beside the lever arms and the
+        // effective masses instead.
+        Vec2 normal{};
+        Body *a{}, *b{};
+        std::uint32_t slot_a{}, slot_b{};
+        float inv_mass_a{}, inv_inertia_a{}, inv_mass_b{}, inv_inertia_b{};
+        float friction{};
+        int point_begin{}, count{};
         bool movable{};
     };
     std::vector<VelocityGeometry> velocity_geometry_;
@@ -3323,6 +3350,18 @@ class World {
                   ib = inv_inertia(*c.b);
             g.movable = ma + mb > 0;
             g.tangent = {-c.normal.y, c.normal.x};
+            g.normal = c.normal;
+            g.a = c.a;
+            g.b = c.b;
+            g.slot_a = c.a->slot;
+            g.slot_b = c.b->slot;
+            g.inv_mass_a = ma;
+            g.inv_inertia_a = ia;
+            g.inv_mass_b = mb;
+            g.inv_inertia_b = ib;
+            g.friction = c.friction;
+            g.point_begin = c.point_begin;
+            g.count = c.count;
             const Rot rot_a(c.a->transform.angle), rot_b(c.b->transform.angle);
             for (int k = 0; k < c.count; ++k) {
                 const auto point = points_.at(std::size_t(c.point_begin + k));
@@ -3340,92 +3379,136 @@ class World {
                       sa = g.ra[k].cross(g.tangent), sb = g.rb[k].cross(g.tangent);
                 g.normal_mass[k] = ma + mb + ia * na * na + ib * nb * nb + gamma;
                 g.tangent_mass[k] = ma + mb + ia * sa * sa + ib * sb * sb + gamma;
+                // The denominators are strictly positive whenever the
+                // constraint is movable (they are a sum of inverse masses and
+                // non-negative terms); zero only where `movable` already
+                // stops the sweep, and 1/0 must not be written either way.
+                g.normal_inv[k] = g.normal_mass[k] > 0 ? 1.0f / g.normal_mass[k] : 0.0f;
+                g.tangent_inv[k] = g.tangent_mass[k] > 0 ? 1.0f / g.tangent_mass[k] : 0.0f;
             }
             if (c.count == 2) {
                 float a0 = g.ra[0].cross(c.normal), a1 = g.ra[1].cross(c.normal),
                       b0 = g.rb[0].cross(c.normal), b1 = g.rb[1].cross(c.normal);
                 g.k01 = ma + mb + ia * a0 * a1 + ib * b0 * b1;
                 g.determinant = g.normal_mass[0] * g.normal_mass[1] - g.k01 * g.k01;
+                // The sweep only uses the reciprocal behind the same gate it
+                // used to divide behind: `det > 1e-8f`.
+                g.inv_determinant = g.determinant > 1e-8f ? 1.0f / g.determinant : 0.0f;
             }
         }
     }
     // One constraint, one solver iteration. `index` addresses `constraints_`
     // and the cached velocity geometry directly, so the island lists stay
-    // plain integer arrays.
+    // plain integer arrays. The sweep itself reads only the geometry cache:
+    // every field it needs off the constraint and its two bodies was copied
+    // in by `build_velocity_geometry`, and none of it can change inside the
+    // velocity phase.
     void solve_velocity(std::size_t index) {
-        auto &c = constraints_[index];
         const auto &g = velocity_geometry_[index];
         if (!g.movable)
             return;
-        if (c.count == 2 && config_.contact_hertz <= 0) {
+        if (g.count == 2 && config_.contact_hertz <= 0) {
             Vec2 ra0 = g.ra[0], rb0 = g.rb[0], ra1 = g.ra[1], rb1 = g.rb[1];
             float k00 = g.normal_mass[0], k11 = g.normal_mass[1], k01 = g.k01;
             float det = g.determinant;
-            auto p0 = points_.at(std::size_t(c.point_begin));
-            auto p1 = points_.at(std::size_t(c.point_begin + 1));
+            auto p0 = points_.at(std::size_t(g.point_begin));
+            auto p1 = points_.at(std::size_t(g.point_begin + 1));
             if (det > 1e-8f) {
                 float v0 =
-                    p0.target - (solver_point_velocity(*c.b, rb0) - solver_point_velocity(*c.a, ra0)).dot(c.normal);
+                    p0.target - (solver_point_velocity(g, true, rb0) - solver_point_velocity(g, false, ra0)).dot(g.normal);
                 float v1 =
-                    p1.target - (solver_point_velocity(*c.b, rb1) - solver_point_velocity(*c.a, ra1)).dot(c.normal);
-                float d0 = (k11 * v0 - k01 * v1) / det, d1 = (k00 * v1 - k01 * v0) / det;
+                    p1.target - (solver_point_velocity(g, true, rb1) - solver_point_velocity(g, false, ra1)).dot(g.normal);
+                float d0 = (k11 * v0 - k01 * v1) * g.inv_determinant,
+                      d1 = (k00 * v1 - k01 * v0) * g.inv_determinant;
                 if (p0.normal_impulse + d0 >= 0 && p1.normal_impulse + d1 >= 0) {
                     p0.normal_impulse += d0;
                     p1.normal_impulse += d1;
-                    solver_apply(c, ra0, rb0, c.normal * d0);
-                    solver_apply(c, ra1, rb1, c.normal * d1);
+                    apply_geometry(g, ra0, rb0, g.normal * d0);
+                    apply_geometry(g, ra1, rb1, g.normal * d1);
                 }
             }
         }
-        for (int k = 0; k < c.count; ++k) {
-            auto p = points_.at(std::size_t(c.point_begin + k));
+        for (int k = 0; k < g.count; ++k) {
+            auto p = points_.at(std::size_t(g.point_begin + k));
             Vec2 ra = g.ra[k], rb = g.rb[k];
-            Vec2 rv = solver_point_velocity(*c.b, rb) - solver_point_velocity(*c.a, ra);
-            float denom = g.normal_mass[k];
+            Vec2 rv = solver_point_velocity(g, true, rb) - solver_point_velocity(g, false, ra);
             float previous = p.normal_impulse;
             const float delta = softness_.mass_scale *
-                (p.target - rv.dot(c.normal) - g.bias[k]) / denom - softness_.impulse_scale * previous;
+                (p.target - rv.dot(g.normal) - g.bias[k]) / g.normal_mass[k] - softness_.impulse_scale * previous;
             p.normal_impulse = std::max(0.0f, previous + delta);
-            solver_apply(c, ra, rb, c.normal * (p.normal_impulse - previous));
+            apply_geometry(g, ra, rb, g.normal * (p.normal_impulse - previous));
             Vec2 tangent = g.tangent;
-            rv = solver_point_velocity(*c.b, rb) - solver_point_velocity(*c.a, ra);
+            rv = solver_point_velocity(g, true, rb) - solver_point_velocity(g, false, ra);
             previous = p.tangent_impulse;
-            float limit = c.friction * p.normal_impulse;
+            float limit = g.friction * p.normal_impulse;
             p.tangent_impulse =
-                std::clamp(previous - rv.dot(tangent) / g.tangent_mass[k], -limit, limit);
-            solver_apply(c, ra, rb, tangent * (p.tangent_impulse - previous));
+                std::clamp(previous - rv.dot(tangent) * g.tangent_inv[k], -limit, limit);
+            apply_geometry(g, ra, rb, tangent * (p.tangent_impulse - previous));
+        }
+    }
+    // Point velocity of a cached geometry's endpoint. The buffered read never
+    // touches the Body: the slot was copied into the geometry.
+    Vec2 solver_point_velocity(const VelocityGeometry &g, bool second, Vec2 r) const {
+        if (!velocity_buffer_active_) {
+            const Body &b = second ? *g.b : *g.a;
+            return point_velocity(b, r);
+        }
+        const auto &s = solver_bodies_[second ? g.slot_b : g.slot_a];
+        return s.velocity + Vec2{-s.angular_velocity * r.y, s.angular_velocity * r.x};
+    }
+    // Impulse application for the velocity sweep, reading only the cached
+    // geometry. The mass properties were copied in after the last change to
+    // them and nothing inside the velocity phase can change them, so the
+    // copies are authoritative for the whole sweep.
+    void apply_geometry(const VelocityGeometry &g, Vec2 ra, Vec2 rb, Vec2 impulse) {
+        if (velocity_buffer_active_) {
+            if (g.inv_mass_a > 0) {
+                auto &a = solver_bodies_[g.slot_a];
+                a.velocity -= impulse * g.inv_mass_a;
+                a.angular_velocity -= ra.cross(impulse) * g.inv_inertia_a;
+            }
+            if (g.inv_mass_b > 0) {
+                auto &b = solver_bodies_[g.slot_b];
+                b.velocity += impulse * g.inv_mass_b;
+                b.angular_velocity += rb.cross(impulse) * g.inv_inertia_b;
+            }
+            return;
+        }
+        if (g.inv_mass_a > 0) {
+            g.a->velocity -= impulse * g.inv_mass_a;
+            g.a->angular_velocity -= ra.cross(impulse) * g.inv_inertia_a;
+        }
+        if (g.inv_mass_b > 0) {
+            g.b->velocity += impulse * g.inv_mass_b;
+            g.b->angular_velocity += rb.cross(impulse) * g.inv_inertia_b;
         }
     }
     void solve_velocity_packet(const std::array<std::size_t, 4> &indices) {
         using solver_detail::Lanes;
         Lanes previous{}, target{}, speed{}, bias{}, mass{}, limit{};
         for (int lane = 0; lane < 4; ++lane) {
-            const auto index = indices[lane];
-            const auto &c = constraints_[index];
-            const auto &g = velocity_geometry_[index];
-            const auto p = points_.at(std::size_t(c.point_begin));
+            const auto &g = velocity_geometry_[indices[lane]];
+            const auto p = points_.at(std::size_t(g.point_begin));
             previous[lane] = p.normal_impulse; target[lane] = p.target;
-            speed[lane] = (solver_point_velocity(*c.b, g.rb[0]) - solver_point_velocity(*c.a, g.ra[0])).dot(c.normal);
-            bias[lane] = g.bias[0]; mass[lane] = g.normal_mass[0];
+            speed[lane] = (solver_point_velocity(g, true, g.rb[0]) - solver_point_velocity(g, false, g.ra[0])).dot(g.normal);
+            bias[lane] = g.bias[0]; mass[lane] = g.normal_inv[0];
         }
         const auto normal = solver_detail::normal_packet(previous, target, speed, bias, mass,
                                                          softness_.mass_scale, softness_.impulse_scale);
         for (int lane = 0; lane < 4; ++lane) {
-            auto &c = constraints_[indices[lane]];
             const auto &g = velocity_geometry_[indices[lane]];
-            auto p = points_.at(std::size_t(c.point_begin));
-            solver_apply(c, g.ra[0], g.rb[0], c.normal * (normal[lane] - previous[lane]));
+            auto p = points_.at(std::size_t(g.point_begin));
+            apply_geometry(g, g.ra[0], g.rb[0], g.normal * (normal[lane] - previous[lane]));
             p.normal_impulse = normal[lane];
-            previous[lane] = p.tangent_impulse; mass[lane] = g.tangent_mass[0];
-            limit[lane] = c.friction * normal[lane];
-            speed[lane] = (solver_point_velocity(*c.b, g.rb[0]) - solver_point_velocity(*c.a, g.ra[0])).dot(g.tangent);
+            previous[lane] = p.tangent_impulse; mass[lane] = g.tangent_inv[0];
+            limit[lane] = g.friction * normal[lane];
+            speed[lane] = (solver_point_velocity(g, true, g.rb[0]) - solver_point_velocity(g, false, g.ra[0])).dot(g.tangent);
         }
         const auto tangent = solver_detail::friction_packet(previous, speed, mass, limit);
         for (int lane = 0; lane < 4; ++lane) {
-            auto &c = constraints_[indices[lane]];
             const auto &g = velocity_geometry_[indices[lane]];
-            auto p = points_.at(std::size_t(c.point_begin));
-            solver_apply(c, g.ra[0], g.rb[0], g.tangent * (tangent[lane] - previous[lane]));
+            auto p = points_.at(std::size_t(g.point_begin));
+            apply_geometry(g, g.ra[0], g.rb[0], g.tangent * (tangent[lane] - previous[lane]));
             p.tangent_impulse = tangent[lane];
         }
     }
@@ -3776,24 +3859,6 @@ class World {
             return point_velocity(b, r);
         const auto &s = solver_bodies_[b.slot];
         return s.velocity + Vec2{-s.angular_velocity * r.y, s.angular_velocity * r.x};
-    }
-    void solver_apply(Constraint &c, Vec2 ra, Vec2 rb, Vec2 impulse) {
-        if (!velocity_buffer_active_) {
-            apply(c, ra, rb, impulse);
-            return;
-        }
-        auto &a = solver_bodies_[c.a->slot];
-        auto &b = solver_bodies_[c.b->slot];
-        // Shared static/kinematic endpoints must remain read-only when islands
-        // are executed concurrently.
-        if (a.inverse_mass > 0) {
-            a.velocity -= impulse * a.inverse_mass;
-            a.angular_velocity -= ra.cross(impulse) * a.inverse_inertia;
-        }
-        if (b.inverse_mass > 0) {
-            b.velocity += impulse * b.inverse_mass;
-            b.angular_velocity += rb.cross(impulse) * b.inverse_inertia;
-        }
     }
     std::vector<std::size_t> island_constraints_; // positions in active_constraints_
     std::vector<std::size_t> island_joints_;      // indices into joints_
