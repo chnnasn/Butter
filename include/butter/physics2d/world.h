@@ -5,6 +5,7 @@
 #include "butter/physics2d/ccd.h"
 #include "butter/physics2d/detail/body.h"
 #include "butter/physics2d/detail/builder.h"
+#include "butter/physics2d/detail/contact_cache.h"
 #include "butter/physics2d/detail/joints.h"
 #include "butter/physics2d/query.h"
 #include "butter/physics2d/shapes.h"
@@ -17,6 +18,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -470,7 +472,7 @@ class World {
             Lock(bool &f) : flag(f) { flag = true; }
             ~Lock() { flag = false; }
         } lock(locked_);
-        step_statistics_ = {};
+        step_statistics_ = StepStatistics{};
         contact_build_ran_ = false;
         // Everything below may move a body. Nothing has moved yet, so this is
         // also the point at which a public write made between two steps becomes

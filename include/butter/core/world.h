@@ -211,7 +211,8 @@ public:
     std::function<void(float)> on_pre_step;
     std::function<void(float)> on_post_step;
 
-    explicit World(const Config& configuration = {})
+    World() : World(Config{}) {}
+    explicit World(const Config& configuration)
         : config(configuration), gravity(configuration.gravity) {}
 
     BodyBuilder create_body() { return BodyBuilder(*this); }

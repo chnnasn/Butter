@@ -21,7 +21,7 @@ public:
     explicit BodyBuilder(World& world) : world_(world) {}
 
     BodyBuilder(BodyBuilder&&) = default;
-    BodyBuilder& operator=(BodyBuilder&&) = default;
+    BodyBuilder& operator=(BodyBuilder&&) = delete;
     BodyBuilder(const BodyBuilder&) = delete;
     BodyBuilder& operator=(const BodyBuilder&) = delete;
 
