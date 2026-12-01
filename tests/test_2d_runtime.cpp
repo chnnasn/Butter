@@ -211,8 +211,208 @@ static void translated_contacts() {
     check(updates > 0, "translated-contact regression did not reuse anchors");
 }
 
+static void strict_controlled_writes() {
+    World::Config ref_cfg, strict_cfg;
+    strict_cfg.track_direct_field_writes = false;
+    World reference(ref_cfg), strict_world(strict_cfg);
+    auto populate = [](World &w) {
+        w.create_body().static_body().at(0, -.5f).box(50, .5f).build();
+        std::vector<Body *> bodies;
+        for (int i = 0; i < 6; ++i)
+            bodies.push_back(&w.create_body().at(float(i) * 2.5f, 1.0f + float(i) * .2f)
+                                  .box(.5f, .5f).friction(.6f).build());
+        return bodies;
+    };
+    auto a = populate(reference);
+    auto b = populate(strict_world);
+    for (int frame = 0; frame < 90; ++frame) {
+        if (frame == 30) {
+            a[0]->set_position({0.25f, 3.0f});
+            b[0]->set_position({0.25f, 3.0f});
+            a[1]->set_angle(0.4f);
+            b[1]->set_angle(0.4f);
+        }
+        reference.step();
+        strict_world.step();
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            check((a[i]->transform.position - b[i]->transform.position).length() < 1e-5f,
+                  "strict mutation mode diverged in position");
+            check(std::abs(a[i]->transform.angle - b[i]->transform.angle) < 1e-5f,
+                  "strict mutation mode diverged in angle");
+        }
+    }
+    // Verify moving a World preserves MutationLog pointers cleanly.
+    World moved = std::move(strict_world);
+    b[0]->set_position({5.0f, 5.0f});
+    moved.step();
+    check(std::abs(b[0]->transform.position.x - 5.0f) < 1e-4f,
+          "moved strict world lost setter tracking");
+}
+
+static void graph_colored_simd_stacks() {
+    World::Config cfg;
+    cfg.graph_colored_simd = true;
+    int parallel_calls = 0;
+    cfg.parallel_for = [&](std::size_t count, const std::function<void(std::size_t)> &work) {
+        ++parallel_calls;
+        for (std::size_t i = 0; i < count; ++i)
+            work(i);
+    };
+    World world(cfg);
+    world.create_body().static_body().at(0, -.5f).box(100, .5f).build();
+    std::vector<Body *> boxes;
+    for (int col = 0; col < 6; ++col)
+        for (int row = 0; row < 5; ++row)
+            boxes.push_back(&world.create_body().at(float(col) * 2.0f, .5f + float(row) * 1.01f)
+                                 .box(.5f, .5f).friction(.6f).build());
+    std::size_t total_packets = 0, total_waves = 0;
+    for (int frame = 0; frame < 180; ++frame) {
+        for (auto *b : boxes)
+            b->wake();
+        world.step();
+        total_packets += world.step_statistics().simd_packets;
+        total_waves += world.step_statistics().color_waves;
+    }
+    check(total_waves > 0 && total_packets > 0, "graph-colored SIMD never dispatched packets");
+    for (auto *b : boxes)
+        check(std::isfinite(b->transform.position.y) && b->transform.position.y >= 0.45f,
+              "graph-colored SIMD stack sank through the floor");
+
+    // Monolithic 20-box stack at substeps=1 must keep sequential Gauss-Seidel
+    // convergence (matching default quality and sleeping cleanly in natural mode).
+    {
+        World::Config mono_cfg;
+        mono_cfg.graph_colored_simd = true;
+        World mono(mono_cfg);
+        mono.create_body().static_body().at(0, -.5f).box(100, .5f).friction(.6f).restitution(0).build();
+        std::vector<Body *> col;
+        for (int i = 0; i < 20; ++i) {
+            auto &b = mono.create_body().at(0, .5f + float(i) * 1.01f)
+                          .box(.5f, .5f).friction(.6f).restitution(0).build();
+            b.linear_damping = b.angular_damping = 0;
+            col.push_back(&b);
+        }
+        for (int f = 0; f < 360; ++f)
+            mono.step(1.0f / 60.0f);
+        int asleep = 0;
+        for (auto *b : col)
+            asleep += b->sleeping ? 1 : 0;
+        const float top_err = std::abs(19.5f - col.back()->transform.position.y);
+        check(top_err < 0.25f && asleep == 20,
+              "graph_colored_simd degraded or prevented sleeping on a monolithic substeps=1 stack");
+    }
+
+    // With substeps > 1 and soft contacts, intra-island coloring activates on a
+    // monolithic stack and stays convergent.
+    {
+        World::Config soft_cfg;
+        soft_cfg.graph_colored_simd = true;
+        soft_cfg.solver_iterations = 4;
+        soft_cfg.substeps = 4;
+        soft_cfg.contact_hertz = 30.0f;
+        World mono(soft_cfg);
+        mono.create_body().static_body().at(0, -.5f).box(100, .5f).friction(.6f).restitution(0).build();
+        std::vector<Body *> col;
+        for (int i = 0; i < 20; ++i)
+            col.push_back(&mono.create_body().at(0, .5f + float(i) * 1.01f)
+                               .box(.5f, .5f).friction(.6f).restitution(0).build());
+        std::size_t waves = 0, packets = 0;
+        for (int f = 0; f < 180; ++f) {
+            for (auto *b : col) b->wake();
+            mono.step(1.0f / 60.0f);
+            waves += mono.step_statistics().color_waves;
+            packets += mono.step_statistics().simd_packets;
+        }
+        check(waves > 0 && packets > 0, "intra-island coloring did not activate under soft substeps");
+        check(std::abs(19.5f - col.back()->transform.position.y) < 0.35f,
+              "intra-island colored soft substeps failed to hold 20-box stack");
+    }
+}
+
+static void lightweight_substeps_quality() {
+    // 1. 20-box stack with lightweight substeps
+    {
+        World::Config cfg;
+        cfg.solver_iterations = 4;
+        cfg.substeps = 4;
+        cfg.lightweight_substeps = true;
+        World world(cfg);
+        world.create_body().static_body().at(0, -.05f).box(40, .05f).friction(.6f).build();
+        std::vector<Body *> boxes;
+        for (int i = 0; i < 20; ++i)
+            boxes.push_back(&world.create_body().at(0, .5f + float(i) * 1.01f)
+                                 .box(.5f, .5f).friction(.6f).restitution(0).build());
+        for (int frame = 0; frame < 360; ++frame) {
+            for (auto *b : boxes) b->wake();
+            world.step();
+        }
+        check(std::abs(boxes.back()->transform.position.y - 19.5f) < 0.25f,
+              "lightweight substeps failed to hold 20-box column");
+        check(std::abs(world.simulation_time() - 360.0 / 60.0) < 1e-4,
+              "lightweight substeps broke simulation clock");
+    }
+    // 2. 50:1 mass ratio with lightweight substeps
+    {
+        World::Config cfg;
+        cfg.solver_iterations = 4;
+        cfg.substeps = 4;
+        cfg.lightweight_substeps = true;
+        World world(cfg);
+        world.create_body().static_body().at(0, -.05f).box(40, .05f).friction(.6f).build();
+        std::vector<Body *> bodies;
+        for (int i = 0; i < 10; ++i)
+            bodies.push_back(&world.create_body().at(0, .5f + float(i) * 1.01f)
+                                  .box(.5f, .5f).mass(1.0f).friction(.6f).restitution(0).build());
+        auto &heavy = world.create_body().at(0, 10.5f + 10.0f * .01f)
+                          .box(.5f, .5f).mass(50.0f).friction(.6f).restitution(0).build();
+        for (int frame = 0; frame < 360; ++frame) {
+            for (auto *b : bodies) b->wake();
+            heavy.wake();
+            world.step();
+        }
+        check(std::abs(heavy.transform.position.y - 10.5f) < 0.25f,
+              "lightweight substeps failed to hold 50:1 mass ratio");
+    }
+    // 3. Fast bullet vs thin wall still invokes CCD
+    {
+        World::Config cfg;
+        cfg.gravity = {};
+        cfg.solver_iterations = 4;
+        cfg.substeps = 4;
+        cfg.lightweight_substeps = true;
+        World world(cfg);
+        world.create_body().static_body().at(0, 0).box(.05f, 10).build();
+        auto &bullet = world.create_body().at(-5, 0).box(.1f, .1f)
+                           .velocity(100, 0).bullet(true).restitution(0).build();
+        bullet.linear_damping = 0;
+        for (int frame = 0; frame < 10; ++frame)
+            world.step();
+        check(bullet.transform.position.x < 0.0f,
+              "lightweight substeps let a bullet tunnel through a thin wall");
+    }
+    // 4. Independent position_iterations control
+    {
+        auto step_pos = [](int pos_iters) {
+            World::Config cfg;
+            cfg.gravity = {};
+            cfg.solver_iterations = 8;
+            cfg.position_iterations = pos_iters;
+            World world(cfg);
+            world.create_body().static_body().at(0, -.5f).box(40, .5f).build();
+            auto &ball = world.create_body().at(0, .4f).circle(.5f).build();
+            world.step();
+            return ball.transform.position.y;
+        };
+        const float y1 = step_pos(1);
+        const float y4 = step_pos(4);
+        check(y1 > 0.4f && y4 > y1,
+              "independent position_iterations did not decouple position sweeps from solver_iterations");
+    }
+}
+
 int main() try {
     queries(); filters(); solver_paths(); swept_envelopes(); soft_contacts(); simd_contacts(); translated_contacts();
+    strict_controlled_writes(); graph_colored_simd_stacks(); lightweight_substeps_quality();
     std::cout << "runtime optimization regressions passed\n";
     return 0;
 } catch (const std::exception &e) {

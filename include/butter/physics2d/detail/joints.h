@@ -1,0 +1,485 @@
+#pragma once
+
+#include "butter/physics2d/detail/body.h"
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+namespace butter::physics2d {
+
+// Snapshot of everything a joint's velocity-phase geometry is derived from.
+//
+// The velocity phase only writes velocities: it never moves a body, and
+// integration runs after it. The world anchors, the lever arms, the constraint
+// axis and the effective masses a joint builds are therefore identical on
+// every solver iteration, and rebuilding them meant paying two sine/cosine
+// pairs, a square root and the effective-mass assembly per joint per iteration
+// to arrive at numbers that had not changed.
+//
+// It is deliberately a comparison of the inputs themselves rather than a
+// revision counter. The engine's own position integration writes `transform`
+// directly and so does not move `transform_version`, and `set_mass_data()`
+// moves no counter at all. Comparing the values that were actually used is
+// correct for every write path.
+//
+// The two derived flags belong in the key just as much as the geometry does.
+// `movable_*` comes from `is_dynamic()` (which reads the sleeping flag) and the
+// inverse inertia is suppressed by `fixed_rotation`; a body that *wakes* or has
+// its rotation unlocked changes neither its position nor its angle, so a
+// transform-only key would hand the solver a stale entry that declares both
+// endpoints immovable and leave the joint inert for the rest of the run.
+struct JointGeometryKey {
+    Vec2 position_a{}, position_b{};
+    Vec2 anchor_a{}, anchor_b{};
+    Vec2 local_center_a{}, local_center_b{};
+    float angle_a{}, angle_b{};
+    float inverse_mass_a{}, inverse_mass_b{};
+    float inverse_inertia_a{}, inverse_inertia_b{};
+    bool movable_a{}, movable_b{};
+    bool fixed_a{}, fixed_b{};
+
+    void capture(const Body *a, const Body *b, Vec2 local_anchor_a, Vec2 local_anchor_b) {
+        position_a = a ? a->transform.position : Vec2{};
+        position_b = b ? b->transform.position : Vec2{};
+        angle_a = a ? a->transform.angle : 0;
+        angle_b = b ? b->transform.angle : 0;
+        anchor_a = local_anchor_a;
+        anchor_b = local_anchor_b;
+        local_center_a = a ? a->local_center : Vec2{};
+        local_center_b = b ? b->local_center : Vec2{};
+        inverse_mass_a = a ? a->inverse_mass : 0;
+        inverse_mass_b = b ? b->inverse_mass : 0;
+        inverse_inertia_a = a ? a->inverse_inertia : 0;
+        inverse_inertia_b = b ? b->inverse_inertia : 0;
+        movable_a = a && a->is_dynamic();
+        movable_b = b && b->is_dynamic();
+        fixed_a = a && a->fixed_rotation;
+        fixed_b = b && b->fixed_rotation;
+    }
+    bool matches(const Body *a, const Body *b, Vec2 local_anchor_a, Vec2 local_anchor_b) const {
+        if (!a || !b)
+            return false;
+        return position_a == a->transform.position && position_b == b->transform.position &&
+               angle_a == a->transform.angle && angle_b == b->transform.angle &&
+               anchor_a == local_anchor_a && anchor_b == local_anchor_b &&
+               local_center_a == a->local_center && local_center_b == b->local_center &&
+               inverse_mass_a == a->inverse_mass && inverse_mass_b == b->inverse_mass &&
+               inverse_inertia_a == a->inverse_inertia && inverse_inertia_b == b->inverse_inertia &&
+               movable_a == a->is_dynamic() && movable_b == b->is_dynamic() &&
+               fixed_a == a->fixed_rotation && fixed_b == b->fixed_rotation;
+    }
+};
+
+struct DistanceJoint {
+    Body *a{};
+    Body *b{};
+    float length{1};
+    float stiffness{1}; // Projection fraction for legacy distance joints.
+    Vec2 anchor_a{}, anchor_b{};
+    float spring_stiffness{0}, damping{0};
+    bool collide_connected{true};
+    std::uint64_t user_data{};
+    virtual ~DistanceJoint() = default;
+    // Warm starting hook, run once per step in the velocity phase.
+    virtual void warm_start() {}
+    // Velocity phase, run before positions are integrated. Solving here is what
+    // keeps a joint from injecting energy: the position update then uses a
+    // velocity that already satisfies the constraint, exactly like the contact
+    // solver does.
+    virtual void solve(float dt) {
+        // Every geometric term below is a function of the two transforms only,
+        // and the velocity phase never touches a transform: integration runs
+        // after it. The cache therefore holds for `warm_start()` and for all
+        // `solver_iterations` calls, and only the velocity terms are re-read.
+        const AnchorGeometry &g = anchor_geometry();
+        if (!g.usable)
+            return;
+        const Vec2 va =
+            a->velocity + Vec2{-a->angular_velocity * g.ra.y, a->angular_velocity * g.ra.x};
+        const Vec2 vb =
+            b->velocity + Vec2{-b->angular_velocity * g.rb.y, b->angular_velocity * g.rb.x};
+        float impulse = -(vb - va).dot(g.direction) / g.effective_inverse_mass;
+        if (spring_stiffness > 0 && dt > 0) {
+            const float gamma = 1.0f / (dt * (damping + dt * spring_stiffness));
+            impulse = -((vb - va).dot(g.direction) +
+                        (g.distance - length) * dt * spring_stiffness * gamma) /
+                      (g.effective_inverse_mass + gamma);
+        }
+        if (a->is_dynamic()) {
+            a->velocity -= g.direction * impulse * a->inverse_mass;
+            a->angular_velocity -= g.lever_a * impulse * a->inverse_inertia;
+        }
+        if (b->is_dynamic()) {
+            b->velocity += g.direction * impulse * b->inverse_mass;
+            b->angular_velocity += g.lever_b * impulse * b->inverse_inertia;
+        }
+    }
+    // Position phase, run after positions are integrated.
+    virtual void solve_position(float dt) {
+        if (!a || !b)
+            return;
+        if (spring_stiffness > 0)
+            return;
+        const Rot rot_a(a->transform.angle), rot_b(b->transform.angle);
+        const Vec2 anchor_world_a = a->transform.position + rotate(anchor_a, rot_a);
+        const Vec2 anchor_world_b = b->transform.position + rotate(anchor_b, rot_b);
+        const Vec2 ra = anchor_world_a - a->center_of_mass(rot_a);
+        const Vec2 rb = anchor_world_b - b->center_of_mass(rot_b);
+        const Vec2 delta = anchor_world_b - anchor_world_a;
+        const float d = delta.length();
+        if (d < 1.0e-6f)
+            return;
+        const Vec2 n = delta / d;
+        const float ca = ra.cross(n), cb = rb.cross(n);
+        const float inv = a->inverse_mass + b->inverse_mass + ca * ca * a->inverse_inertia +
+                          cb * cb * b->inverse_inertia;
+        if (inv <= 0)
+            return;
+        const float correction = (d - length) * stiffness / inv;
+        if (a->is_dynamic()) {
+            a->transform.position += n * correction * a->inverse_mass;
+            a->rotate_by(ca * correction * a->inverse_inertia);
+        }
+        if (b->is_dynamic()) {
+            b->transform.position -= n * correction * b->inverse_mass;
+            b->rotate_by(-cb * correction * b->inverse_inertia);
+        }
+        // The position pass moves the bodies, so anything built from the old
+        // transforms -- including the parent's velocity cache -- is stale now.
+        invalidate_geometry_cache();
+    }
+
+  protected:
+    // ---- Velocity-phase geometry -------------------------------------------
+    // `solve()` runs once per solver iteration, but nothing it reads from the
+    // bodies changes during that phase: the velocity pass only writes
+    // velocities, and integration happens afterwards. The world anchors, the
+    // lever arms, the axis and the effective inverse mass are therefore
+    // identical on every iteration. Before this cache existed a hinge chain
+    // paid two sine/cosine pairs and a square root per joint per iteration to
+    // arrive at the same numbers again.
+    //
+    struct AnchorGeometry {
+        Vec2 ra{}, rb{}, direction{};
+        float lever_a{}, lever_b{};
+        float distance{};
+        float effective_inverse_mass{};
+        bool usable{false};
+    };
+    mutable AnchorGeometry anchor_geometry_{};
+    mutable bool anchor_cache_valid_{false};
+    mutable JointGeometryKey anchor_cache_key_{};
+
+    const AnchorGeometry &anchor_geometry() const {
+        if (anchor_cache_valid_ && anchor_cache_key_.matches(a, b, anchor_a, anchor_b))
+            return anchor_geometry_;
+        AnchorGeometry built;
+        if (a && b) {
+            const Rot rot_a(a->transform.angle), rot_b(b->transform.angle);
+            const Vec2 anchor_world_a = a->transform.position + rotate(anchor_a, rot_a);
+            const Vec2 anchor_world_b = b->transform.position + rotate(anchor_b, rot_b);
+            // Lever arms are measured from each centroid, not the body origin.
+            built.ra = anchor_world_a - a->center_of_mass(rot_a);
+            built.rb = anchor_world_b - b->center_of_mass(rot_b);
+            const Vec2 delta = anchor_world_b - anchor_world_a;
+            built.distance = delta.length();
+            if (built.distance >= 1.0e-6f) {
+                built.direction = delta / built.distance;
+                built.lever_a = built.ra.cross(built.direction);
+                built.lever_b = built.rb.cross(built.direction);
+                built.effective_inverse_mass =
+                    a->inverse_mass + b->inverse_mass +
+                    built.lever_a * built.lever_a * a->inverse_inertia +
+                    built.lever_b * built.lever_b * b->inverse_inertia;
+                // Mirrors the original `if (inv <= 0) return`, including its
+                // behaviour on a non-finite value.
+                built.usable = !(built.effective_inverse_mass <= 0);
+            }
+        }
+        anchor_geometry_ = built;
+        anchor_cache_key_.capture(a, b, anchor_a, anchor_b);
+        anchor_cache_valid_ = true;
+        return anchor_geometry_;
+    }
+    void invalidate_geometry_cache() const { anchor_cache_valid_ = false; }
+};
+struct SpringJoint : DistanceJoint {};
+
+// A revolute (pin) joint. The two local anchors are forced to stay coincident,
+// which removes both relative translation degrees of freedom while leaving
+// relative rotation free. `anchor_a`/`anchor_b` are offsets from each body
+// origin, exactly like DistanceJoint, so the same anchor helpers apply.
+//
+// The old placeholder (a zero-length distance joint) only removed the radial
+// degree of freedom, so a chain was free to swing sideways and stretch. This
+// version solves the full 2x2 point-to-point block, so a hinge actually holds,
+// and adds the motor and angle limits that a revolute joint is expected to
+// have.
+struct HingeJoint : DistanceJoint {
+    // Relative angle of the reference pose. The motor drives `angle()` towards
+    // zero-based values and the limits are measured from here, so a hinge that
+    // was just created sits at angle 0.
+    float reference_angle{0};
+    float motor_speed{0};      // Target relative angular velocity, rad/s.
+    float max_motor_torque{0}; // <= 0 leaves the motor off.
+    bool enable_limit{false};
+    float lower_angle{0}, upper_angle{0};
+    // Bias applied to the limit velocity constraint. Full Baumgarte (1) makes
+    // a chainjitter; a mild bias plus the positional pass below converges
+    // without injecting energy.
+    float limit_bias{0.2f};
+    // Largest anchor error the position pass corrects in one go.
+    float max_position_correction{0.2f};
+    // Accumulated impulses, kept across steps for warm starting.
+    Vec2 impulse{};
+    float motor_impulse{0}, lower_impulse{0}, upper_impulse{0};
+
+    // Fluent configuration, matching the rest of the library's style. Changing
+    // a joint is an external edit, so it wakes the bodies it connects: a joint
+    // that is holding a body still would otherwise leave it asleep and ignore
+    // the new setting entirely.
+    HingeJoint &motor(float speed, float max_torque) {
+        motor_speed = speed;
+        max_motor_torque = max_torque < 0 ? -max_torque : max_torque;
+        wake_bodies();
+        return *this;
+    }
+    HingeJoint &limit(float lower, float upper) {
+        enable_limit = true;
+        lower_angle = lower < upper ? lower : upper;
+        upper_angle = lower < upper ? upper : lower;
+        wake_bodies();
+        return *this;
+    }
+    HingeJoint &no_limit() {
+        enable_limit = false;
+        wake_bodies();
+        return *this;
+    }
+    void wake_bodies() {
+        if (a && a->type == BodyType::Dynamic)
+            a->wake();
+        if (b && b->type == BodyType::Dynamic)
+            b->wake();
+    }
+    // Current relative angle, including the reference pose offset.
+    float angle() const {
+        if (!a || !b)
+            return 0;
+        return b->transform.angle - a->transform.angle - reference_angle;
+    }
+    void warm_start() override {
+        // The motor and limit branches below touch `a` and `b` directly, so the
+        // null check has to stay here rather than hiding behind `usable`.
+        if (!a || !b)
+            return;
+        // A feature that is switched off must not hand its stale impulse to the
+        // warm start, or the body takes one last kick after the user disabled it.
+        if (max_motor_torque <= 0)
+            motor_impulse = 0;
+        if (!enable_limit)
+            lower_impulse = upper_impulse = 0;
+        const Geometry &g = hinge_geometry();
+        if (impulse.x != 0 || impulse.y != 0) {
+            if (g.movable_a) {
+                a->velocity -= impulse * a->inverse_mass;
+                a->angular_velocity -= g.ra.cross(impulse) * g.ia;
+            }
+            if (g.movable_b) {
+                b->velocity += impulse * b->inverse_mass;
+                b->angular_velocity += g.rb.cross(impulse) * g.ib;
+            }
+        }
+        if (motor_impulse != 0) {
+            a->angular_velocity -= g.ia * motor_impulse;
+            b->angular_velocity += g.ib * motor_impulse;
+        }
+        if (lower_impulse != 0 || upper_impulse != 0) {
+            a->angular_velocity += g.ia * (upper_impulse - lower_impulse);
+            b->angular_velocity -= g.ib * (upper_impulse - lower_impulse);
+        }
+    }
+    void solve(float dt) override {
+        const Geometry &g = hinge_geometry();
+        if (!g.usable)
+            return;
+        // Neither endpoint can take a velocity, so this iteration cannot change
+        // anything. Zeroing the accumulators here is the point: an impulse that
+        // was accumulated while the pair was movable must not survive into the
+        // step where one of them wakes up, or the joint spends it as a kick.
+        if (!g.movable_a && !g.movable_b) {
+            impulse = {};
+            motor_impulse = lower_impulse = upper_impulse = 0;
+            return;
+        }
+        const float inv_dt = dt > 0 ? 1.0f / dt : 0.0f;
+
+        // --- Motor: drive the relative angular velocity, capped by torque. ---
+        if (max_motor_torque > 0 && g.axial_mass > 0) {
+            const float cdot = b->angular_velocity - a->angular_velocity - motor_speed;
+            float delta = -g.axial_mass * cdot;
+            const float cap = max_motor_torque * dt;
+            const float previous = motor_impulse;
+            motor_impulse = std::clamp(previous + delta, -cap, cap);
+            delta = motor_impulse - previous;
+            if (g.movable_a)
+                a->angular_velocity -= g.ia * delta;
+            if (g.movable_b)
+                b->angular_velocity += g.ib * delta;
+        } else {
+            motor_impulse = 0;
+        }
+
+        // --- Limits: two one-sided angular constraints. ---
+        if (enable_limit && g.axial_mass > 0) {
+            const float relative = angle();
+            // Lower limit: stops the angle from falling below lower_angle.
+            float c = relative - lower_angle;
+            float cdot = b->angular_velocity - a->angular_velocity;
+            float delta = -g.axial_mass * (cdot + std::max(c, 0.0f) * inv_dt * limit_bias);
+            float previous = lower_impulse;
+            lower_impulse = std::max(previous + delta, 0.0f);
+            delta = lower_impulse - previous;
+            if (g.movable_a)
+                a->angular_velocity -= g.ia * delta;
+            if (g.movable_b)
+                b->angular_velocity += g.ib * delta;
+            // Upper limit: stops the angle from rising above upper_angle.
+            c = upper_angle - relative;
+            cdot = a->angular_velocity - b->angular_velocity;
+            delta = -g.axial_mass * (cdot + std::max(c, 0.0f) * inv_dt * limit_bias);
+            previous = upper_impulse;
+            upper_impulse = std::max(previous + delta, 0.0f);
+            delta = upper_impulse - previous;
+            if (g.movable_a)
+                a->angular_velocity += g.ia * delta;
+            if (g.movable_b)
+                b->angular_velocity -= g.ib * delta;
+        } else {
+            lower_impulse = upper_impulse = 0;
+        }
+
+        // --- Point-to-point: the 2x2 block over both translation axes. ---
+        // Solving the anchor as a block instead of one axis at a time is what
+        // makes the hinge hold sideways instead of only radially.
+        if (g.det <= 1.0e-12f)
+            return;
+        const Vec2 cdot = point_velocity(*b, g.rb) - point_velocity(*a, g.ra);
+        const float ix = -(g.k22 * cdot.x - g.k12 * cdot.y) / g.det;
+        const float iy = -(-g.k12 * cdot.x + g.k11 * cdot.y) / g.det;
+        const Vec2 delta{ix, iy};
+        impulse += delta;
+        if (g.movable_a) {
+            a->velocity -= delta * a->inverse_mass;
+            a->angular_velocity -= g.ra.cross(delta) * a->inverse_inertia;
+        }
+        if (g.movable_b) {
+            b->velocity += delta * b->inverse_mass;
+            b->angular_velocity += g.rb.cross(delta) * b->inverse_inertia;
+        }
+    }
+
+    void solve_position(float dt) override {
+        if (!a || !b)
+            return;
+        const Geometry g = geometry();
+        if (g.det <= 1.0e-12f || (!g.movable_a && !g.movable_b))
+            return;
+        Vec2 separation = g.point_b - g.point_a;
+        const float error = separation.length();
+        if (error <= 1.0e-7f)
+            return;
+        // Box2D clamps the position error before solving; without it a heavily
+        // loaded chain overshoots and oscillates instead of converging.
+        const float clamped = std::min(error, max_position_correction);
+        separation *= clamped / error;
+        // The same 2x2 block inverts the position error, so the rotational
+        // coupling of an offset anchor is handled exactly.
+        const float px = -(g.k22 * separation.x - g.k12 * separation.y) / g.det * stiffness;
+        const float py = -(-g.k12 * separation.x + g.k11 * separation.y) / g.det * stiffness;
+        const Vec2 correction{px, py};
+        if (g.movable_a) {
+            a->transform.position -= correction * g.ma;
+            a->rotate_by(-g.ra.cross(correction) * g.ia);
+        }
+        if (g.movable_b) {
+            b->transform.position += correction * g.mb;
+            b->rotate_by(g.rb.cross(correction) * g.ib);
+        }
+    }
+
+  private:
+    // Everything the velocity and position phases share: the anchor geometry,
+    // the effective 2x2 mass block and its inverse determinant.
+    struct Geometry {
+        Vec2 point_a{}, point_b{}, ra{}, rb{};
+        float ma{}, mb{}, ia{}, ib{};
+        float k11{}, k12{}, k22{}, det{};
+        float axial_mass{};
+        bool movable_a{}, movable_b{};
+        // False only when the joint has no endpoints to solve at all. The
+        // degenerate *geometry* case is deliberately not folded in here: the
+        // motor and the limits are angular constraints that do not depend on
+        // the 2x2 block, so they still have to run when its determinant
+        // vanishes. `solve()` keeps its own separate `det` test.
+        bool usable{false};
+    };
+    // The velocity phase freezes the transforms, so the whole 2x2 block -- not
+    // just the anchors -- is built once per step and reused by the warm start
+    // and by every solver iteration. The key mirrors the one DistanceJoint
+    // uses; consult JointGeometryKey for why it compares inputs instead of a
+    // revision counter, and why the movability flags have to be part of it.
+    mutable Geometry velocity_geometry_{};
+    mutable bool velocity_cache_valid_{false};
+    mutable JointGeometryKey velocity_cache_key_{};
+    const Geometry &hinge_geometry() const {
+        if (velocity_cache_valid_ && velocity_cache_key_.matches(a, b, anchor_a, anchor_b))
+            return velocity_geometry_;
+        if (a && b) {
+            velocity_geometry_ = geometry();
+            velocity_cache_key_.capture(a, b, anchor_a, anchor_b);
+        } else {
+            velocity_geometry_ = Geometry{};
+        }
+        velocity_cache_valid_ = true;
+        return velocity_geometry_;
+    }
+    Geometry geometry() const {
+        Geometry g;
+        g.usable = true;
+        const Rot rot_a(a->transform.angle), rot_b(b->transform.angle);
+        g.point_a = a->transform.position + rotate(anchor_a, rot_a);
+        g.point_b = b->transform.position + rotate(anchor_b, rot_b);
+        // Solve at the midpoint between the two anchors. They are coincident
+        // while the joint holds, so the choice only matters mid-correction.
+        const Vec2 point = (g.point_a + g.point_b) * 0.5f;
+        // Lever arms from the centroids, so an offset centroid cannot fake a
+        // lighter body.
+        g.ra = point - a->center_of_mass(rot_a);
+        g.rb = point - b->center_of_mass(rot_b);
+        g.ma = mass_inv(*a);
+        g.mb = mass_inv(*b);
+        g.ia = inertia_inv(*a);
+        g.ib = inertia_inv(*b);
+        g.movable_a = a->is_dynamic();
+        g.movable_b = b->is_dynamic();
+        g.k11 = g.ma + g.mb + g.ia * g.ra.y * g.ra.y + g.ib * g.rb.y * g.rb.y;
+        g.k12 = -g.ia * g.ra.x * g.ra.y - g.ib * g.rb.x * g.rb.y;
+        g.k22 = g.ma + g.mb + g.ia * g.ra.x * g.ra.x + g.ib * g.rb.x * g.rb.x;
+        g.det = g.k11 * g.k22 - g.k12 * g.k12;
+        g.axial_mass = (g.ia + g.ib) > 0 ? 1.0f / (g.ia + g.ib) : 0.0f;
+        return g;
+    }
+    static float mass_inv(const Body &body) { return body.is_dynamic() ? body.inverse_mass : 0; }
+    static float inertia_inv(const Body &body) {
+        return body.is_dynamic() && !body.fixed_rotation ? body.inverse_inertia : 0;
+    }
+    // A sleeping body contributes no velocity, exactly like the contact solver.
+    static Vec2 point_velocity(const Body &body, Vec2 r) {
+        if (body.type == BodyType::Static || body.sleeping)
+            return {};
+        return body.velocity + Vec2{-body.angular_velocity * r.y, body.angular_velocity * r.x};
+    }
+};
+
+} // namespace butter::physics2d

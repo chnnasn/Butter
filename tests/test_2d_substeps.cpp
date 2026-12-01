@@ -15,9 +15,10 @@
 //     Multiple smaller windows can help; these tests do not assert that every
 //     larger iteration budget fails, or that substeps always improve error.
 //
-// The free half is that `substeps == 1` is the original single-window step, so
-// every existing trajectory, every persistent contact and every cached impulse
-// is bit-for-bit what it was. That is checked directly rather than assumed.
+// The free half is that `substeps == 1` is the default single-window step, so
+// asking for `substeps = 1` explicitly reproduces the untouched default
+// configuration's trajectory, persistent contacts and cached impulses bit for
+// bit. That is checked directly rather than assumed.
 #include <butter/physics2d/butter2d.h>
 #include <algorithm>
 #include <cmath>

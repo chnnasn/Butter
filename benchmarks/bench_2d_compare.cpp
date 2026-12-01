@@ -107,6 +107,11 @@ struct Butter {
             c.detailed_profiling = true;
         } else if (mode == "soft") c.contact_hertz = 20;
         else if (mode == "simd") c.simd_contacts = true;
+        else if (mode == "colored") c.graph_colored_simd = true;
+        else if (mode == "strict") c.track_direct_field_writes = false;
+        else if (mode == "pos3") c.position_iterations = 3;
+        else if (mode == "lightweight") { c.lightweight_substeps = true; c.track_direct_field_writes = false; }
+        else if (mode == "tgs") { c.lightweight_substeps = true; c.track_direct_field_writes = false; c.contact_hertz = 30; }
         else if (mode == "anchors") c.translated_box_contacts = true;
         if (pool) c.parallel_for = [pool](std::size_t n, const std::function<void(std::size_t)> &job) { pool->run(n,job); };
         return c;
@@ -263,7 +268,8 @@ int main(int argc,char **argv) try {
     const bool awake=argc>6 && std::string(argv[6])=="awake";
     const std::string mode=argc>7?argv[7]:"optimized";
     if(frames<1||frames>20000||count<1||count>10000||iterations<1||substeps<1||substeps>16 ||
-       (mode!="optimized"&&mode!="baseline"&&mode!="soft"&&mode!="simd"&&mode!="parallel"&&mode!="anchors"))
+       (mode!="optimized"&&mode!="baseline"&&mode!="soft"&&mode!="simd"&&mode!="parallel"&&mode!="anchors"&&
+        mode!="colored"&&mode!="strict"&&mode!="pos3"&&mode!="lightweight"&&mode!="tgs"))
         throw std::invalid_argument("invalid arguments");
     std::fprintf(stderr,"compiler=%s config=%s box2d=2.4.1 source_sha256=%s butter_sha256=%s dt=1/60 warmup=60\n",
         BUTTER_COMPILER,BUTTER_BUILD_CONFIG,BUTTER_BOX2D_HASH,BUTTER_SOURCE_HASH);
