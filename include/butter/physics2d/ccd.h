@@ -4,9 +4,9 @@
 #include <array>
 #include <cstdint>
 #include <functional>
-#include <map>
 #include <optional>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 namespace butter::physics2d {
@@ -430,6 +430,11 @@ struct CcdMotion {
     std::vector<CcdCollider> colliders;
     bool blocked{}; // Local conservative clamp, reset for each advance call.
     bool moves() const { return !blocked && (kinematic || (dynamic && (!sleeping || !*sleeping))); }
+    bool has_motion() const {
+        return moves() &&
+               ((velocity && (velocity->x != 0.0f || velocity->y != 0.0f)) ||
+                (angular_velocity && *angular_velocity != 0.0f));
+    }
     Vec2 linear() const { return moves() ? *velocity : Vec2{}; }
     float angular() const { return moves() ? *angular_velocity : 0; }
     // Terminal transform after `duration`. A rigid body rotates about its
@@ -471,8 +476,19 @@ struct CcdWorkspace {
         std::size_t i;
         AABB box;
     };
+    struct ZeroHit {
+        std::array<std::size_t, 4> key{};
+        int count{0};
+    };
     std::vector<int> counts;
-    std::map<std::array<std::size_t, 4>, int> zero_hits;
+    std::vector<ZeroHit> zero_hits;
+    static int bump_zero_hit(std::vector<ZeroHit> &hits, const std::array<std::size_t, 4> &key) {
+        for (auto &entry : hits)
+            if (entry.key == key)
+                return ++entry.count;
+        hits.push_back({key, 1});
+        return 1;
+    }
     std::vector<Bounds> bounds;
     std::vector<Hit> hits;
     std::vector<std::size_t> statics;
@@ -490,6 +506,8 @@ struct CcdWorkspace {
     // iteration was the entire reason a world with eight thousand static
     // obstacles spent most of a 300-frame run inside CCD.
     std::vector<Bounds> stationary;
+    std::vector<float> stationary_prefix_max;
+    AABB stationary_total{};
     // The entries of `stationary` the mover sweep line currently touches.
     std::vector<std::size_t> stationary_active;
     bool stationary_valid{false};
@@ -535,20 +553,29 @@ struct CcdWorkspace {
 // the one thing that has to stay proportional to the world rather than to the
 // number of islands.
 struct CcdIslands {
+    static constexpr std::size_t kSkipIsland = std::size_t(-1);
     const std::size_t *of{};
     std::size_t islands{};
     bool vertical{};
 };
 
-inline CcdStatistics advance_continuous_group(std::vector<CcdMotion> &bodies, float dt,
-                                              const CcdSettings &settings = {},
-                                              const CcdFilter &filter = {},
-                                              const CcdImpact &impact = {},
-                                              CcdWorkspace *workspace = nullptr,
-                                              bool stationary_changed = true,
-                                              const CcdIslands &islands = {}) {
-    CcdWorkspace local;
-    auto &scratch = workspace ? *workspace : local;
+template <class Fn>
+inline bool ccd_callable_active(const Fn &fn) {
+    if constexpr (std::is_constructible_v<bool, const Fn &>)
+        return static_cast<bool>(fn);
+    else
+        return true;
+}
+
+template <class Filter, class Impact>
+inline CcdStatistics advance_continuous_group_impl(std::vector<CcdMotion> &bodies, float dt,
+                                                   const CcdSettings &settings,
+                                                   const Filter &filter, const Impact &impact,
+                                                   CcdWorkspace *workspace,
+                                                   bool stationary_changed,
+                                                   const CcdIslands &islands) {
+    std::optional<CcdWorkspace> local;
+    auto &scratch = workspace ? *workspace : local.emplace();
     CcdStatistics stats;
     if (!std::isfinite(dt) || dt <= 0)
         return stats;
@@ -570,9 +597,10 @@ inline CcdStatistics advance_continuous_group(std::vector<CcdMotion> &bodies, fl
         movers.clear();
         std::size_t immovable = 0;
         for (std::size_t i = 0; i < bodies.size(); ++i)
-            if (bodies[i].dynamic || bodies[i].kinematic)
-                movers.push_back(i);
-            else
+            if (bodies[i].dynamic || bodies[i].kinematic) {
+                if (!partitioned || islands.of[i] != CcdIslands::kSkipIsland)
+                    movers.push_back(i);
+            } else
                 ++immovable;
         if (immovable != scratch.stationary_seen)
             scratch.stationary_valid = false;
@@ -597,10 +625,11 @@ inline CcdStatistics advance_continuous_group(std::vector<CcdMotion> &bodies, fl
             if (bodies[island_members[k]].moves())
                 bodies[island_members[k]].integrate(duration);
     };
-    for (auto &b : bodies)
-        b.blocked = false;
+    for (std::size_t idx : movers)
+        bodies[idx].blocked = false;
     if (!settings.enabled) {
-        advance(0, dt);
+        for (std::size_t island = 0; island < island_count; ++island)
+            advance(island, dt);
         stats.advanced_time = dt;
         return stats;
     }
@@ -609,18 +638,27 @@ inline CcdStatistics advance_continuous_group(std::vector<CcdMotion> &bodies, fl
     auto &zero_hits = scratch.zero_hits;
     zero_hits.clear();
     auto &bounds = scratch.bounds;
-    bounds.reserve(bodies.size());
+    bounds.reserve(movers.size());
     auto &stationary = scratch.stationary;
+    auto &stationary_prefix_max = scratch.stationary_prefix_max;
     if (stationary_changed)
         scratch.stationary_valid = false;
     auto &hits = scratch.hits;
-    hits.reserve(bodies.size());
+    hits.reserve(movers.size());
     auto sort_stationary = [&](bool vertical) {
         std::sort(stationary.begin(), stationary.end(), [vertical](const auto &a, const auto &b) {
             const float la = vertical ? a.box.min.y : a.box.min.x;
             const float lb = vertical ? b.box.min.y : b.box.min.x;
             return la == lb ? a.i < b.i : la < lb;
         });
+        stationary_prefix_max.resize(stationary.size());
+        float running = -std::numeric_limits<float>::infinity();
+        for (std::size_t k = 0; k < stationary.size(); ++k) {
+            const float u = vertical ? stationary[k].box.max.y : stationary[k].box.max.x;
+            if (u > running)
+                running = u;
+            stationary_prefix_max[k] = running;
+        }
         scratch.stationary_axis = vertical ? 1 : 0;
     };
     // Bodies that cannot move at all are indexed separately. Their bound is the
@@ -635,6 +673,8 @@ inline CcdStatistics advance_continuous_group(std::vector<CcdMotion> &bodies, fl
         scratch.stationary_seen = 0;
         Vec2 low{std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity()};
         Vec2 high{-low.x, -low.y};
+        AABB all{};
+        bool has_any = false;
         for (std::size_t i = 0; i < bodies.size(); ++i) {
             auto &x = bodies[i];
             if (x.dynamic || x.kinematic)
@@ -660,22 +700,50 @@ inline CcdStatistics advance_continuous_group(std::vector<CcdMotion> &bodies, fl
             if (!initialized)
                 continue;
             stationary.push_back({i, total});
+            if (!has_any) {
+                all = total;
+                has_any = true;
+            } else {
+                all.min.x = std::min(all.min.x, total.min.x);
+                all.min.y = std::min(all.min.y, total.min.y);
+                all.max.x = std::max(all.max.x, total.max.x);
+                all.max.y = std::max(all.max.y, total.max.y);
+            }
             Vec2 center = (total.min + total.max) * .5f;
             low.x = std::min(low.x, center.x);
             low.y = std::min(low.y, center.y);
             high.x = std::max(high.x, center.x);
             high.y = std::max(high.y, center.y);
         }
+        scratch.stationary_total = has_any ? all : AABB{{1, 1}, {-1, -1}};
         // Ordered on the axis the stationary set itself spreads along, which is
         // stable for as long as the set is, so the sort is paid once.
         sort_stationary(high.y - low.y > high.x - low.x);
         scratch.stationary_valid = true;
     };
+    stationary_index();
+    if (partitioned && !stationary.empty() && scratch.stationary_axis != (islands.vertical ? 1 : 0))
+        sort_stationary(islands.vertical);
     // Solve one island at a time. Every mover belongs to exactly one island,
     // and no two islands can see each other, so each is carried to its own end
     // of step. Advancing the whole group to the earliest impact and then
     // rescanning every mover is what made an unrelated bullet expensive.
     for (std::size_t island = 0; island < island_count; ++island) {
+        const std::size_t island_begin = island_offset[island];
+        const std::size_t island_end = island_offset[island + 1];
+        if (island_begin == island_end)
+            continue;
+        // Fast path: a single-mover island with no stationary geometry cannot
+        // collide with anything at all; integrate it directly.
+        if (island_end - island_begin == 1) {
+            auto &single = bodies[island_members[island_begin]];
+            if (!single.has_motion())
+                continue;
+            if (stationary.empty()) {
+                single.integrate(dt);
+                continue;
+            }
+        }
         float remaining = dt;
         zero_hits.clear();
 
@@ -685,7 +753,7 @@ inline CcdStatistics advance_continuous_group(std::vector<CcdMotion> &bodies, fl
             float earliest = 1;
             // Sweep-and-prune over the movers; their swept extent depends on how
             // much of the step is left, so this is rebuilt after every impulse.
-            for (std::size_t m = island_offset[island]; m < island_offset[island + 1]; ++m) {
+            for (std::size_t m = island_begin; m < island_end; ++m) {
                 const std::size_t index = island_members[m];
                 auto &x = bodies[index];
                 bool initialized = false;
@@ -720,28 +788,32 @@ inline CcdStatistics advance_continuous_group(std::vector<CcdMotion> &bodies, fl
                 if (initialized)
                     bounds.push_back({index, total});
             }
+            if (bounds.size() == 1 && !scratch.stationary_total.overlaps(bounds[0].box)) {
+                advance(island, remaining);
+                break;
+            }
             // Select the axis with the greater center spread. A tall stack should
             // not enumerate every pair merely because their X projections overlap.
-            Vec2 low{std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity()};
-            Vec2 high{-low.x, -low.y};
-            for (auto &entry : bounds) {
-                Vec2 center = (entry.box.min + entry.box.max) * .5f;
-                low.x = std::min(low.x, center.x);
-                low.y = std::min(low.y, center.y);
-                high.x = std::max(high.x, center.x);
-                high.y = std::max(high.y, center.y);
+            bool vertical = partitioned ? islands.vertical : false;
+            if (!partitioned && bounds.size() > 1) {
+                Vec2 low{std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity()};
+                Vec2 high{-low.x, -low.y};
+                for (auto &entry : bounds) {
+                    Vec2 center = (entry.box.min + entry.box.max) * .5f;
+                    low.x = std::min(low.x, center.x);
+                    low.y = std::min(low.y, center.y);
+                    high.x = std::max(high.x, center.x);
+                    high.y = std::max(high.y, center.y);
+                }
+                vertical = high.y - low.y > high.x - low.x;
             }
-            // The partition orders every island on one axis, so the stationary
-            // index below is sorted once for the whole call rather than once per
-            // island. That is the one cost that must stay proportional to the
-            // world instead of to the number of islands.
-            bool vertical = partitioned ? islands.vertical
-                                        : high.y - low.y > high.x - low.x;
             auto lower = [&](const AABB &b) { return vertical ? b.min.y : b.min.x; };
             auto upper = [&](const AABB &b) { return vertical ? b.max.y : b.max.x; };
-            std::sort(bounds.begin(), bounds.end(), [&](auto &a, auto &b) {
-                return lower(a.box) == lower(b.box) ? a.i < b.i : lower(a.box) < lower(b.box);
-            });
+            if (bounds.size() > 1) {
+                std::sort(bounds.begin(), bounds.end(), [&](auto &a, auto &b) {
+                    return lower(a.box) == lower(b.box) ? a.i < b.i : lower(a.box) < lower(b.box);
+                });
+            }
             // One body pair, from the bounds that let it through to the impulse it
             // produces. The two bodies can come from either list -- two movers, or
             // a mover against the immovable geometry -- so this takes indices
@@ -758,7 +830,8 @@ inline CcdStatistics advance_continuous_group(std::vector<CcdMotion> &bodies, fl
                             auto &fx = x.colliders[fi];
                             auto &fy = y.colliders[fj];
                             if (fx.trigger || fy.trigger || !(fx.group & fy.mask) ||
-                                !(fy.group & fx.mask) || (filter && !filter(fx, fy)))
+                                !(fy.group & fx.mask) ||
+                                (ccd_callable_active(filter) && !filter(fx, fy)))
                                 continue;
                             if (settings.tight_fixture_bounds &&
                                 ccd_detail::supported(*fx.shape) && ccd_detail::supported(*fy.shape) &&
@@ -858,46 +931,56 @@ inline CcdStatistics advance_continuous_group(std::vector<CcdMotion> &bodies, fl
             // this mover reach" must not be "all of them, every iteration". Both
             // lists are ordered on the same axis, so this is a merge that carries an
             // active set between movers instead of a scan per mover.
-            stationary_index();
-            if (scratch.stationary_axis != (vertical ? 1 : 0))
-                sort_stationary(vertical);
-            {
-                auto &active = scratch.stationary_active;
-                active.clear();
-                std::size_t cursor = 0;
-                for (auto &mover : bounds) {
+            if (!stationary.empty()) {
+                if (scratch.stationary_axis != (vertical ? 1 : 0))
+                    sort_stationary(vertical);
+                if (bounds.size() == 1) {
+                    const auto &mover = bounds[0];
                     const float lo = lower(mover.box), hi = upper(mover.box);
-                    // The movers are visited in ascending lower edge, so an entry
-                    // whose upper edge is already behind the sweep line will never
-                    // be reached again.
-                    for (std::size_t k = 0; k < active.size();) {
-                        if (upper(stationary[active[k]].box) < lo) {
-                            active[k] = active.back();
-                            active.pop_back();
-                        } else
-                            ++k;
-                    }
-                    while (cursor < stationary.size() && lower(stationary[cursor].box) <= hi)
-                        active.push_back(cursor++);
-                    for (std::size_t slot : active) {
-                        // This is the counter that must not follow the size of the
-                        // world: it is the number of parked obstacles a mover is
-                        // measured against, and a wall a hundred metres away may
-                        // not appear in it.
+                    auto upper_it = std::upper_bound(
+                        stationary.begin(), stationary.end(), hi,
+                        [&](float value, const auto &entry) { return value < lower(entry.box); });
+                    std::size_t k = std::size_t(upper_it - stationary.begin());
+                    while (k > 0) {
+                        --k;
+                        if (stationary_prefix_max[k] < lo)
+                            break;
+                        if (upper(stationary[k].box) < lo)
+                            continue;
                         ++stats.stationary_tests;
                         ++stats.bounds_tests;
-                        if (!mover.box.overlaps(stationary[slot].box))
+                        if (!mover.box.overlaps(stationary[k].box))
                             continue;
-                        const std::size_t other = stationary[slot].i;
-                        // The cached index is only trusted while the split it was
-                        // built from still holds. Bodies cannot change list inside
-                        // an advance, but the cache can predate a type flip, so an
-                        // entry that is no longer immovable is dropped instead of
-                        // being tested -- against a mover it would be a duplicate
-                        // pair, and against a mover it never was one.
+                        const std::size_t other = stationary[k].i;
                         if (bodies[other].dynamic || bodies[other].kinematic)
                             continue;
                         test_pair(std::min(mover.i, other), std::max(mover.i, other));
+                    }
+                } else {
+                    auto &active = scratch.stationary_active;
+                    active.clear();
+                    std::size_t cursor = 0;
+                    for (auto &mover : bounds) {
+                        const float lo = lower(mover.box), hi = upper(mover.box);
+                        for (std::size_t k = 0; k < active.size();) {
+                            if (upper(stationary[active[k]].box) < lo) {
+                                active[k] = active.back();
+                                active.pop_back();
+                            } else
+                                ++k;
+                        }
+                        while (cursor < stationary.size() && lower(stationary[cursor].box) <= hi)
+                            active.push_back(cursor++);
+                        for (std::size_t slot : active) {
+                            ++stats.stationary_tests;
+                            ++stats.bounds_tests;
+                            if (!mover.box.overlaps(stationary[slot].box))
+                                continue;
+                            const std::size_t other = stationary[slot].i;
+                            if (bodies[other].dynamic || bodies[other].kinematic)
+                                continue;
+                            test_pair(std::min(mover.i, other), std::max(mover.i, other));
+                        }
                     }
                 }
             }
@@ -924,7 +1007,8 @@ inline CcdStatistics advance_continuous_group(std::vector<CcdMotion> &bodies, fl
                 bool exhausted = (a->dynamic && counts[entry.i] >= std::max(0, settings.max_impacts)) ||
                                  (b->dynamic && counts[entry.j] >= std::max(0, settings.max_impacts));
                 bool repeat =
-                    first->fraction == 0 && ++zero_hits[{entry.i, entry.j, entry.fi, entry.fj}] > 4;
+                    first->fraction == 0 &&
+                    CcdWorkspace::bump_zero_hit(zero_hits, {entry.i, entry.j, entry.fi, entry.fj}) > 4;
                 if (exhausted || !first->converged || repeat) {
                     auto reason = !first->converged ? CcdFailure::NonConvergence
                                   : exhausted       ? CcdFailure::ImpactBudget
@@ -1040,7 +1124,7 @@ inline CcdStatistics advance_continuous_group(std::vector<CcdMotion> &bodies, fl
                 if (b->dynamic)
                     ++counts[entry.j];
                 ++stats.impacts;
-                if (impact)
+                if (ccd_callable_active(impact))
                     impact(*fa, *fb, *first);
             }
         }
@@ -1063,13 +1147,24 @@ inline CcdStatistics advance_continuous_group(std::vector<CcdMotion> &bodies, fl
 // bullet was nowhere near anything: the coupled scheduler advances every mover
 // to the earliest impact and then rescans all of them, so forty unrelated
 // impacts cost forty rescans of every moving body.
-inline CcdStatistics advance_continuous(std::vector<CcdMotion> &bodies, float dt,
-                                        const CcdSettings &settings = {},
-                                        const CcdFilter &filter = {}, const CcdImpact &impact = {},
-                                        CcdWorkspace *workspace = nullptr,
-                                        bool stationary_changed = true) {
-    CcdWorkspace local;
-    auto &scratch = workspace ? *workspace : local;
+inline CcdStatistics advance_continuous_group(std::vector<CcdMotion> &bodies, float dt,
+                                              const CcdSettings &settings = {},
+                                              const CcdFilter &filter = {},
+                                              const CcdImpact &impact = {},
+                                              CcdWorkspace *workspace = nullptr,
+                                              bool stationary_changed = true,
+                                              const CcdIslands &islands = {}) {
+    return advance_continuous_group_impl(bodies, dt, settings, filter, impact, workspace,
+                                         stationary_changed, islands);
+}
+
+template <class Filter, class Impact>
+inline CcdStatistics advance_continuous_impl(std::vector<CcdMotion> &bodies, float dt,
+                                             const CcdSettings &settings, const Filter &filter,
+                                             const Impact &impact, CcdWorkspace *workspace,
+                                             bool stationary_changed) {
+    std::optional<CcdWorkspace> local;
+    auto &scratch = workspace ? *workspace : local.emplace();
     CcdStatistics total;
     if (!std::isfinite(dt) || dt <= 0)
         return total;
@@ -1079,8 +1174,9 @@ inline CcdStatistics advance_continuous(std::vector<CcdMotion> &bodies, float dt
     sleepers.clear();
     auto &active = scratch.active;
     active.clear();
-    bool hazard = false;       // A mover that can reach geometry which is not.
+    bool hazard = false;            // A mover that can reach geometry which is not.
     bool sleeper_bullet = false;
+    bool sleeper_kinematic = false; // Stationary kinematics can still block normal dynamics.
     for (std::size_t i = 0; i < bodies.size(); ++i) {
         auto &b = bodies[i];
         b.blocked = false;
@@ -1088,24 +1184,31 @@ inline CcdStatistics advance_continuous(std::vector<CcdMotion> &bodies, float dt
             statics.push_back(i);
             continue;
         }
-        if (b.moves())
+        if (b.has_motion()) {
             active.push_back(i);
-        else if (b.dynamic) {
+            hazard |= b.bullet || b.kinematic;
+        } else {
             sleepers.push_back(i);
             sleeper_bullet |= b.bullet;
-            continue;
+            sleeper_kinematic |= b.kinematic;
         }
-        hazard |= b.bullet || b.kinematic;
     }
-    // Every island is a group of its own, so the stationary index -- which holds
-    // group indices -- is rebuilt for each one. Past a handful of immovable
-    // bodies that stops being a trade worth making: with walls and terrain the
-    // group scheduler builds that index once and reuses it, and that is the
-    // right tool there.
-    if (!settings.enabled || statics.size() > 16)
-        return advance_continuous_group(bodies, dt, settings, filter, impact, &scratch,
-                                        stationary_changed);
     if (active.empty()) {
+        total.advanced_time = dt;
+        return total;
+    }
+    if (!settings.enabled) {
+        for (std::size_t i : active)
+            bodies[i].integrate(dt);
+        total.advanced_time = dt;
+        return total;
+    }
+    // Fast path when there are no static obstacles, no bullets and no moving
+    // or passive kinematics: ordinary dynamic bodies never sweep against each
+    // other, so every mover can integrate directly in O(N).
+    if (statics.empty() && !hazard && !sleeper_bullet && !sleeper_kinematic) {
+        for (std::size_t i : active)
+            bodies[i].integrate(dt);
         total.advanced_time = dt;
         return total;
     }
@@ -1114,14 +1217,12 @@ inline CcdStatistics advance_continuous(std::vector<CcdMotion> &bodies, float dt
     // to be carried by a group so that its motion is integrated.
     auto &bounds = scratch.island_bounds;
     bounds.clear();
-    for (std::size_t i : active) {
+    auto compute_swept_body = [&](std::size_t i) -> AABB {
         auto &x = bodies[i];
         AABB total_box{};
         bool initialized = false;
         for (auto &f : x.colliders) {
             auto sweep = x.sweep(dt, f);
-            // Rotation pivots on the centroid, so the bound must also cover the
-            // lever from the body origin to the centroid.
             const float reach = x.local_center.length();
             const bool turning = std::abs(sweep.end.angle - sweep.start.angle) >= 1e-8f;
             auto part = turning ? ccd_detail::swept_bounds(*f.shape, sweep)
@@ -1150,7 +1251,53 @@ inline CcdStatistics advance_continuous(std::vector<CcdMotion> &bodies, float dt
                           std::numeric_limits<float>::infinity()},
                          {-std::numeric_limits<float>::infinity(),
                           -std::numeric_limits<float>::infinity()}};
-        bounds.push_back({i, total_box});
+        return total_box;
+    };
+    // When there are no static obstacles and no passive bullets/kinematics,
+    // plain non-bullet dynamics can only collide with active bullets/kinematics.
+    // Any non-bullet dynamic whose swept AABB stays clear of that hazard union
+    // can be integrated immediately and skipped by sorting/partitioning.
+    if (statics.empty() && !sleeper_bullet && !sleeper_kinematic) {
+        AABB hazard_union{};
+        bool has_hazard_box = false;
+        for (std::size_t i : active) {
+            if (!bodies[i].bullet && !bodies[i].kinematic)
+                continue;
+            const AABB box = compute_swept_body(i);
+            bounds.push_back({i, box});
+            if (box.min.x <= box.max.x) {
+                if (!has_hazard_box) {
+                    hazard_union = box;
+                    has_hazard_box = true;
+                } else {
+                    hazard_union.min.x = std::min(hazard_union.min.x, box.min.x);
+                    hazard_union.min.y = std::min(hazard_union.min.y, box.min.y);
+                    hazard_union.max.x = std::max(hazard_union.max.x, box.max.x);
+                    hazard_union.max.y = std::max(hazard_union.max.y, box.max.y);
+                }
+            }
+        }
+        for (std::size_t i : active) {
+            if (bodies[i].bullet || bodies[i].kinematic)
+                continue;
+            if (!has_hazard_box) {
+                bodies[i].integrate(dt);
+                continue;
+            }
+            const AABB box = compute_swept_body(i);
+            if (!(box.min.x <= box.max.x) || !box.overlaps(hazard_union)) {
+                bodies[i].integrate(dt);
+                continue;
+            }
+            bounds.push_back({i, box});
+        }
+        if (bounds.empty()) {
+            total.advanced_time = dt;
+            return total;
+        }
+    } else {
+        for (std::size_t i : active)
+            bounds.push_back({i, compute_swept_body(i)});
     }
     const std::size_t movers = bounds.size();
     auto &parent = scratch.island_parent;
@@ -1185,83 +1332,143 @@ inline CcdStatistics advance_continuous(std::vector<CcdMotion> &bodies, float dt
     const bool vertical = high.y - low.y > high.x - low.x;
     auto lower_edge = [&](const AABB &b) { return vertical ? b.min.y : b.min.x; };
     auto upper_edge = [&](const AABB &b) { return vertical ? b.max.y : b.max.x; };
-    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
-        return lower_edge(bounds[a].box) == lower_edge(bounds[b].box)
-                   ? a < b
-                   : lower_edge(bounds[a].box) < lower_edge(bounds[b].box);
-    });
-    // A sleeping body can still be reached -- and the impulse that wakes it will
-    // throw it somewhere this partition does not describe -- so the partition is
-    // only taken while no mover can touch one. Answering that is one sweep over
-    // bounds that are fixed for the step, rather than the per-iteration pass the
-    // group scheduler makes over the same bodies, so a world that carries a
-    // mover which can reach nothing new still gets its islands.
-    if (!sleepers.empty() && (hazard || sleeper_bullet)) {
-        auto &sleep_bounds = scratch.sleeper_bounds;
-        sleep_bounds.clear();
-        for (std::size_t i : sleepers) {
-            auto &x = bodies[i];
-            AABB box{};
-            bool initialized = false;
-            for (auto &f : x.colliders) {
-                auto part = compute_aabb(*f.shape, x.sweep(0.0f, f).at(0));
-                if (!initialized) {
-                    box = part;
-                    initialized = true;
+    if (movers > 1) {
+        std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+            return lower_edge(bounds[a].box) == lower_edge(bounds[b].box)
+                       ? a < b
+                       : lower_edge(bounds[a].box) < lower_edge(bounds[b].box);
+        });
+    }
+    // A sleeping or zero-velocity body can still be reached -- and the impulse
+    // that wakes it will throw it somewhere this partition does not describe --
+    // so the partition is only taken while no mover can touch one.
+    if (!sleepers.empty() && (hazard || sleeper_bullet || sleeper_kinematic)) {
+        bool reachable = false;
+        if (movers <= 8) {
+            AABB active_union{};
+            bool has_union = false;
+            for (const auto &entry : bounds) {
+                if (!(entry.box.min.x <= entry.box.max.x))
+                    continue;
+                const auto &mover = bodies[entry.i];
+                if (!mover.bullet && !mover.kinematic && !sleeper_bullet && !sleeper_kinematic)
+                    continue;
+                if (!has_union) {
+                    active_union = entry.box;
+                    has_union = true;
                 } else {
-                    box.min.x = std::min(box.min.x, part.min.x);
-                    box.min.y = std::min(box.min.y, part.min.y);
-                    box.max.x = std::max(box.max.x, part.max.x);
-                    box.max.y = std::max(box.max.y, part.max.y);
+                    active_union.min.x = std::min(active_union.min.x, entry.box.min.x);
+                    active_union.min.y = std::min(active_union.min.y, entry.box.min.y);
+                    active_union.max.x = std::max(active_union.max.x, entry.box.max.x);
+                    active_union.max.y = std::max(active_union.max.y, entry.box.max.y);
                 }
             }
-            if (initialized)
-                sleep_bounds.push_back({i, box});
-        }
-        std::sort(sleep_bounds.begin(), sleep_bounds.end(), [&](auto &a, auto &b) {
-            return lower_edge(a.box) == lower_edge(b.box) ? a.i < b.i
-                                                          : lower_edge(a.box) < lower_edge(b.box);
-        });
-        auto &sleep_line = scratch.sleeper_line;
-        sleep_line.clear();
-        std::size_t cursor = 0;
-        bool reachable = false;
-        for (std::size_t oi = 0; oi < movers && !reachable; ++oi) {
-            const std::size_t k = order[oi];
-            const float begin = lower_edge(bounds[k].box), end = upper_edge(bounds[k].box);
-            for (std::size_t s = 0; s < sleep_line.size();) {
-                if (upper_edge(sleep_bounds[sleep_line[s]].box) < begin) {
-                    sleep_line[s] = sleep_line.back();
-                    sleep_line.pop_back();
-                } else
-                    ++s;
+            if (has_union) {
+                for (std::size_t i : sleepers) {
+                    auto &x = bodies[i];
+                    if (!hazard && !x.bullet && !x.kinematic)
+                        continue;
+                    AABB box{};
+                    bool initialized = false;
+                    for (auto &f : x.colliders) {
+                        const Transform t = f.local.position.x == 0 && f.local.position.y == 0 &&
+                                                    f.local.angle == 0
+                                                ? *x.transform
+                                                : x.sweep(0.0f, f).at(0);
+                        auto part = compute_aabb(*f.shape, t);
+                        if (!initialized) {
+                            box = part;
+                            initialized = true;
+                        } else {
+                            box.min.x = std::min(box.min.x, part.min.x);
+                            box.min.y = std::min(box.min.y, part.min.y);
+                            box.max.x = std::max(box.max.x, part.max.x);
+                            box.max.y = std::max(box.max.y, part.max.y);
+                        }
+                    }
+                    if (!initialized || !active_union.overlaps(box))
+                        continue;
+                    for (const auto &entry : bounds) {
+                        const auto &mover = bodies[entry.i];
+                        if (mover.dynamic && !mover.bullet && !x.bullet && !x.kinematic)
+                            continue;
+                        if (entry.box.overlaps(box)) {
+                            reachable = true;
+                            break;
+                        }
+                    }
+                    if (reachable)
+                        break;
+                }
             }
-            while (cursor < sleep_bounds.size() && lower_edge(sleep_bounds[cursor].box) <= end)
-                sleep_line.push_back(cursor++);
-            auto &mover = bodies[bounds[k].i];
-            for (std::size_t s : sleep_line) {
-                auto &sleeping = bodies[sleep_bounds[s].i];
-                // Both dynamics, neither of them a bullet: the pair test skips
-                // it, so a settled stack does not cost anyone its partition.
-                if (mover.dynamic && !mover.bullet && !sleeping.bullet)
+        } else {
+            auto &sleep_bounds = scratch.sleeper_bounds;
+            sleep_bounds.clear();
+            for (std::size_t i : sleepers) {
+                auto &x = bodies[i];
+                if (!hazard && !x.bullet && !x.kinematic)
                     continue;
-                if (bounds[k].box.overlaps(sleep_bounds[s].box)) {
-                    reachable = true;
-                    break;
+                AABB box{};
+                bool initialized = false;
+                for (auto &f : x.colliders) {
+                    const Transform t = f.local.position.x == 0 && f.local.position.y == 0 &&
+                                                f.local.angle == 0
+                                            ? *x.transform
+                                            : x.sweep(0.0f, f).at(0);
+                    auto part = compute_aabb(*f.shape, t);
+                    if (!initialized) {
+                        box = part;
+                        initialized = true;
+                    } else {
+                        box.min.x = std::min(box.min.x, part.min.x);
+                        box.min.y = std::min(box.min.y, part.min.y);
+                        box.max.x = std::max(box.max.x, part.max.x);
+                        box.max.y = std::max(box.max.y, part.max.y);
+                    }
+                }
+                if (initialized)
+                    sleep_bounds.push_back({i, box});
+            }
+            std::sort(sleep_bounds.begin(), sleep_bounds.end(), [&](auto &a, auto &b) {
+                return lower_edge(a.box) == lower_edge(b.box) ? a.i < b.i
+                                                              : lower_edge(a.box) < lower_edge(b.box);
+            });
+            auto &sleep_line = scratch.sleeper_line;
+            sleep_line.clear();
+            std::size_t cursor = 0;
+            for (std::size_t oi = 0; oi < movers && !reachable; ++oi) {
+                const std::size_t k = order[oi];
+                const float begin = lower_edge(bounds[k].box), end = upper_edge(bounds[k].box);
+                for (std::size_t s = 0; s < sleep_line.size();) {
+                    if (upper_edge(sleep_bounds[sleep_line[s]].box) < begin) {
+                        sleep_line[s] = sleep_line.back();
+                        sleep_line.pop_back();
+                    } else
+                        ++s;
+                }
+                while (cursor < sleep_bounds.size() && lower_edge(sleep_bounds[cursor].box) <= end)
+                    sleep_line.push_back(cursor++);
+                auto &mover = bodies[bounds[k].i];
+                for (std::size_t s : sleep_line) {
+                    auto &sleeping = bodies[sleep_bounds[s].i];
+                    if (mover.dynamic && !mover.bullet && !sleeping.bullet && !sleeping.kinematic)
+                        continue;
+                    if (bounds[k].box.overlaps(sleep_bounds[s].box)) {
+                        reachable = true;
+                        break;
+                    }
                 }
             }
         }
         if (reachable)
-            return advance_continuous_group(bodies, dt, settings, filter, impact, &scratch,
-                                            stationary_changed);
+            return advance_continuous_group_impl(bodies, dt, settings, filter, impact, &scratch,
+                                                 stationary_changed, CcdIslands{});
     }
     auto &line = scratch.island_line;
     line.clear();
     for (std::size_t oi = 0; oi < movers; ++oi) {
         const std::size_t k = order[oi];
         const float begin = lower_edge(bounds[k].box);
-        // The sweep line only moves forward, so an entry whose upper edge is
-        // already behind it will never be reached again.
         for (std::size_t s = 0; s < line.size();) {
             if (upper_edge(bounds[line[s]].box) < begin) {
                 line[s] = line.back();
@@ -1272,10 +1479,6 @@ inline CcdStatistics advance_continuous(std::vector<CcdMotion> &bodies, float dt
         auto &x = bodies[bounds[k].i];
         for (std::size_t m : line) {
             auto &y = bodies[bounds[m].i];
-            // The relation is exactly the one the pair test uses, so that every
-            // pair CCD will look at ends up inside a single island: two
-            // dynamics only meet when one of them is a bullet, and anything a
-            // kinematic body sweeps through is a pair regardless.
             if (x.dynamic && y.dynamic && !x.bullet && !y.bullet)
                 continue;
             if (!x.dynamic && !y.dynamic)
@@ -1288,9 +1491,6 @@ inline CcdStatistics advance_continuous(std::vector<CcdMotion> &bodies, float dt
         }
         line.push_back(k);
     }
-    // Label each mover with its island. Ascending order means an island is named
-    // after its lowest member, so the numbering does not depend on the order the
-    // unions happened to be made in.
     auto &island_of = scratch.island_of;
     island_of.assign(movers, movers);
     auto &root_id = scratch.island_root;
@@ -1302,19 +1502,25 @@ inline CcdStatistics advance_continuous(std::vector<CcdMotion> &bodies, float dt
             root_id[r] = islands++;
         island_of[k] = root_id[r];
     }
-    // Hand the partition to the group scheduler instead of slicing the world
-    // into one group per island. The stationary index is built from the bodies
-    // that cannot move, and rebuilding it once per island was the entire reason
-    // the partition used to be limited to a handful of walls; inside one call it
-    // is built once and every island reads it.
+    // Mark all non-moving bodies with `kSkipIsland` so `advance_continuous_group_impl`
+    // never merges sleeping/stationary bodies into island 0.
     auto &body_island = scratch.body_island;
-    body_island.assign(bodies.size(), 0);
+    body_island.assign(bodies.size(), CcdIslands::kSkipIsland);
     for (std::size_t k = 0; k < movers; ++k)
         body_island[bounds[k].i] = island_of[k];
-    total = advance_continuous_group(bodies, dt, settings, filter, impact, &scratch,
-                                     stationary_changed,
-                                     CcdIslands{body_island.data(), islands, vertical});
+    total = advance_continuous_group_impl(bodies, dt, settings, filter, impact, &scratch,
+                                          stationary_changed,
+                                          CcdIslands{body_island.data(), islands, vertical});
     total.advanced_time = dt;
     return total;
+}
+
+inline CcdStatistics advance_continuous(std::vector<CcdMotion> &bodies, float dt,
+                                        const CcdSettings &settings = {},
+                                        const CcdFilter &filter = {}, const CcdImpact &impact = {},
+                                        CcdWorkspace *workspace = nullptr,
+                                        bool stationary_changed = true) {
+    return advance_continuous_impl(bodies, dt, settings, filter, impact, workspace,
+                                   stationary_changed);
 }
 } // namespace butter::physics2d

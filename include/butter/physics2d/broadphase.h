@@ -97,6 +97,29 @@ class DynamicTree {
         return true;
     }
 
+    // Visit every leaf proxy whose fat box overlaps `box`. Used to maintain
+    // a symmetric fat-box adjacency superset so moving bodies that remain
+    // inside their fat box do not need to re-traverse the tree every step.
+    template <class Visitor> void query_fat(const AABB &box, Visitor &&visit) const {
+        if (root_ == null_node)
+            return;
+        auto &stack = query_stack_;
+        stack.clear();
+        stack.push_back(root_);
+        while (!stack.empty()) {
+            const std::uint32_t index = stack.back();
+            stack.pop_back();
+            if (!nodes_[index].box.overlaps(box))
+                continue;
+            if (nodes_[index].leaf()) {
+                visit(nodes_[index].payload);
+                continue;
+            }
+            stack.push_back(nodes_[index].child1);
+            stack.push_back(nodes_[index].child2);
+        }
+    }
+
     // Visit every proxy whose bounds inflated by `margin` overlap `box`. This
     // is deliberately the same predicate callers apply themselves, so the tree
     // never hides a pair the caller would have accepted.
