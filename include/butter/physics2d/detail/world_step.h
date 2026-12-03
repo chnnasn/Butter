@@ -26,6 +26,7 @@
                     p->wake();
             }
             if (p->is_dynamic()) {
+                any_dynamic_awake_this_step_ = true;
                 p->velocity += (config_.gravity + p->force * p->inverse_mass) * dt;
                 p->angular_velocity += p->torque * p->inverse_inertia * dt;
             }
@@ -71,6 +72,8 @@
         // overwrite the rest. With one window this is an identity.
         if (first)
             ccd_frame_totals_ = {};
+        const bool want_events =
+            has_event_bodies || !active_contacts_.empty() || !active_triggers_.empty();
         if (stationary) {
             CcdStatistics idle;
             idle.advanced_time = dt;
@@ -78,7 +81,7 @@
             ccd_statistics_ = ccd_frame_totals_;
             ++step_statistics_.stationary_steps;
         } else {
-            auto ccd_start = Clock::now();
+            auto ccd_start = detail_clock();
             step_continuous(dt);
             step_statistics_.ccd_ms += milliseconds(ccd_start);
             ccd_frame_totals_.accumulate(ccd_statistics_);
@@ -94,31 +97,31 @@
         // the pose the frame ended in. With a single window this is the same
         // place as before.
         if (last) {
-        auto event_start = Clock::now();
-        if (contact_build_ran_ &&
-            (has_event_bodies || !active_contacts_.empty() || !active_triggers_.empty())) {
+        auto event_start = detail_clock();
+        if (contact_build_ran_ && want_events) {
         current_triggers_.clear();
         current_contacts_.clear();
         for_each_candidate_pair([&](std::size_t i, std::size_t j) {
             Body &a = *bodies_[i];
             Body &b = *bodies_[j];
-            visit_pairs(a, b, [&](Fixture &fa, Fixture &fb) {
+            visit_pair_views(a, b, [&](const FixtureView &fa, const FixtureView &fb) {
                 if (a.use_default_shape && b.use_default_shape && !fa.trigger && !fb.trigger)
                     return; // Legacy solid bodies have no fixture contact events.
                 Contact c;
                 if (!allowed(fa, fb))
                     return;
+                const ContactKey key_ab = contact_key(fa, fb);
                 // Velocity solving has not changed geometry since detection.
                 // Solid event membership uses that same result; triggers still
                 // need their own overlap test because they create no constraints.
                 bool touching =
                     !fa.trigger && !fb.trigger
-                        ? std::binary_search(solid_contacts_.begin(), solid_contacts_.end(),
-                                             contact_key(fa, fb))
-                        : test(fa.shape, fixture_transform(fa), fb.shape, fixture_transform(fb), c);
+                        ? std::binary_search(solid_contacts_.begin(), solid_contacts_.end(), key_ab)
+                        : test(*fa.shape, fixture_transform_view(fa), *fb.shape,
+                               fixture_transform_view(fb), c);
                 if (!touching)
                     return;
-                if (!contact_cache_.contains(contact_key(fa, fb))) {
+                if (!contact_cache_.contains(key_ab)) {
                     if (fa.body->type == BodyType::Dynamic && fa.body->sleeping)
                         fa.body->wake();
                     if (fb.body->type == BodyType::Dynamic && fb.body->sleeping)
@@ -127,11 +130,11 @@
                 if (a.use_default_shape && b.use_default_shape) {
                     if (fa.trigger || fb.trigger)
                         current_triggers_.push_back(pair_key(i, j));
-                } else if (!a.use_default_shape && !b.use_default_shape) {
-                    auto key = std::make_pair(&fa, &fb);
+                } else if (fa.fixture && fb.fixture) {
+                    auto key = std::make_pair(fa.fixture, fb.fixture);
                     current_contacts_.push_back(key);
                     if (insert_active_contact(key) && on_contact)
-                        on_contact(fa, fb, true);
+                        on_contact(*fa.fixture, *fb.fixture, true);
                 }
             });
         });
@@ -180,12 +183,13 @@
         // Kinematics have been integrated by now, so this is the pose the
         // position solver will see. Static obstacles are re-filed once and then
         // never touched again.
-        auto obstacle_start = Clock::now();
+        auto obstacle_start = detail_clock();
         sync_obstacles();
         step_statistics_.cache_ms += milliseconds(obstacle_start);
-        auto position_start = Clock::now();
+        auto position_start = detail_clock();
         const int pos_iterations =
             config_.position_iterations > 0 ? config_.position_iterations : config_.solver_iterations;
+        const bool guard_joints = config_.ccd.enabled && obstacle_tree_.size() > 0;
         for (int iteration = 0; iteration < pos_iterations; ++iteration) {
             for (const SolverIsland &island : solver_islands_) {
                 // Springs fold their whole response into solve(), so they only
@@ -196,9 +200,16 @@
                     if (joint.spring_stiffness > 0)
                         continue;
                     auto ta = joint.a->transform, tb = joint.b->transform;
-                    joint.solve_position(dt);
-                    guard_projection(*joint.a, ta, body_projection_radius(joint.a->slot));
-                    guard_projection(*joint.b, tb, body_projection_radius(joint.b->slot));
+                    if (joint.kind == JointKind::Hinge)
+                        static_cast<HingeJoint &>(joint).solve_position_fast();
+                    else
+                        joint.solve_position(dt);
+                    if (guard_joints) {
+                        if (joint.a->is_dynamic())
+                            guard_projection(*joint.a, ta, body_projection_radius(joint.a->slot));
+                        if (joint.b->is_dynamic())
+                            guard_projection(*joint.b, tb, body_projection_radius(joint.b->slot));
+                    }
                     if (!config_.track_direct_field_writes) {
                         if (joint.a->is_dynamic())
                             engine_mutations_.mark(joint.a->slot);
@@ -229,21 +240,24 @@
                 (p->force.length_squared() > 0 || p->torque != 0 ||
                  p->velocity.length_squared() > 0 || p->angular_velocity != 0))
                 p->wake();
+            if (p->is_dynamic())
+                any_dynamic_awake_this_step_ = true;
             if (p->bullet)
                 need_ccd_substep = true;
         }
         // Build contacts, islands and obstacle index once for the frame.
         build_constraints(window, true);
         build_solver_islands();
-        auto obstacle_start = Clock::now();
+        auto obstacle_start = detail_clock();
         sync_obstacles();
         step_statistics_.cache_ms += milliseconds(obstacle_start);
         ccd_frame_totals_ = {};
         bool any_moved_this_frame = false;
-        const int pos_iterations =
-            config_.position_iterations > 0
-                ? config_.position_iterations
-                : config_.solver_iterations;
+        const int pos_iterations = config_.position_iterations > 0
+                                       ? config_.position_iterations
+                                       : std::min(config_.solver_iterations, 3);
+        const int relax_iterations =
+            config_.relaxation_iterations > 0 ? config_.relaxation_iterations : 1;
         for (int s = 0; s < substeps; ++s) {
             const bool last = (s + 1 == substeps);
             bool any_moving = false;
@@ -313,7 +327,7 @@
                 ccd_frame_totals_.accumulate(idle);
                 ++step_statistics_.stationary_steps;
             } else if (config_.ccd.enabled && fast_mover) {
-                auto ccd_start = Clock::now();
+                auto ccd_start = detail_clock();
                 step_continuous(window);
                 step_statistics_.ccd_ms += milliseconds(ccd_start);
                 ccd_frame_totals_.accumulate(ccd_statistics_);
@@ -336,12 +350,13 @@
                 ccd_frame_totals_.accumulate(disc);
             }
             if (config_.contact_hertz > 0) {
-                solve_velocities(window, false);
+                solve_velocities(window, false, false, relax_iterations);
                 if (!config_.interleave_joints)
-                    solve_joint_velocities(window);
+                    solve_joint_velocities(window, relax_iterations);
             } else {
-                auto position_start = Clock::now();
+                auto position_start = detail_clock();
                 const std::size_t corrections_before = step_statistics_.position_corrections;
+                const bool guard_joints = config_.ccd.enabled && obstacle_tree_.size() > 0;
                 for (int iteration = 0; iteration < pos_iterations; ++iteration) {
                     for (const SolverIsland &island : solver_islands_) {
                         for (std::size_t k = island.joint_begin; k < island.joint_end; ++k) {
@@ -349,9 +364,18 @@
                             if (joint.spring_stiffness > 0)
                                 continue;
                             auto ta = joint.a->transform, tb = joint.b->transform;
-                            joint.solve_position(window);
-                            guard_projection(*joint.a, ta, body_projection_radius(joint.a->slot));
-                            guard_projection(*joint.b, tb, body_projection_radius(joint.b->slot));
+                            if (joint.kind == JointKind::Hinge)
+                                static_cast<HingeJoint &>(joint).solve_position_fast();
+                            else
+                                joint.solve_position(window);
+                            if (guard_joints) {
+                                if (joint.a->is_dynamic())
+                                    guard_projection(*joint.a, ta,
+                                                     body_projection_radius(joint.a->slot));
+                                if (joint.b->is_dynamic())
+                                    guard_projection(*joint.b, tb,
+                                                     body_projection_radius(joint.b->slot));
+                            }
                             if (joint.a->transform.position != ta.position ||
                                 joint.a->transform.angle != ta.angle ||
                                 joint.b->transform.position != tb.position ||
@@ -383,28 +407,29 @@
             // `contacts_unchanged` cannot skip rebuilding against those poses.
             if (any_moved_this_frame)
                 contacts_stale_ = true;
-            auto event_start = Clock::now();
+            auto event_start = detail_clock();
             current_triggers_.clear();
             current_contacts_.clear();
             for_each_candidate_pair([&](std::size_t i, std::size_t j) {
                 Body &a = *bodies_[i];
                 Body &b = *bodies_[j];
-                visit_pairs(a, b, [&](Fixture &fa, Fixture &fb) {
+                visit_pair_views(a, b, [&](const FixtureView &fa, const FixtureView &fb) {
                     if (a.use_default_shape && b.use_default_shape && !fa.trigger && !fb.trigger)
                         return;
                     Contact c;
                     if (!allowed(fa, fb))
                         return;
-                    if (!test(fa.shape, fixture_transform(fa), fb.shape, fixture_transform(fb), c))
+                    if (!test(*fa.shape, fixture_transform_view(fa), *fb.shape,
+                              fixture_transform_view(fb), c))
                         return;
                     if (a.use_default_shape && b.use_default_shape) {
                         if (fa.trigger || fb.trigger)
                             current_triggers_.push_back(pair_key(i, j));
-                    } else if (!a.use_default_shape && !b.use_default_shape) {
-                        auto key = std::make_pair(&fa, &fb);
+                    } else if (fa.fixture && fb.fixture) {
+                        auto key = std::make_pair(fa.fixture, fb.fixture);
                         current_contacts_.push_back(key);
                         if (insert_active_contact(key) && on_contact)
-                            on_contact(fa, fb, true);
+                            on_contact(*fa.fixture, *fb.fixture, true);
                     }
                 });
             });
@@ -483,7 +508,8 @@
             return std::nullopt;
         std::optional<RaycastHit> best;
         auto consider = [&](std::size_t index, const Shape &shape, const Transform &t) {
-            if (auto hit = ray_shape(origin, direction, max_distance, shape, t, index))
+            const float limit = best ? best->distance : max_distance;
+            if (auto hit = ray_shape_unit(origin, direction, limit, shape, t, index))
                 if (!best || hit->distance < best->distance)
                     best = hit;
         };

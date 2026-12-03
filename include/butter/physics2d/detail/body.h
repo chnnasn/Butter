@@ -337,7 +337,10 @@ inline Transform fixture_transform(const Fixture &fixture, Rot body_rot) {
 }
 
 inline Transform fixture_transform(const Fixture &fixture) {
-    return fixture_transform(fixture, Rot(fixture.body->transform.angle));
+    const auto &t = fixture.body->transform;
+    if (fixture.local.position.x == 0 && fixture.local.position.y == 0)
+        return {t.position, t.angle + fixture.local.angle};
+    return fixture_transform(fixture, Rot(t.angle));
 }
 
 } // namespace butter::physics2d

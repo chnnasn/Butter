@@ -87,6 +87,7 @@
     void grow_slots(std::size_t count) {
         body_first_proxy_.resize(count, kNoFixture);
         body_bounds_.resize(count, AABB{});
+        body_radius_.resize(count, -1.0f);
         sync_transform_.resize(count);
         sync_type_.resize(count);
         sync_hash_.resize(count, 0);
@@ -129,6 +130,8 @@
         body_first_proxy_[index] = kNoFixture;
         if (index < body_bounds_.size())
             body_bounds_[index] = AABB{};
+        if (index < body_radius_.size())
+            body_radius_[index] = -1.0f;
     }
     // Take one body's obstacle proxies out of the obstacle tree. Same shape as
     // `drop_body_proxies`: the tree's node ids come from a free list, so only
@@ -166,6 +169,8 @@
         if (config_.enable_broadphase)
             refresh_fat_neighbors(index);
         refresh_pairs(index, margin);
+        if (body.type != BodyType::Dynamic)
+            obstacle_dirty_slots_.push_back(index);
         if (external_mutations_)
             external_mutations_->mark(std::uint32_t(index));
     }
@@ -194,27 +199,52 @@
         f.restitution_threshold = 0;
         return f;
     }
-    // The legacy single-shape body has no Fixture of its own, so a temporary one
-    // stands in for it. Both sides used to build that temporary unconditionally,
-    // which meant two throwaway Fixture values (each carrying a Shape variant and
-    // a Material) for every candidate pair even though the explicit-fixture case
-    // never looks at them. They are now built only for the side that needs one.
-    template <class F> static void visit_pairs(Body &a, Body &b, F &&fn) {
+    struct FixtureView {
+        Body *body{};
+        Fixture *fixture{}; // nullptr for legacy default-shape body
+        const Shape *shape{};
+        Transform local{};
+        Material material{};
+        float restitution_threshold{};
+        std::uint32_t collision_group{1};
+        std::uint32_t collision_mask{0xffffffffu};
+        bool trigger{false};
+        static FixtureView from_body(Body &b) {
+            return {&b, nullptr, &b.shape, {}, b.material, 0.0f,
+                    b.collision_group, b.collision_mask, b.trigger};
+        }
+        static FixtureView from_fixture(Fixture &f) {
+            return {f.body, &f, &f.shape, f.local, f.material, f.restitution_threshold,
+                    f.collision_group, f.collision_mask, f.trigger};
+        }
+    };
+    static Transform fixture_transform_view(const FixtureView &v) {
+        const auto &t = v.body->transform;
+        if (!v.fixture || (v.local.position.x == 0 && v.local.position.y == 0))
+            return {t.position, t.angle + v.local.angle};
+        return {t.position + rotate(v.local.position, Rot(t.angle)), t.angle + v.local.angle};
+    }
+    // Zero-copy pair visitor: avoids copying Shape variants (and heap-allocated
+    // Polygon/Mesh outlines) into temporary Fixture objects for default-shape bodies.
+    template <class F> static void visit_pair_views(Body &a, Body &b, F &&fn) {
         if (a.use_default_shape && b.use_default_shape) {
-            Fixture fa = legacy_fixture(a), fb = legacy_fixture(b);
+            const FixtureView fa = FixtureView::from_body(a), fb = FixtureView::from_body(b);
             fn(fa, fb);
         } else if (a.use_default_shape) {
-            Fixture fa = legacy_fixture(a);
+            const FixtureView fa = FixtureView::from_body(a);
             for (auto &y : b.fixtures)
-                fn(fa, *y);
+                fn(fa, FixtureView::from_fixture(*y));
         } else if (b.use_default_shape) {
-            Fixture fb = legacy_fixture(b);
+            const FixtureView fb = FixtureView::from_body(b);
             for (auto &x : a.fixtures)
-                fn(*x, fb);
-        } else
-            for (auto &x : a.fixtures)
+                fn(FixtureView::from_fixture(*x), fb);
+        } else {
+            for (auto &x : a.fixtures) {
+                const FixtureView fa = FixtureView::from_fixture(*x);
                 for (auto &y : b.fixtures)
-                    fn(*x, *y);
+                    fn(fa, FixtureView::from_fixture(*y));
+            }
+        }
     }
     bool allowed(const Fixture &a, const Fixture &b) const {
         if (!(a.collision_group & b.collision_mask) || !(b.collision_group & a.collision_mask))
@@ -222,6 +252,26 @@
         if (!joint_collision_allowed(a.body, b.body))
             return false;
         return !contact_filter || contact_filter(a, b);
+    }
+    bool allowed(const FixtureView &a, const FixtureView &b) const {
+        if (!(a.collision_group & b.collision_mask) || !(b.collision_group & a.collision_mask))
+            return false;
+        if (!joint_collision_allowed(a.body, b.body))
+            return false;
+        if (!contact_filter)
+            return true;
+        Fixture legacy_a{}, legacy_b{};
+        const Fixture *fa = a.fixture;
+        const Fixture *fb = b.fixture;
+        if (!fa) {
+            legacy_a = legacy_fixture(*a.body);
+            fa = &legacy_a;
+        }
+        if (!fb) {
+            legacy_b = legacy_fixture(*b.body);
+            fb = &legacy_b;
+        }
+        return contact_filter(*fa, *fb);
     }
     static AABB body_aabb(const Body &b) {
         if (b.use_default_shape)
@@ -314,7 +364,7 @@
         c.b->angular_velocity += rb.cross(impulse) * inv_inertia(*c.b);
     }
     void save_constraints(float dt) {
-        auto start = Clock::now();
+        auto start = detail_clock();
         ++cache_generation_;
         for (auto &c : constraints_) {
             auto &cached = contact_cache_[c.key];
@@ -339,6 +389,11 @@
         return {reinterpret_cast<std::uintptr_t>(a.body), reinterpret_cast<std::uintptr_t>(b.body),
                 a.body->use_default_shape ? 0 : reinterpret_cast<std::uintptr_t>(&a),
                 b.body->use_default_shape ? 0 : reinterpret_cast<std::uintptr_t>(&b)};
+    }
+    static ContactKey contact_key(const FixtureView &a, const FixtureView &b) {
+        return {reinterpret_cast<std::uintptr_t>(a.body), reinterpret_cast<std::uintptr_t>(b.body),
+                reinterpret_cast<std::uintptr_t>(a.fixture),
+                reinterpret_cast<std::uintptr_t>(b.fixture)};
     }
     static bool same_transform(const Transform &a, const Transform &b) {
         return a.position == b.position && a.angle == b.angle;
@@ -566,6 +621,7 @@
             // keeping them across a teleport or an outline edit would be wrong.
             if (dirty_bodies_.empty())
                 return;
+            all_sleeping_ = false;
             contact_cache_.erase_if([&](const ContactKey &, const CachedContact &old) {
                 auto &c = old.c;
                 if (!dirty(c.a->slot) && !dirty(c.b->slot))
@@ -582,6 +638,7 @@
         // installed every cached contact is revalidated each step. The per-
         // contact snapshots decide whether the geometry changed and the filter
         // rules are re-run in O(1) through the fixture tokens in the key.
+        all_sleeping_ = false;
         contact_cache_.erase_if([&](const ContactKey &, const CachedContact &old) {
             auto &c = old.c;
             auto edited = [&](Body *body, bool first, const Transform &transform,
@@ -610,10 +667,10 @@
     }
     // Content hash of the shape a `visit_pairs` fixture stands for, routed
     // through the per-step memo instead of re-hashing the outline.
-    std::uint64_t current_hash(const Fixture &fixture) const {
-        return fixture.body->use_default_shape ? body_hash(*fixture.body) : fixture_hash(fixture);
+    std::uint64_t current_hash(const FixtureView &fixture) const {
+        return fixture.fixture ? fixture_hash(*fixture.fixture) : body_hash(*fixture.body);
     }
-    const Constraint *sleeping_cache(const Fixture &a, const Fixture &b,
+    const Constraint *sleeping_cache(const FixtureView &a, const FixtureView &b,
                                     const CachedContact *cached) const {
         if (a.body->is_dynamic() || b.body->is_dynamic() || a.body->type == BodyType::Kinematic ||
             b.body->type == BodyType::Kinematic)
@@ -633,7 +690,7 @@
             return nullptr;
         return &old.c;
     }
-    const Constraint *geometry_cache(const Fixture &a, const Fixture &b,
+    const Constraint *geometry_cache(const FixtureView &a, const FixtureView &b,
                                     const CachedContact *cached) const {
         if (!cached)
             return nullptr;
@@ -650,10 +707,10 @@
             return nullptr;
         return &old.c;
     }
-    bool translated_box_cache(const Fixture &a, const Fixture &b, const CachedContact *cached,
-                              Constraint &result) const {
+    bool translated_box_cache(const FixtureView &a, const FixtureView &b,
+                              const CachedContact *cached, Constraint &result) const {
         if (!config_.translated_box_contacts || !cached || !cached->c.event_contact ||
-            !std::holds_alternative<Box>(a.shape) || !std::holds_alternative<Box>(b.shape))
+            !std::holds_alternative<Box>(*a.shape) || !std::holds_alternative<Box>(*b.shape))
             return false;
         const auto &old = cached->c;
         if (a.body->transform.angle != 0 || b.body->transform.angle != 0 ||
@@ -667,8 +724,8 @@
         const Vec2 relative = db - da;
         if (relative.cross(old.normal) != 0)
             return false;
-        const Vec2 delta = fixture_transform(b).position - fixture_transform(a).position;
-        const Vec2 extent = std::get<Box>(a.shape).half_extents + std::get<Box>(b.shape).half_extents;
+        const Vec2 delta = fixture_transform_view(b).position - fixture_transform_view(a).position;
+        const Vec2 extent = std::get<Box>(*a.shape).half_extents + std::get<Box>(*b.shape).half_extents;
         const Vec2 depth{extent.x - std::abs(delta.x), extent.y - std::abs(delta.y)};
         const bool x_axis = std::abs(old.normal.x) == 1 && old.normal.y == 0;
         const bool y_axis = std::abs(old.normal.y) == 1 && old.normal.x == 0;
@@ -760,8 +817,8 @@
     // new state in place: the pair separated, the manifold vanished, or its
     // event membership flipped. Those are the cases that need the array to grow
     // or shrink, and the caller answers them with a full rebuild.
-    bool assemble_pair(std::size_t i, std::size_t j, Fixture &fa, Fixture &fb, float dt, bool warm,
-                       Constraint *in_place) {
+    bool assemble_pair(std::size_t i, std::size_t j, const FixtureView &fa, const FixtureView &fb,
+                       float dt, bool warm, Constraint *in_place) {
         ++step_statistics_.fixture_pairs;
         if (!allowed(fa, fb) || fa.trigger || fb.trigger)
             return false;
@@ -775,21 +832,12 @@
             p.feature = source.feature;
         };
         auto remember = [&](Constraint c, const ConstraintPoint *source, int count) {
-            auto radius = [&](std::size_t index) {
-                const auto &bounds = body_bounds_[index];
-                auto center = bodies_[index]->transform.position;
-                Vec2 reach{std::max(std::abs(bounds.min.x - center.x),
-                                    std::abs(bounds.max.x - center.x)),
-                           std::max(std::abs(bounds.min.y - center.y),
-                                    std::abs(bounds.max.y - center.y))};
-                // The full body's expanded AABB includes every fixture.
-                // Its corner radius encloses any subsequent rotation.
-                return reach.length() * 1.001f + 0.001f;
-            };
             // Sleeping contacts do not need bounds work. If island
             // propagation wakes them below, -1 uses the full guard.
-            c.projection_radius_a = config_.ccd.enabled && c.a->is_dynamic() ? radius(i) : -1;
-            c.projection_radius_b = config_.ccd.enabled && c.b->is_dynamic() ? radius(j) : -1;
+            c.projection_radius_a =
+                config_.ccd.enabled && c.a->is_dynamic() ? body_projection_radius(i) : -1;
+            c.projection_radius_b =
+                config_.ccd.enabled && c.b->is_dynamic() ? body_projection_radius(j) : -1;
             c.count = count;
             if (in_place && count <= in_place->count) {
                 c.point_begin = in_place->point_begin;
@@ -806,7 +854,8 @@
             else
                 constraints_.push_back(c);
         };
-        auto *old = contact_cache_.find(contact_key(fa, fb));
+        const ContactKey pair_contact_key = contact_key(fa, fb);
+        auto *old = contact_cache_.find(pair_contact_key);
         const auto *previous_contact = old;
         auto t_narrow = detail_clock();
         if (auto cached = sleeping_cache(fa, fb, previous_contact)) {
@@ -819,13 +868,13 @@
             if (in_place && cached->event_contact != in_place->event_contact)
                 refresh_conflict_ = true;
             if (cached->event_contact && !in_place)
-                solid_contacts_.push_back(contact_key(fa, fb));
+                solid_contacts_.push_back(pair_contact_key);
             step_statistics_.assemble_ms += milliseconds(t_build2);
             ++step_statistics_.sleeping_contacts;
             return true;
         }
         Contact contact;
-        auto ta = fixture_transform(fa), tb = fixture_transform(fb);
+        const Transform ta = fixture_transform_view(fa), tb = fixture_transform_view(fb);
         const auto *geometry = geometry_cache(fa, fb, previous_contact);
         std::optional<Constraint> translated;
         if (!geometry && config_.translated_box_contacts) {
@@ -835,21 +884,44 @@
                 ++step_statistics_.translated_manifolds;
             }
         }
-        bool touching;
+        bool touching = false;
+        bool event_contact = false;
+        bool has_manifold = false;
+        Manifold m{};
         if (geometry) {
             contact = geometry->contact;
+            m = geometry->manifold;
             touching = true;
+            has_manifold = true;
+            event_contact = geometry->event_contact;
             ++step_statistics_.cached_manifolds;
             ++step_statistics_.reused_manifolds;
         } else {
             ++step_statistics_.narrow_tests;
-            touching = test(fa.shape, ta, fb.shape, tb, contact);
+            const float spec_margin = speculative_margin();
+            const float manifold_margin = std::max(0.002f, spec_margin);
+            const float ccd_event_margin =
+                config_.ccd.enabled ? 2.0f * config_.ccd.tolerance : 0.0f;
+            const int prim = collide_primitive_manifold(*fa.shape, ta, *fb.shape, tb, spec_margin,
+                                                        manifold_margin, ccd_event_margin, contact,
+                                                        m, event_contact);
+            if (prim == 1) {
+                step_statistics_.narrow_ms += milliseconds(t_narrow);
+                refresh_conflict_ |= in_place != nullptr;
+                return false;
+            }
+            if (prim == 2) {
+                touching = true;
+                has_manifold = true;
+            } else {
+                touching = test(*fa.shape, ta, *fb.shape, tb, contact);
+                event_contact = touching;
+            }
         }
         step_statistics_.narrow_ms += milliseconds(t_narrow);
         auto t_build2 = detail_clock();
-        bool event_contact = geometry ? geometry->event_contact : touching;
-        if (!touching && ccd_detail::supported(fa.shape) && ccd_detail::supported(fb.shape)) {
-            auto sep = ccd_detail::separation(fa.shape, ta, fb.shape, tb);
+        if (!touching && ccd_detail::supported(*fa.shape) && ccd_detail::supported(*fb.shape)) {
+            auto sep = ccd_detail::separation(*fa.shape, ta, *fb.shape, tb);
             const float spec_margin = speculative_margin();
             if (sep.distance > spec_margin) {
                 step_statistics_.assemble_ms += milliseconds(t_build2);
@@ -868,7 +940,7 @@
         if (in_place && event_contact != in_place->event_contact)
             refresh_conflict_ = true;
         if (event_contact && !in_place)
-            solid_contacts_.push_back(contact_key(fa, fb));
+            solid_contacts_.push_back(pair_contact_key);
         if (!warm && !in_place && on_contact_diagnostic && contact.penetration > 0)
             on_contact_diagnostic({fa.body, fb.body, fa.body->velocity, fb.body->velocity,
                                    contact.normal, contact.penetration, fa.body->transform,
@@ -878,27 +950,23 @@
         c.a = fa.body;
         c.b = fb.body;
         c.normal = contact.normal;
-        c.shape_a = fa.body->use_default_shape ? &fa.body->shape : &fa.shape;
-        c.shape_b = fb.body->use_default_shape ? &fb.body->shape : &fb.shape;
+        c.shape_a = fa.shape;
+        c.shape_b = fb.shape;
         c.fixture_a = fa.local;
         c.fixture_b = fb.local;
         c.detected_a = fa.body->transform;
         c.detected_b = fb.body->transform;
         c.contact = contact;
         c.event_contact = event_contact;
-        c.key = {reinterpret_cast<std::uintptr_t>(c.a),
-                 reinterpret_cast<std::uintptr_t>(c.b),
-                 c.a->use_default_shape ? 0 : reinterpret_cast<std::uintptr_t>(&fa),
-                 c.b->use_default_shape ? 0 : reinterpret_cast<std::uintptr_t>(&fb)};
+        c.key = pair_contact_key;
         c.default_a = c.a->use_default_shape;
         c.default_b = c.b->use_default_shape;
-        c.shape_hash_a = c.default_a ? body_hash(*c.a) : fixture_hash(fa);
-        c.shape_hash_b = c.default_b ? body_hash(*c.b) : fixture_hash(fb);
+        c.shape_hash_a = current_hash(fa);
+        c.shape_hash_b = current_hash(fb);
         c.friction = std::sqrt(std::max(0.0f, fa.material.friction * fb.material.friction));
-        auto m = geometry ? geometry->manifold
-                          : contact_manifold(fa.shape, ta, fb.shape, tb, contact.normal,
-                                             contact.point, -contact.penetration,
-                                             std::max(0.002f, speculative_margin()));
+        if (!has_manifold)
+            m = contact_manifold(*fa.shape, ta, *fb.shape, tb, contact.normal, contact.point,
+                                 -contact.penetration, std::max(0.002f, speculative_margin()));
         c.manifold = m;
         // One rotation/centroid pair per constraint: every contact
         // point shares it, and the solver converts back for free.
@@ -1040,7 +1108,7 @@
             ++step_statistics_.candidate_pairs;
             const std::size_t end = cursor;
             std::size_t next = begin;
-            visit_pairs(*bodies_[i], *bodies_[j], [&](Fixture &fa, Fixture &fb) {
+            visit_pair_views(*bodies_[i], *bodies_[j], [&](const FixtureView &fa, const FixtureView &fb) {
                 if (next < end && constraints_[next].key == contact_key(fa, fb)) {
                     assemble_pair(i, j, fa, fb, dt, warm, &constraints_[next]);
                     ++next;
@@ -1076,7 +1144,7 @@
     // Everything a contact build does once the constraint array is final,
     // whichever pass produced it.
     void finish_contact_build(Clock::time_point start, double cache_before, float dt, bool warm) {
-        auto wake_start = Clock::now();
+        auto wake_start = detail_clock();
         wake_connected();
         double wake_ms = milliseconds(wake_start);
         step_statistics_.sleeping_ms += wake_ms;
@@ -1094,7 +1162,7 @@
         note_build(dt);
     }
     void build_constraints(float dt, bool warm) {
-        auto start = Clock::now();
+        auto start = detail_clock();
         double cache_before = step_statistics_.cache_ms;
         if (contacts_unchanged(dt)) {
             ++step_statistics_.unchanged_contact_steps;
@@ -1111,7 +1179,7 @@
         }
         contacts_stale_ = false;
         contact_build_ran_ = true;
-        auto t_ids = Clock::now();
+        auto t_ids = detail_clock();
         // During the second solve, impulses are already in velocities. Transfer
         // accumulators but do not apply them again.
         if (!warm)
@@ -1128,11 +1196,11 @@
         constraints_.clear();
         points_.clear();
         solid_contacts_.clear();
-        auto t_pairs = Clock::now();
+        auto t_pairs = detail_clock();
         refresh_conflict_ = false;
         for_each_candidate_pair([&](std::size_t i, std::size_t j) {
             ++step_statistics_.candidate_pairs;
-            visit_pairs(*bodies_[i], *bodies_[j], [&](Fixture &fa, Fixture &fb) {
+            visit_pair_views(*bodies_[i], *bodies_[j], [&](const FixtureView &fa, const FixtureView &fb) {
                 assemble_pair(i, j, fa, fb, dt, warm, nullptr);
             });
         });

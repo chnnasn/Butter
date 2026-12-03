@@ -2,17 +2,224 @@
 #error "Internal header: include <butter/physics2d/world.h> instead."
 #endif
 
-    void solve_joint_velocities(float dt) {
+    // Flattened per-step velocity data for HingeJoints: eliminates virtual
+    // dispatch, 20-field geometry-key validation, and per-iteration divisions.
+    struct PreparedHinge {
+        HingeJoint *joint{};
+        std::uint32_t slot_a{}, slot_b{};
+        Vec2 ra{}, rb{};
+        float ma{}, mb{}, ia{}, ib{};
+        float inv_k11{}, inv_k12{}, inv_k22{};
+        float axial_mass{};
+        float relative_angle{};
+        bool has_block{};
+        bool has_motor{};
+        bool has_limit{};
+        bool active{};
+    };
+    std::vector<PreparedHinge> prepared_hinges_;
+    bool prepare_hinge_velocities() {
+        prepared_hinges_.resize(joints_.size());
+        bool has_non_hinge = false;
+        for (const SolverIsland &island : solver_islands_) {
+            for (std::size_t k = island.joint_begin; k < island.joint_end; ++k) {
+                const std::size_t ji = island_joints_[k];
+                auto &base = *joints_[ji];
+                if (base.kind != JointKind::Hinge) {
+                    has_non_hinge = true;
+                    continue;
+                }
+                auto &j = static_cast<HingeJoint &>(base);
+                auto &h = prepared_hinges_[ji];
+                h.joint = &j;
+                h.active = false;
+                if (!j.a || !j.b)
+                    continue;
+                const bool mov_a = j.a->is_dynamic(), mov_b = j.b->is_dynamic();
+                if (!mov_a && !mov_b) {
+                    j.impulse = {};
+                    j.motor_impulse = j.lower_impulse = j.upper_impulse = 0;
+                    continue;
+                }
+                const Rot rot_a(j.a->transform.angle), rot_b(j.b->transform.angle);
+                const Vec2 pa = j.a->transform.position + rotate(j.anchor_a, rot_a);
+                const Vec2 pb = j.b->transform.position + rotate(j.anchor_b, rot_b);
+                const Vec2 pt = (pa + pb) * 0.5f;
+                h.slot_a = j.a->slot;
+                h.slot_b = j.b->slot;
+                h.ra = pt - j.a->center_of_mass(rot_a);
+                h.rb = pt - j.b->center_of_mass(rot_b);
+                h.ma = mov_a ? j.a->inverse_mass : 0.0f;
+                h.mb = mov_b ? j.b->inverse_mass : 0.0f;
+                h.ia = mov_a && !j.a->fixed_rotation ? j.a->inverse_inertia : 0.0f;
+                h.ib = mov_b && !j.b->fixed_rotation ? j.b->inverse_inertia : 0.0f;
+                const float k11 = h.ma + h.mb + h.ia * h.ra.y * h.ra.y + h.ib * h.rb.y * h.rb.y;
+                const float k12 = -h.ia * h.ra.x * h.ra.y - h.ib * h.rb.x * h.rb.y;
+                const float k22 = h.ma + h.mb + h.ia * h.ra.x * h.ra.x + h.ib * h.rb.x * h.rb.x;
+                const float det = k11 * k22 - k12 * k12;
+                h.has_block = det > 1.0e-12f;
+                if (h.has_block) {
+                    const float inv_det = 1.0f / det;
+                    h.inv_k11 = k22 * inv_det;
+                    h.inv_k12 = -k12 * inv_det;
+                    h.inv_k22 = k11 * inv_det;
+                }
+                const float i_sum = h.ia + h.ib;
+                h.axial_mass = i_sum > 0.0f ? 1.0f / i_sum : 0.0f;
+                h.has_motor = j.max_motor_torque > 0.0f && h.axial_mass > 0.0f;
+                if (!h.has_motor)
+                    j.motor_impulse = 0.0f;
+                h.has_limit = j.enable_limit && h.axial_mass > 0.0f;
+                if (!h.has_limit)
+                    j.lower_impulse = j.upper_impulse = 0.0f;
+                else
+                    h.relative_angle = j.b->transform.angle - j.a->transform.angle - j.reference_angle;
+                h.active = true;
+            }
+        }
+        return has_non_hinge;
+    }
+    void solve_hinge_buffered(const PreparedHinge &h, float dt, float inv_dt) {
+        if (!h.active)
+            return;
+        auto &j = *h.joint;
+        auto &sa = solver_bodies_[h.slot_a];
+        auto &sb = solver_bodies_[h.slot_b];
+        Vec2 va = sa.velocity, vb = sb.velocity;
+        float wa = sa.angular_velocity, wb = sb.angular_velocity;
+        if (h.has_motor) {
+            const float cdot = wb - wa - j.motor_speed;
+            float delta = -h.axial_mass * cdot;
+            const float cap = j.max_motor_torque * dt;
+            const float prev = j.motor_impulse;
+            j.motor_impulse = std::clamp(prev + delta, -cap, cap);
+            delta = j.motor_impulse - prev;
+            wa -= h.ia * delta;
+            wb += h.ib * delta;
+        }
+        if (h.has_limit) {
+            float c = h.relative_angle - j.lower_angle;
+            float cdot = wb - wa;
+            float delta = -h.axial_mass * (cdot + std::max(c, 0.0f) * inv_dt * j.limit_bias);
+            float prev = j.lower_impulse;
+            j.lower_impulse = std::max(prev + delta, 0.0f);
+            delta = j.lower_impulse - prev;
+            wa -= h.ia * delta;
+            wb += h.ib * delta;
+            c = j.upper_angle - h.relative_angle;
+            cdot = wa - wb;
+            delta = -h.axial_mass * (cdot + std::max(c, 0.0f) * inv_dt * j.limit_bias);
+            prev = j.upper_impulse;
+            j.upper_impulse = std::max(prev + delta, 0.0f);
+            delta = j.upper_impulse - prev;
+            wa += h.ia * delta;
+            wb -= h.ib * delta;
+        }
+        if (h.has_block) {
+            const Vec2 cdot = (vb + Vec2{-wb * h.rb.y, wb * h.rb.x}) -
+                              (va + Vec2{-wa * h.ra.y, wa * h.ra.x});
+            const Vec2 delta{-(h.inv_k11 * cdot.x + h.inv_k12 * cdot.y),
+                             -(h.inv_k12 * cdot.x + h.inv_k22 * cdot.y)};
+            j.impulse += delta;
+            if (h.ma > 0.0f) {
+                va -= delta * h.ma;
+                wa -= h.ra.cross(delta) * h.ia;
+            }
+            if (h.mb > 0.0f) {
+                vb += delta * h.mb;
+                wb += h.rb.cross(delta) * h.ib;
+            }
+        }
+        if (h.ma > 0.0f) {
+            sa.velocity = va;
+            sa.angular_velocity = wa;
+        }
+        if (h.mb > 0.0f) {
+            sb.velocity = vb;
+            sb.angular_velocity = wb;
+        }
+    }
+    void solve_hinge_direct(const PreparedHinge &h, float dt, float inv_dt) {
+        if (!h.active)
+            return;
+        auto &j = *h.joint;
+        Body &a = *j.a;
+        Body &b = *j.b;
+        if (h.has_motor) {
+            const float cdot = b.angular_velocity - a.angular_velocity - j.motor_speed;
+            float delta = -h.axial_mass * cdot;
+            const float cap = j.max_motor_torque * dt;
+            const float prev = j.motor_impulse;
+            j.motor_impulse = std::clamp(prev + delta, -cap, cap);
+            delta = j.motor_impulse - prev;
+            if (h.ia > 0.0f)
+                a.angular_velocity -= h.ia * delta;
+            if (h.ib > 0.0f)
+                b.angular_velocity += h.ib * delta;
+        }
+        if (h.has_limit) {
+            float c = h.relative_angle - j.lower_angle;
+            float cdot = b.angular_velocity - a.angular_velocity;
+            float delta = -h.axial_mass * (cdot + std::max(c, 0.0f) * inv_dt * j.limit_bias);
+            float prev = j.lower_impulse;
+            j.lower_impulse = std::max(prev + delta, 0.0f);
+            delta = j.lower_impulse - prev;
+            if (h.ia > 0.0f)
+                a.angular_velocity -= h.ia * delta;
+            if (h.ib > 0.0f)
+                b.angular_velocity += h.ib * delta;
+            c = j.upper_angle - h.relative_angle;
+            cdot = a.angular_velocity - b.angular_velocity;
+            delta = -h.axial_mass * (cdot + std::max(c, 0.0f) * inv_dt * j.limit_bias);
+            prev = j.upper_impulse;
+            j.upper_impulse = std::max(prev + delta, 0.0f);
+            delta = j.upper_impulse - prev;
+            if (h.ia > 0.0f)
+                a.angular_velocity += h.ia * delta;
+            if (h.ib > 0.0f)
+                b.angular_velocity -= h.ib * delta;
+        }
+        if (h.has_block) {
+            const Vec2 cdot = point_velocity(b, h.rb) - point_velocity(a, h.ra);
+            const Vec2 delta{-(h.inv_k11 * cdot.x + h.inv_k12 * cdot.y),
+                             -(h.inv_k12 * cdot.x + h.inv_k22 * cdot.y)};
+            j.impulse += delta;
+            if (h.ma > 0.0f) {
+                a.velocity -= delta * h.ma;
+                a.angular_velocity -= h.ra.cross(delta) * h.ia;
+            }
+            if (h.mb > 0.0f) {
+                b.velocity += delta * h.mb;
+                b.angular_velocity += h.rb.cross(delta) * h.ib;
+            }
+        }
+    }
+    void solve_joint_velocities(float dt, int iteration_override = 0) {
         if (joints_.empty())
             return;
-        auto start = Clock::now();
-        for (const SolverIsland &island : solver_islands_)
-            for (int iteration = 0; iteration < config_.solver_iterations; ++iteration)
-                for (std::size_t k = island.joint_begin; k < island.joint_end; ++k) {
-                    auto &joint = *joints_[island_joints_[k]];
-                    if (joint.spring_stiffness <= 0 || iteration == 0)
-                        joint.solve(dt);
-                }
+        auto start = detail_clock();
+        const int iters = iteration_override > 0 ? iteration_override : config_.solver_iterations;
+        const float inv_dt = dt > 0.0f ? 1.0f / dt : 0.0f;
+        const bool has_non_hinge = prepare_hinge_velocities();
+        if (!has_non_hinge && config_.buffered_velocities) {
+            begin_joint_velocity_buffer();
+            for (const SolverIsland &island : solver_islands_)
+                for (int iteration = 0; iteration < iters; ++iteration)
+                    for (std::size_t k = island.joint_begin; k < island.joint_end; ++k)
+                        solve_hinge_buffered(prepared_hinges_[island_joints_[k]], dt, inv_dt);
+            end_velocity_buffer();
+        } else {
+            for (const SolverIsland &island : solver_islands_)
+                for (int iteration = 0; iteration < iters; ++iteration)
+                    for (std::size_t k = island.joint_begin; k < island.joint_end; ++k) {
+                        const std::size_t ji = island_joints_[k];
+                        auto &joint = *joints_[ji];
+                        if (joint.kind == JointKind::Hinge)
+                            solve_hinge_direct(prepared_hinges_[ji], dt, inv_dt);
+                        else if (joint.spring_stiffness <= 0 || iteration == 0)
+                            joint.solve(dt);
+                    }
+        }
         step_statistics_.velocity_ms += milliseconds(start);
     }
     // Islands of mutually touching awake bodies. Two islands share no body, so
@@ -24,6 +231,14 @@
         std::size_t joint_begin{}, joint_end{};
     };
     void build_solver_islands() {
+        if (active_constraints_.empty() && joints_.empty() && solver_islands_.empty() &&
+            config_.cache_solver_islands && previous_solver_signature_.size() == 1 &&
+            previous_solver_signature_[0][0] == bodies_.size() &&
+            previous_solver_signature_[0][1] == 0 && previous_solver_signature_[0][2] == 0) {
+            ++step_statistics_.solver_island_reuses;
+            step_statistics_.solver_islands = 0;
+            return;
+        }
         // Exact topology comparison, including active endpoints and dense
         // indices. Geometry/impulses may change without changing connectivity.
         island_signature_.clear();
@@ -285,16 +500,14 @@
     float body_projection_radius(std::size_t index) const {
         if (!config_.ccd.enabled || index >= body_bounds_.size())
             return -1.0f;
-        const auto &bounds = body_bounds_[index];
-        auto center = bodies_[index]->transform.position;
-        Vec2 reach{std::max(std::abs(bounds.min.x - center.x),
-                            std::abs(bounds.max.x - center.x)),
-                   std::max(std::abs(bounds.min.y - center.y),
-                            std::abs(bounds.max.y - center.y))};
-        return reach.length() * 1.001f + 0.001f;
+        if (index < body_radius_.size() && body_radius_[index] >= 0.0f)
+            return body_radius_[index];
+        return compute_body_radius(index);
     }
-    void solve_velocities(float dt, bool use_bias = true, bool post_integration = false) {
-        auto start = Clock::now();
+    void solve_velocities(float dt, bool use_bias = true, bool post_integration = false,
+                          int iteration_override = 0) {
+        auto start = detail_clock();
+        const int iters = iteration_override > 0 ? iteration_override : config_.solver_iterations;
         soft_bias_ = use_bias && config_.contact_hertz > 0;
         softness_ = soft_bias_ ? ContactSoftness::make(config_.contact_hertz, config_.contact_damping_ratio, dt)
                               : ContactSoftness{};
@@ -341,6 +554,9 @@
             }
         }
         build_velocity_geometry(dt);
+        if (config_.interleave_joints && !joints_.empty())
+            prepare_hinge_velocities();
+        const float inv_dt = dt > 0.0f ? 1.0f / dt : 0.0f;
         begin_velocity_buffer();
         auto island_active_in_pass = [&](std::size_t index) {
             if (!skip_unmoved)
@@ -358,7 +574,7 @@
             if (!island_active_in_pass(index))
                 return;
             const auto &island = solver_islands_[index];
-            for (int iteration = 0; iteration < config_.solver_iterations; ++iteration) {
+            for (int iteration = 0; iteration < iters; ++iteration) {
                 for (std::size_t k = island.constraint_begin; k < island.constraint_end; ++k)
                     solve_velocity(island_constraints_[k]);
                 if (!config_.interleave_joints)
@@ -366,8 +582,11 @@
                 // The island's own joints, in the same sweep. Springs fold their
                 // whole response into solve(), so they run once per step.
                 for (std::size_t k = island.joint_begin; k < island.joint_end; ++k) {
-                    auto &joint = *joints_[island_joints_[k]];
-                    if (joint.spring_stiffness <= 0 || iteration == 0)
+                    const std::size_t ji = island_joints_[k];
+                    auto &joint = *joints_[ji];
+                    if (joint.kind == JointKind::Hinge)
+                        solve_hinge_direct(prepared_hinges_[ji], dt, inv_dt);
+                    else if (joint.spring_stiffness <= 0 || iteration == 0)
                         joint.solve(dt);
                 }
             }
@@ -415,7 +634,7 @@
             std::size_t packets_per_iter = 0;
             for (const ColorWave &w : color_waves_)
                 packets_per_iter += (w.one_end - w.one_begin) / 4 + (w.two_end - w.two_begin) / 4;
-            for (int iteration = 0; iteration < config_.solver_iterations; ++iteration) {
+            for (int iteration = 0; iteration < iters; ++iteration) {
                 for (const ColorWave &w : color_waves_) {
                     const std::size_t n1 = w.one_end - w.one_begin;
                     if (n1 > 0) {
@@ -465,7 +684,7 @@
                     }
                 }
                 if (packet) {
-                    for (int iteration = 0; iteration < config_.solver_iterations; ++iteration)
+                    for (int iteration = 0; iteration < iters; ++iteration)
                         solve_velocity_packet(indices);
                     ++step_statistics_.simd_packets;
                     i += 4;
@@ -644,15 +863,63 @@
                     }
                     return;
                 }
-                const float v0 = hot[0].target - rel_vel(ra0, rb0).dot(normal) - g.bias[0];
-                const float v1 = hot[1].target - rel_vel(ra1, rb1).dot(normal) - g.bias[1];
-                const float d0 = (k11 * v0 - k01 * v1) * g.inv_determinant;
-                const float d1 = (k00 * v1 - k01 * v0) * g.inv_determinant;
-                if (hot[0].normal_impulse + d0 >= 0 && hot[1].normal_impulse + d1 >= 0) {
-                    hot[0].normal_impulse += d0;
-                    hot[1].normal_impulse += d1;
-                    apply_reg(ra0, rb0, normal * d0);
-                    apply_reg(ra1, rb1, normal * d1);
+                // Full 4-case 2x2 block LCP for rigid two-point contacts (Box2D style).
+                const float a0 = hot[0].normal_impulse, a1 = hot[1].normal_impulse;
+                const float vn0 = rel_vel(ra0, rb0).dot(normal);
+                const float vn1 = rel_vel(ra1, rb1).dot(normal);
+                const float t0 = hot[0].target - g.bias[0];
+                const float t1 = hot[1].target - g.bias[1];
+                const float d0 = (k11 * (t0 - vn0) - k01 * (t1 - vn1)) * g.inv_determinant;
+                const float d1 = (k00 * (t1 - vn1) - k01 * (t0 - vn0)) * g.inv_determinant;
+                float x0 = a0 + d0, x1 = a1 + d1;
+                bool solved_block = (x0 >= 0.0f && x1 >= 0.0f);
+                if (!solved_block) {
+                    const float b0 = (vn0 - t0) - (k00 * a0 + k01 * a1);
+                    const float b1 = (vn1 - t1) - (k01 * a0 + k11 * a1);
+                    // Case 2: x0 >= 0, x1 = 0
+                    x0 = -b0 * g.normal_inv[0];
+                    x1 = 0.0f;
+                    if (x0 >= 0.0f && k01 * x0 + b1 >= 0.0f) {
+                        solved_block = true;
+                    } else {
+                        // Case 3: x0 = 0, x1 >= 0
+                        x0 = 0.0f;
+                        x1 = -b1 * g.normal_inv[1];
+                        if (x1 >= 0.0f && k01 * x1 + b0 >= 0.0f) {
+                            solved_block = true;
+                        } else if (b0 >= 0.0f && b1 >= 0.0f) {
+                            // Case 4: x0 = 0, x1 = 0
+                            x0 = 0.0f;
+                            x1 = 0.0f;
+                            solved_block = true;
+                        }
+                    }
+                }
+                if (solved_block) {
+                    const float dd0 = x0 - a0, dd1 = x1 - a1;
+                    hot[0].normal_impulse = x0;
+                    hot[1].normal_impulse = x1;
+                    apply_reg(ra0, rb0, normal * dd0);
+                    apply_reg(ra1, rb1, normal * dd1);
+                    for (int k = 0; k < 2; ++k) {
+                        auto &p = hot[k];
+                        const Vec2 ra = g.ra[k], rb = g.rb[k];
+                        const Vec2 rv = rel_vel(ra, rb);
+                        const float previous = p.tangent_impulse;
+                        const float limit = g.friction * p.normal_impulse;
+                        p.tangent_impulse =
+                            std::clamp(previous - rv.dot(tangent) * g.tangent_inv[k], -limit, limit);
+                        apply_reg(ra, rb, tangent * (p.tangent_impulse - previous));
+                    }
+                    if (ma > 0) {
+                        sa.velocity = va;
+                        sa.angular_velocity = wa;
+                    }
+                    if (mb > 0) {
+                        sb.velocity = vb;
+                        sb.angular_velocity = wb;
+                    }
+                    return;
                 }
             }
             for (int k = 0; k < g.count; ++k) {
@@ -661,7 +928,7 @@
                 Vec2 rv = rel_vel(ra, rb);
                 float previous = p.normal_impulse;
                 const float delta = soft.mass_scale *
-                    (p.target - rv.dot(normal) - g.bias[k]) / g.normal_mass[k] - soft.impulse_scale * previous;
+                    (p.target - rv.dot(normal) - g.bias[k]) * g.normal_inv[k] - soft.impulse_scale * previous;
                 p.normal_impulse = std::max(0.0f, previous + delta);
                 apply_reg(ra, rb, normal * (p.normal_impulse - previous));
                 rv = rel_vel(ra, rb);
@@ -726,15 +993,51 @@
                 }
                 return;
             }
-            const float v0 = p0.target - (solver_point_velocity(g, true, rb0) - solver_point_velocity(g, false, ra0)).dot(g.normal) - g.bias[0];
-            const float v1 = p1.target - (solver_point_velocity(g, true, rb1) - solver_point_velocity(g, false, ra1)).dot(g.normal) - g.bias[1];
-            const float d0 = (k11 * v0 - k01 * v1) * g.inv_determinant;
-            const float d1 = (k00 * v1 - k01 * v0) * g.inv_determinant;
-            if (p0.normal_impulse + d0 >= 0 && p1.normal_impulse + d1 >= 0) {
-                p0.normal_impulse += d0;
-                p1.normal_impulse += d1;
-                apply_geometry(g, ra0, rb0, g.normal * d0);
-                apply_geometry(g, ra1, rb1, g.normal * d1);
+            const float a0 = p0.normal_impulse, a1 = p1.normal_impulse;
+            const float vn0 = (solver_point_velocity(g, true, rb0) - solver_point_velocity(g, false, ra0)).dot(g.normal);
+            const float vn1 = (solver_point_velocity(g, true, rb1) - solver_point_velocity(g, false, ra1)).dot(g.normal);
+            const float t0 = p0.target - g.bias[0];
+            const float t1 = p1.target - g.bias[1];
+            const float d0 = (k11 * (t0 - vn0) - k01 * (t1 - vn1)) * g.inv_determinant;
+            const float d1 = (k00 * (t1 - vn1) - k01 * (t0 - vn0)) * g.inv_determinant;
+            float x0 = a0 + d0, x1 = a1 + d1;
+            bool solved_block = (x0 >= 0.0f && x1 >= 0.0f);
+            if (!solved_block) {
+                const float b0 = (vn0 - t0) - (k00 * a0 + k01 * a1);
+                const float b1 = (vn1 - t1) - (k01 * a0 + k11 * a1);
+                x0 = -b0 * g.normal_inv[0];
+                x1 = 0.0f;
+                if (x0 >= 0.0f && k01 * x0 + b1 >= 0.0f) {
+                    solved_block = true;
+                } else {
+                    x0 = 0.0f;
+                    x1 = -b1 * g.normal_inv[1];
+                    if (x1 >= 0.0f && k01 * x1 + b0 >= 0.0f) {
+                        solved_block = true;
+                    } else if (b0 >= 0.0f && b1 >= 0.0f) {
+                        x0 = 0.0f;
+                        x1 = 0.0f;
+                        solved_block = true;
+                    }
+                }
+            }
+            if (solved_block) {
+                const float dd0 = x0 - a0, dd1 = x1 - a1;
+                p0.normal_impulse = x0;
+                p1.normal_impulse = x1;
+                apply_geometry(g, ra0, rb0, g.normal * dd0);
+                apply_geometry(g, ra1, rb1, g.normal * dd1);
+                for (int k = 0; k < 2; ++k) {
+                    auto &p = hot[k];
+                    Vec2 ra = g.ra[k], rb = g.rb[k];
+                    Vec2 rv = solver_point_velocity(g, true, rb) - solver_point_velocity(g, false, ra);
+                    float previous = p.tangent_impulse;
+                    float limit = g.friction * p.normal_impulse;
+                    p.tangent_impulse =
+                        std::clamp(previous - rv.dot(g.tangent) * g.tangent_inv[k], -limit, limit);
+                    apply_geometry(g, ra, rb, g.tangent * (p.tangent_impulse - previous));
+                }
+                return;
             }
         }
         for (int k = 0; k < g.count; ++k) {
@@ -743,7 +1046,7 @@
             Vec2 rv = solver_point_velocity(g, true, rb) - solver_point_velocity(g, false, ra);
             float previous = p.normal_impulse;
             const float delta = soft.mass_scale *
-                (p.target - rv.dot(g.normal) - g.bias[k]) / g.normal_mass[k] - soft.impulse_scale * previous;
+                (p.target - rv.dot(g.normal) - g.bias[k]) * g.normal_inv[k] - soft.impulse_scale * previous;
             p.normal_impulse = std::max(0.0f, previous + delta);
             apply_geometry(g, ra, rb, g.normal * (p.normal_impulse - previous));
             Vec2 tangent = g.tangent;
@@ -836,8 +1139,8 @@
         }
     }
     // 4-lane SIMD packet for four independent 2-point contacts (e.g. box-box
-    // faces in the same color wave). Runs the coupled 2x2 normal block first,
-    // then processes point 0 and point 1 with SSE2 4-lane normal + friction.
+    // faces in the same color wave). Solves each lane's 4-case 2x2 normal LCP,
+    // then processes friction on point 0 and point 1 with SSE2 4-lane SIMD.
     void solve_velocity_packet_2pt(const std::array<std::size_t, 4> &indices) {
         if (config_.contact_hertz > 0) {
             for (int lane = 0; lane < 4; ++lane)
@@ -845,45 +1148,92 @@
             return;
         }
         using solver_detail::Lanes;
-        if (config_.contact_hertz <= 0) {
-            for (int lane = 0; lane < 4; ++lane) {
-                const auto &g = velocity_geometry_[indices[lane]];
-                if (g.determinant <= 1e-8f)
-                    continue;
-                auto *hot = points_.hot.data() + g.point_begin;
-                const float v0 = hot[0].target -
-                    (solver_point_velocity(g, true, g.rb[0]) - solver_point_velocity(g, false, g.ra[0])).dot(g.normal);
-                const float v1 = hot[1].target -
-                    (solver_point_velocity(g, true, g.rb[1]) - solver_point_velocity(g, false, g.ra[1])).dot(g.normal);
-                const float d0 = (g.normal_mass[1] * v0 - g.k01 * v1) * g.inv_determinant;
-                const float d1 = (g.normal_mass[0] * v1 - g.k01 * v0) * g.inv_determinant;
-                if (hot[0].normal_impulse + d0 >= 0 && hot[1].normal_impulse + d1 >= 0) {
-                    hot[0].normal_impulse += d0;
-                    hot[1].normal_impulse += d1;
-                    apply_geometry(g, g.ra[0], g.rb[0], g.normal * d0);
-                    apply_geometry(g, g.ra[1], g.rb[1], g.normal * d1);
+        bool need_scalar_normal[4]{false, false, false, false};
+        bool any_scalar_normal = false;
+        for (int lane = 0; lane < 4; ++lane) {
+            const auto &g = velocity_geometry_[indices[lane]];
+            if (g.determinant <= 1e-8f) {
+                need_scalar_normal[lane] = true;
+                any_scalar_normal = true;
+                continue;
+            }
+            auto *hot = points_.hot.data() + g.point_begin;
+            const float a0 = hot[0].normal_impulse, a1 = hot[1].normal_impulse;
+            const float vn0 =
+                (solver_point_velocity(g, true, g.rb[0]) - solver_point_velocity(g, false, g.ra[0]))
+                    .dot(g.normal);
+            const float vn1 =
+                (solver_point_velocity(g, true, g.rb[1]) - solver_point_velocity(g, false, g.ra[1]))
+                    .dot(g.normal);
+            const float t0 = hot[0].target - g.bias[0];
+            const float t1 = hot[1].target - g.bias[1];
+            const float d0 = (g.normal_mass[1] * (t0 - vn0) - g.k01 * (t1 - vn1)) * g.inv_determinant;
+            const float d1 = (g.normal_mass[0] * (t1 - vn1) - g.k01 * (t0 - vn0)) * g.inv_determinant;
+            float x0 = a0 + d0, x1 = a1 + d1;
+            bool solved = (x0 >= 0.0f && x1 >= 0.0f);
+            if (!solved) {
+                const float b0 = (vn0 - t0) - (g.normal_mass[0] * a0 + g.k01 * a1);
+                const float b1 = (vn1 - t1) - (g.k01 * a0 + g.normal_mass[1] * a1);
+                x0 = -b0 * g.normal_inv[0];
+                x1 = 0.0f;
+                if (x0 >= 0.0f && g.k01 * x0 + b1 >= 0.0f) {
+                    solved = true;
+                } else {
+                    x0 = 0.0f;
+                    x1 = -b1 * g.normal_inv[1];
+                    if (x1 >= 0.0f && g.k01 * x1 + b0 >= 0.0f) {
+                        solved = true;
+                    } else if (b0 >= 0.0f && b1 >= 0.0f) {
+                        x0 = 0.0f;
+                        x1 = 0.0f;
+                        solved = true;
+                    }
                 }
             }
+            if (solved) {
+                hot[0].normal_impulse = x0;
+                hot[1].normal_impulse = x1;
+                apply_geometry(g, g.ra[0], g.rb[0], g.normal * (x0 - a0));
+                apply_geometry(g, g.ra[1], g.rb[1], g.normal * (x1 - a1));
+            } else {
+                need_scalar_normal[lane] = true;
+                any_scalar_normal = true;
+            }
         }
-        Lanes previous{}, target{}, speed{}, bias{}, mass{}, limit{};
+        if (any_scalar_normal) {
+            for (int lane = 0; lane < 4; ++lane)
+                if (need_scalar_normal[lane])
+                    solve_velocity(indices[lane]);
+            // Still solve friction for lanes that completed the 2x2 block.
+            for (int lane = 0; lane < 4; ++lane) {
+                if (need_scalar_normal[lane])
+                    continue;
+                const auto &g = velocity_geometry_[indices[lane]];
+                auto *hot = points_.hot.data() + g.point_begin;
+                for (int k = 0; k < 2; ++k) {
+                    auto &p = hot[k];
+                    const Vec2 rv = solver_point_velocity(g, true, g.rb[k]) -
+                                    solver_point_velocity(g, false, g.ra[k]);
+                    const float prev = p.tangent_impulse;
+                    const float lim = g.friction * p.normal_impulse;
+                    p.tangent_impulse =
+                        std::clamp(prev - rv.dot(g.tangent) * g.tangent_inv[k], -lim, lim);
+                    apply_geometry(g, g.ra[k], g.rb[k], g.tangent * (p.tangent_impulse - prev));
+                }
+            }
+            return;
+        }
+        Lanes previous{}, speed{}, mass{}, limit{};
         for (int k = 0; k < 2; ++k) {
             for (int lane = 0; lane < 4; ++lane) {
                 const auto &g = velocity_geometry_[indices[lane]];
                 const auto &p = points_.hot[std::size_t(g.point_begin + k)];
-                previous[lane] = p.normal_impulse; target[lane] = p.target;
-                speed[lane] = (solver_point_velocity(g, true, g.rb[k]) - solver_point_velocity(g, false, g.ra[k])).dot(g.normal);
-                bias[lane] = g.bias[k]; mass[lane] = g.normal_inv[k];
-            }
-            const auto normal = solver_detail::normal_packet(previous, target, speed, bias, mass,
-                                                             softness_.mass_scale, softness_.impulse_scale);
-            for (int lane = 0; lane < 4; ++lane) {
-                const auto &g = velocity_geometry_[indices[lane]];
-                auto &p = points_.hot[std::size_t(g.point_begin + k)];
-                apply_geometry(g, g.ra[k], g.rb[k], g.normal * (normal[lane] - previous[lane]));
-                p.normal_impulse = normal[lane];
-                previous[lane] = p.tangent_impulse; mass[lane] = g.tangent_inv[k];
-                limit[lane] = g.friction * normal[lane];
-                speed[lane] = (solver_point_velocity(g, true, g.rb[k]) - solver_point_velocity(g, false, g.ra[k])).dot(g.tangent);
+                previous[lane] = p.tangent_impulse;
+                mass[lane] = g.tangent_inv[k];
+                limit[lane] = g.friction * p.normal_impulse;
+                speed[lane] = (solver_point_velocity(g, true, g.rb[k]) -
+                               solver_point_velocity(g, false, g.ra[k]))
+                                  .dot(g.tangent);
             }
             const auto tangent = solver_detail::friction_packet(previous, speed, mass, limit);
             for (int lane = 0; lane < 4; ++lane) {
@@ -894,12 +1244,14 @@
             }
         }
     }
-    void guard_projection(Body &body, Transform before, float radius = -1) {
+    void guard_projection(Body &body, Transform before, float radius = -1,
+                          const Body *ignore_obstacle = nullptr) {
         if (!config_.ccd.enabled || !body.is_dynamic() || obstacle_tree_.size() == 0)
             return;
         const auto after = body.transform;
-        if ((after.position - before.position).length_squared() < 1e-16f &&
-            std::abs(after.angle - before.angle) < 1e-8f)
+        const float disp_sq = (after.position - before.position).length_squared();
+        const float dtheta = std::abs(after.angle - before.angle);
+        if (disp_sq < 1e-16f && dtheta < 1e-8f)
             return;
         if (radius >= 0) {
             // Cheap full-rotation envelope first. Most stack corrections are
@@ -926,7 +1278,7 @@
         // Rotation pivots on the centroid, so the envelope about the body
         // origin has to include the centroid offset.
         reach += Vec2{std::abs(body.local_center.x), std::abs(body.local_center.y)};
-        float padding = reach.length() * std::min(2.0f, std::abs(after.angle - before.angle));
+        float padding = reach.length() * std::min(2.0f, dtheta);
         auto delta = before.position - after.position;
         bounds.min -= Vec2{padding, padding};
         bounds.max += Vec2{padding, padding};
@@ -935,28 +1287,30 @@
         bounds.max.x += std::max(0.0f, delta.x);
         bounds.max.y += std::max(0.0f, delta.y);
         for_each_obstacle(bounds, [&](Body &obstacle) {
+            if (&obstacle == ignore_obstacle)
+                return;
             ++step_statistics_.projection_candidates;
-            visit_pairs(body, obstacle, [&](Fixture &a, Fixture &b) {
+            visit_pair_views(body, obstacle, [&](const FixtureView &a, const FixtureView &b) {
                 if (a.trigger || b.trigger || !allowed(a, b))
                     return;
                 ++step_statistics_.projection_sweeps;
-                if (ccd_detail::supported(a.shape) && ccd_detail::supported(b.shape)) {
+                if (ccd_detail::supported(*a.shape) && ccd_detail::supported(*b.shape)) {
                     ShapeSweep projection{before, after, a.local};
-                    auto bt = fixture_transform(b);
-                    auto initial = ccd_detail::separation(a.shape, projection.at(0), b.shape, bt);
+                    auto bt = fixture_transform_view(b);
+                    auto initial = ccd_detail::separation(*a.shape, projection.at(0), *b.shape, bt);
                     // An already overlapping pair is outside sweep_shapes' contract.
                     // Permit depenetration, but never deepen overlap during projection.
                     if (initial.distance <= config_.ccd.tolerance) {
                         ShapeSweep fixed{obstacle.transform, obstacle.transform, b.local};
                         float depth = std::max(config_.ccd.tolerance, -initial.distance);
-                        if (!ccd_detail::separated_during_sweep(a.shape, projection, b.shape, fixed,
+                        if (!ccd_detail::separated_during_sweep(*a.shape, projection, *b.shape, fixed,
                                                                 initial.normal, depth))
                             fraction = 0;
                         return;
                     }
                 }
                 auto hit =
-                    sweep_shapes(a.shape, {before, after, a.local}, b.shape,
+                    sweep_shapes(*a.shape, {before, after, a.local}, *b.shape,
                                  {obstacle.transform, obstacle.transform, b.local}, config_.ccd);
                 if (hit)
                     fraction = std::min(fraction, hit->fraction);
@@ -973,14 +1327,17 @@
               ib = inv_inertia(*c.b);
         if (ma + mb <= 0)
             return;
-        const Rot rot_a(c.a->transform.angle), rot_b(c.b->transform.angle);
-        const Vec2 center_a = c.a->center_of_mass(rot_a), center_b = c.b->center_of_mass(rot_b);
+        const Body *ignore_a = c.b->type != BodyType::Dynamic ? c.b : nullptr;
+        const Body *ignore_b = c.a->type != BodyType::Dynamic ? c.a : nullptr;
+        Rot rot_a(c.a->transform.angle), rot_b(c.b->transform.angle);
+        Vec2 center_a = c.a->center_of_mass(rot_a), center_b = c.b->center_of_mass(rot_b);
         for (int k = 0; k < c.count; ++k) {
             const auto p = points_.at(std::size_t(c.point_begin + k));
+            const Vec2 normal = c.normal;
             // Lever arms are measured from the centroids, so the world contact
             // points have to be reconstructed from them.
             Vec2 ra = rotate(p.local_a, rot_a), rb = rotate(p.local_b, rot_b);
-            float separation = (center_b + rb - center_a - ra).dot(c.normal);
+            float separation = (center_b + rb - center_a - ra).dot(normal);
             float correction =
                 std::clamp(-separation - 0.001f, 0.0f, config_.max_position_correction);
             step_statistics_.max_penetration =
@@ -990,18 +1347,25 @@
                 continue;
             ++step_statistics_.position_corrections;
             auto before_a = c.a->transform, before_b = c.b->transform;
-            float na = ra.cross(c.normal), nb = rb.cross(c.normal);
+            float na = ra.cross(normal), nb = rb.cross(normal);
             const float relaxation = config_.solver_mode == SolverMode::PBD
                                          ? 1.0f
                                          : std::clamp(config_.position_relaxation, 0.0f, 1.0f);
             float impulse = correction * relaxation / (ma + mb + ia * na * na + ib * nb * nb);
-            c.a->transform.position -= c.normal * (impulse * ma);
-            c.b->transform.position += c.normal * (impulse * mb);
-            c.a->rotate_by(-na * impulse * ia);
-            c.b->rotate_by(nb * impulse * ib);
+            constexpr float kMaxAngularStep = 0.13962634f; // 8 degrees, matching Box2D.
+            const float da = std::clamp(-na * impulse * ia, -kMaxAngularStep, kMaxAngularStep);
+            const float db = std::clamp(nb * impulse * ib, -kMaxAngularStep, kMaxAngularStep);
+            c.a->transform.position -= normal * (impulse * ma);
+            c.b->transform.position += normal * (impulse * mb);
+            if (da != 0.0f)
+                c.a->rotate_by(da);
+            if (db != 0.0f)
+                c.b->rotate_by(db);
             if (guard) {
-                guard_projection(*c.a, before_a, c.projection_radius_a);
-                guard_projection(*c.b, before_b, c.projection_radius_b);
+                if (ma > 0)
+                    guard_projection(*c.a, before_a, c.projection_radius_a, ignore_a);
+                if (mb > 0)
+                    guard_projection(*c.b, before_b, c.projection_radius_b, ignore_b);
             }
             if (!config_.track_direct_field_writes) {
                 if (c.a->is_dynamic())
@@ -1010,9 +1374,15 @@
                     engine_mutations_.mark(c.b->slot);
             }
             if (on_contact_diagnostic)
-                on_contact_diagnostic({c.a, c.b, c.a->velocity, c.b->velocity, c.normal,
+                on_contact_diagnostic({c.a, c.b, c.a->velocity, c.b->velocity, normal,
                                        -separation, before_a, before_b, c.a->transform,
                                        c.b->transform});
+            if (k + 1 < c.count) {
+                rot_a = Rot(c.a->transform.angle);
+                rot_b = Rot(c.b->transform.angle);
+                center_a = c.a->center_of_mass(rot_a);
+                center_b = c.b->center_of_mass(rot_b);
+            }
         }
     }
     // Static floors do not merge unrelated islands. Contacts and joints connect
@@ -1109,11 +1479,33 @@
                         b->wake();
         }
     }
+    bool all_sleeping_{false};
+    bool any_dynamic_awake_this_step_{true};
+    std::size_t sleep_body_count_{std::size_t(-1)};
+    std::size_t sleep_constraint_count_{std::size_t(-1)};
+    std::size_t sleep_joint_count_{std::size_t(-1)};
+    std::size_t cached_sleep_groups_{0};
     void update_sleep() {
+        if (all_sleeping_ && !any_dynamic_awake_this_step_ && active_constraints_.empty() &&
+            dirty_bodies_.empty() && bodies_.size() == sleep_body_count_ &&
+            constraints_.size() == sleep_constraint_count_ &&
+            joints_.size() == sleep_joint_count_) {
+            step_statistics_.sleep_groups = cached_sleep_groups_;
+            return;
+        }
         for (auto &group : islands()) {
             if (group.empty())
                 continue;
             ++step_statistics_.sleep_groups;
+            bool all_already_asleep = true;
+            for (auto *b : group) {
+                if (!b->sleeping || b->sleep_counter <= 30) {
+                    all_already_asleep = false;
+                    break;
+                }
+            }
+            if (all_already_asleep)
+                continue;
             bool quiet = true;
             int counter = 31;
             for (auto *b : group) {
@@ -1130,13 +1522,19 @@
             for (auto *b : group) {
                 b->sleep_counter = quiet ? counter + 1 : 0;
                 if (b->sleep_counter > 30) {
+                    const bool was_awake = !b->sleeping;
                     b->sleeping = true;
                     b->velocity = {};
                     b->angular_velocity = 0;
-                    if (!config_.track_direct_field_writes)
+                    if (was_awake && !config_.track_direct_field_writes)
                         engine_mutations_.mark(b->slot);
                 }
                 step_statistics_.awake_bodies += !b->sleeping;
             }
         }
+        cached_sleep_groups_ = step_statistics_.sleep_groups;
+        all_sleeping_ = (step_statistics_.awake_bodies == 0);
+        sleep_body_count_ = bodies_.size();
+        sleep_constraint_count_ = constraints_.size();
+        sleep_joint_count_ = joints_.size();
     }

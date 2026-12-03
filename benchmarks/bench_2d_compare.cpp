@@ -48,11 +48,11 @@ struct Scene {
 };
 Scene scene(const std::string &name, int count) {
     Scene s; s.name = name;
-    if (name == "queries" || name == "free" || name == "fast") {
+    if (name == "queries" || name == "queries_grid" || name == "free" || name == "fast") {
         s.gravity = 0; s.floor = false;
     }
     if (s.floor) s.bodies.push_back({0, -.5f, float(std::max(1000, count)), .5f, 0, 0, 0, true});
-    if (name == "stack" || name == "mass_ratio" || name == "obstacles") {
+    if (name == "stack" || name == "sleep_stack" || name == "mass_ratio" || name == "obstacles") {
         const int n = name == "mass_ratio" ? 11 : 20;
         for (int i = 0; i < n; ++i)
             s.bodies.push_back({0, .5f + float(i) * 1.01f, .5f, .5f,
@@ -62,6 +62,38 @@ Scene scene(const std::string &name, int count) {
             for (int i = 0; i < count; ++i)
                 s.bodies.push_back({50 + float(i % 100) * 3, 10 + float(i / 100) * 3,
                                    .5f, .5f, 0, 0, 0, true});
+    } else if (name == "circle_pile") {
+        s.bodies.push_back({-10.5f, 15.0f, .5f, 16.0f, 0, 0, 0, true});
+        s.bodies.push_back({10.5f, 15.0f, .5f, 16.0f, 0, 0, 0, true});
+        const int n = std::min(count, 400);
+        const int cols = 20;
+        for (int i = 0; i < n; ++i) {
+            const int col = i % cols, row = i / cols;
+            BodyDef d;
+            d.x = -8.5f + float(col) * 0.88f + ((row & 1) ? 0.22f : -0.11f);
+            d.y = 0.55f + float(row) * 0.84f;
+            d.hx = d.hy = 0.4f;
+            d.circle = true;
+            s.bodies.push_back(d);
+        }
+    } else if (name == "box_pile") {
+        s.bodies.push_back({-10.5f, 15.0f, .5f, 16.0f, 0, 0, 0, true});
+        s.bodies.push_back({10.5f, 15.0f, .5f, 16.0f, 0, 0, 0, true});
+        const int n = std::min(count, 200);
+        const int cols = 10;
+        for (int i = 0; i < n; ++i) {
+            const int col = i % cols, row = i / cols;
+            BodyDef d;
+            d.x = -7.65f + float(col) * 1.65f + ((row & 1) ? 0.18f : -0.18f);
+            d.y = 0.5f + float(row) * 0.96f;
+            d.hx = d.hy = 0.45f;
+            s.bodies.push_back(d);
+        }
+    } else if (name == "queries_grid") {
+        const int side = std::max(1, int(std::ceil(std::sqrt(double(count)))));
+        for (int r = 0; r < side; ++r)
+            for (int c = 0; c < side; ++c)
+                s.bodies.push_back({float(c) * 3.0f, float(r) * 3.0f, .5f, .5f, 0, 0, 0, true});
     } else if (name == "chain") {
         s.floor = false;
         s.bodies.clear();
@@ -89,7 +121,7 @@ Scene scene(const std::string &name, int count) {
             s.bodies.push_back({5 + float(i) * 3, 0, .5f, .5f, 1,
                                name == "free" ? 1.0f : 0.0f, 0, name == "queries"});
     } else throw std::invalid_argument("unknown scenario");
-    if (name != "queries") {
+    if (name != "queries" && name != "queries_grid" && name != "sleep_stack") {
         s.probe = int(s.bodies.size());
         BodyDef probe; probe.y = 10000; probe.vx = 1; probe.kinematic = true;
         s.bodies.push_back(probe);
@@ -117,6 +149,7 @@ struct Butter {
         else if (mode == "pos3") c.position_iterations = 3;
         else if (mode == "lightweight") { c.lightweight_substeps = true; c.track_direct_field_writes = false; }
         else if (mode == "tgs") { c.lightweight_substeps = true; c.track_direct_field_writes = false; c.contact_hertz = 30; }
+        else if (mode == "tgs60") { c.lightweight_substeps = true; c.track_direct_field_writes = false; c.contact_hertz = 60; c.relaxation_iterations = 1; }
         else if (mode == "anchors") c.translated_box_contacts = true;
         if (pool) c.parallel_for = [pool](std::size_t n, const std::function<void(std::size_t)> &job) { pool->run(n,job); };
         return c;
@@ -155,11 +188,21 @@ struct Butter {
         }
         return result;
     }
-    double query() {
+    double query(bool grid = false) {
         double sum = 0;
         auto run = [&](const auto &q) {
+            if (!grid) {
+                for (int i = 0; i < 100; ++i) {
+                    auto hit = q.raycast({0,0},{1,0},100000);
+                    if (hit) sum += hit->distance;
+                }
+                return;
+            }
             for (int i = 0; i < 100; ++i) {
-                auto hit = q.raycast({0,0},{1,0},100000);
+                const float angle = float(i) * 0.062831853f + 0.13f;
+                const bp::Vec2 dir{std::cos(angle), std::sin(angle)};
+                const bp::Vec2 origin{1.5f + float(i % 10) * 9.0f, 1.5f + float(i / 10) * 9.0f};
+                auto hit = q.raycast(origin, dir, 200.0f);
                 if (hit) sum += hit->distance;
             }
         };
@@ -205,15 +248,35 @@ struct Box2D {
         for (auto *j:joints) result=std::max(result,double((j->GetAnchorA()-j->GetAnchorB()).Length()));
         return result;
     }
-    double query() {
+    double query(bool grid = false) {
         struct Ray : b2RayCastCallback {
+            float max_len{100000};
             float distance{};
+            bool hit{};
             float ReportFixture(b2Fixture *, const b2Vec2 &, const b2Vec2 &, float fraction) override {
-                distance=fraction*100000; return fraction;
+                distance = fraction * max_len;
+                hit = true;
+                return fraction;
             }
         };
-        double sum=0;
-        for(int i=0;i<100;++i) { Ray ray; world.RayCast(&ray,{0,0},{100000,0}); sum+=ray.distance; }
+        double sum = 0;
+        if (!grid) {
+            for (int i = 0; i < 100; ++i) {
+                Ray ray;
+                world.RayCast(&ray, {0, 0}, {100000, 0});
+                if (ray.hit) sum += ray.distance;
+            }
+            return sum;
+        }
+        for (int i = 0; i < 100; ++i) {
+            const float angle = float(i) * 0.062831853f + 0.13f;
+            const float dx = std::cos(angle), dy = std::sin(angle);
+            const float ox = 1.5f + float(i % 10) * 9.0f, oy = 1.5f + float(i / 10) * 9.0f;
+            Ray ray;
+            ray.max_len = 200.0f;
+            world.RayCast(&ray, {ox, oy}, {ox + dx * 200.0f, oy + dy * 200.0f});
+            if (ray.hit) sum += ray.distance;
+        }
         return sum;
     }
     std::size_t limits() const { return 0; } // Not exposed by Box2D; printed as unavailable below.
@@ -225,22 +288,25 @@ template<class Engine> void run(const Scene &s, const char *engine_name, int fra
     std::vector<double> times; times.reserve(frames);
     std::size_t active=0, allocations=0, bytes=0, limits=0;
     double penetration=0,gap=0,query_sum=0,residual=0;
-    for(int frame=-60;frame<frames;++frame) {
+    const bool is_query = s.name == "queries" || s.name == "queries_grid";
+    const int warmup = s.name == "sleep_stack" ? 300 : 60;
+    for(int frame=-warmup;frame<frames;++frame) {
         if(awake) engine.wake();
         if(frame>=0)
             for(std::size_t i=0;i<s.bodies.size();++i)
                 active += !s.bodies[i].fixed && !s.bodies[i].kinematic && engine.state(i).awake;
         new_calls=new_bytes=0; count_new=frame>=0;
         const auto start=std::chrono::steady_clock::now();
-        if(s.name=="queries") query_sum=engine.query(); else engine.step();
+        if(is_query) query_sum=engine.query(s.name=="queries_grid"); else engine.step();
         const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
         count_new=false;
         if(frame>=0) { times.push_back(ms); allocations+=new_calls; bytes+=new_bytes; limits+=engine.limits(); }
         if(s.probe >= 0) {
-            const double expected = double(frame + 61) * dt;
+            const double expected = double(frame + warmup + 1) * dt;
             if(std::abs(engine.state(s.probe).x - expected) > 1e-4 + 1e-5 * expected)
                 throw std::runtime_error("independent motion probe did not advance full time");
-        } else if(std::abs(query_sum - 450) > .01) throw std::runtime_error("ray query checksum failed");
+        } else if(s.name == "queries" && std::abs(query_sum - 450) > .01) throw std::runtime_error("ray query checksum failed");
+        else if(s.name == "queries_grid" && !(std::isfinite(query_sum) && query_sum > 0)) throw std::runtime_error("grid ray query checksum failed");
         for(std::size_t i=0;i<s.bodies.size();++i) if(!s.bodies[i].fixed && !s.bodies[i].kinematic) {
             auto b=engine.state(i);
             if(!std::isfinite(b.x+b.y+b.angle+b.vx+b.vy+b.spin))
@@ -263,7 +329,7 @@ template<class Engine> void run(const Scene &s, const char *engine_name, int fra
         mean,quantile(.5),quantile(.95),quantile(.99),times.back(),penetration,gap,top_error,active,allocations,bytes);
     if constexpr(std::is_same_v<Engine,Butter>) std::printf("%zu",limits); else std::printf("unavailable");
     const bool quality = penetration <= (s.name == "fast" ? .001 : .025) && gap <= .05 && top_error <= .5;
-    std::printf(",%.9f,%.9f,%.9f,%d\n",query_sum,residual,s.name=="queries"?0:double(frames)*dt,int(quality));
+    std::printf(",%.9f,%.9f,%.9f,%d\n",query_sum,residual,is_query?0:double(frames)*dt,int(quality));
     std::fflush(stdout);
 }
 int main(int argc,char **argv) try {
@@ -274,7 +340,7 @@ int main(int argc,char **argv) try {
     const std::string mode=argc>7?argv[7]:"optimized";
     if(frames<1||frames>20000||count<1||count>10000||iterations<1||substeps<1||substeps>16 ||
        (mode!="optimized"&&mode!="baseline"&&mode!="soft"&&mode!="simd"&&mode!="parallel"&&mode!="anchors"&&
-        mode!="colored"&&mode!="strict"&&mode!="pos3"&&mode!="lightweight"&&mode!="tgs"))
+        mode!="colored"&&mode!="strict"&&mode!="pos3"&&mode!="lightweight"&&mode!="tgs"&&mode!="tgs60"))
         throw std::invalid_argument("invalid arguments");
     std::fprintf(stderr,"compiler=%s config=%s box2d=2.4.1 source_sha256=%s butter_sha256=%s dt=1/60 warmup=60\n",
         BUTTER_COMPILER,BUTTER_BUILD_CONFIG,BUTTER_BOX2D_HASH,BUTTER_SOURCE_HASH);
@@ -283,8 +349,16 @@ int main(int argc,char **argv) try {
     std::fprintf(stderr,"Box2D polygon skin is its default 0.01m; outline height error includes skin gaps. Quality gates: floor<=25mm, fast wall<=1mm, joint<=50mm, stack height error<=0.5m.\n");
     std::puts("engine,mode,scenario,round,bodies,frames,iterations,substeps,activity,mean_ms,p50_ms,p95_ms,p99_ms,max_ms,max_penetration_m,max_joint_gap_m,final_top_error_m,awake_body_steps,cpp_new_calls,cpp_new_bytes,ccd_limits,query_checksum,max_speed,measured_simulation_s,quality_pass");
     bool found = false;
-    for(const std::string name:{"stack","mass_ratio","chain","fast","obstacles","queries","free","circles"}) {
-        if(selected!="all"&&selected!=name) continue;
+    const std::vector<std::string> core_names{"stack","mass_ratio","chain","fast","obstacles","queries","free","circles"};
+    const std::vector<std::string> ext_names{"circle_pile","box_pile","queries_grid","sleep_stack"};
+    std::vector<std::string> run_list;
+    if (selected == "all") run_list = core_names;
+    else if (selected == "extended") run_list = ext_names;
+    else {
+        for (const auto &n : core_names) if (n == selected) run_list.push_back(n);
+        for (const auto &n : ext_names) if (n == selected) run_list.push_back(n);
+    }
+    for(const std::string &name : run_list) {
         found = true;
         const auto s=scene(name,count);
         for(int round=0;round<3;++round) {

@@ -641,11 +641,147 @@ static void lightweight_separated_contacts() {
     }
 }
 
+static void milestone_regressions() {
+    // 1. Local-space Box raycast matches polygon oracle (rotated, axis-aligned, inside, miss).
+    {
+        const Shape box_shape = Box{{0.7f, 0.35f}};
+        const Shape poly_shape = Polygon{{{-0.7f, -0.35f}, {0.7f, -0.35f}, {0.7f, 0.35f}, {-0.7f, 0.35f}}};
+        for (float angle : {0.0f, 0.43f, -1.17f, 1.5707963f}) {
+            const Transform tf{{1.25f, -0.8f}, angle};
+            for (int i = 0; i < 36; ++i) {
+                const float th = float(i) * 0.1745329f;
+                const Vec2 dir{std::cos(th), std::sin(th)};
+                const Vec2 origins[3] = {
+                    tf.position - dir * 3.0f,
+                    tf.position - dir * 3.0f + Vec2{-dir.y, dir.x} * 0.4f,
+                    tf.position + Vec2{0.1f, -0.05f} // inside box
+                };
+                for (Vec2 o : origins) {
+                    const auto hb = ray_shape(o, dir, 20.0f, box_shape, tf, 7);
+                    const auto hp = ray_shape(o, dir, 20.0f, poly_shape, tf, 7);
+                    check(hb.has_value() == hp.has_value(), "Box raycast hit/miss disagreed with polygon oracle");
+                    if (hb && hp) {
+                        check(std::abs(hb->distance - hp->distance) < 1e-4f,
+                              "Box raycast distance disagreed with polygon oracle");
+                        check((hb->normal - hp->normal).length() < 1e-4f,
+                              "Box raycast normal disagreed with polygon oracle");
+                    }
+                }
+            }
+        }
+    }
+    // 2. Optimized DynamicTree::raycast_clipped matches brute force across a 2D box grid.
+    {
+        World::Config idx_cfg, brute_cfg;
+        idx_cfg.gravity = brute_cfg.gravity = {};
+        brute_cfg.enable_broadphase = false;
+        World indexed(idx_cfg), brute(brute_cfg);
+        for (int r = 0; r < 12; ++r) {
+            for (int c = 0; c < 12; ++c) {
+                const float ang = ((r + c) & 1) ? 0.35f : 0.0f;
+                indexed.create_body().static_body().at(float(c) * 3.0f, float(r) * 3.0f)
+                    .angle(ang).box(0.5f, 0.5f).build();
+                brute.create_body().static_body().at(float(c) * 3.0f, float(r) * 3.0f)
+                    .angle(ang).box(0.5f, 0.5f).build();
+            }
+        }
+        indexed.query_batch([&](const auto &q) {
+            for (int i = 0; i < 40; ++i) {
+                const float th = float(i) * 0.1570796f + 0.11f;
+                const Vec2 dir{std::cos(th), std::sin(th)};
+                const Vec2 origin{1.5f + float(i % 8) * 3.0f, 1.5f + float(i / 8) * 6.0f};
+                const auto hi = q.raycast(origin, dir, 100.0f);
+                const auto hb = brute.raycast(origin, dir, 100.0f);
+                check(hi.has_value() == hb.has_value(), "BVH raycast hit/miss disagreed with brute force");
+                if (hi && hb)
+                    check(std::abs(hi->distance - hb->distance) < 1e-4f,
+                          "BVH raycast distance disagreed with brute force");
+            }
+        });
+    }
+    // 3. Flattened buffered HingeJoint velocity solve matches unbuffered solve.
+    {
+        auto run_chain = [](bool buffered) {
+            World::Config cfg;
+            cfg.buffered_velocities = buffered;
+            cfg.ccd.enabled = false;
+            World w(cfg);
+            auto &anchor = w.create_body().static_body().at(0, 5).box(0.1f, 0.1f).build();
+            std::vector<Body *> links{&anchor};
+            for (int i = 1; i <= 8; ++i) {
+                auto &b = w.create_body().at(float(i) * 0.5f, 5).box(0.25f, 0.05f).build();
+                b.linear_damping = b.angular_damping = 0;
+                auto &j = w.add_hinge_joint_at(*links.back(), b, {float(i) * 0.5f - 0.25f, 5});
+                j.collide_connected = false;
+                if (i == 1)
+                    j.motor(1.5f, 50.0f).limit(-1.0f, 1.0f);
+                links.push_back(&b);
+            }
+            for (int f = 0; f < 120; ++f)
+                w.step();
+            std::vector<Transform> out;
+            for (auto *b : links)
+                out.push_back(b->transform);
+            return out;
+        };
+        const auto a = run_chain(true), b = run_chain(false);
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            check((a[i].position - b[i].position).length() < 1e-5f &&
+                      std::abs(a[i].angle - b[i].angle) < 1e-5f,
+                  "buffered flattened HingeJoint diverged from direct solve");
+        }
+    }
+    // 4. All-sleeping fast path wakes cleanly in both default and strict tracking modes.
+    for (bool track : {true, false}) {
+        World::Config cfg;
+        cfg.track_direct_field_writes = track;
+        World w(cfg);
+        auto &floor = w.create_body().static_body().at(0, -0.5f).box(20, 0.5f).build();
+        auto &box = w.create_body().at(0, 0.5f).box(0.5f, 0.5f).restitution(0).build();
+        for (int f = 0; f < 240; ++f)
+            w.step();
+        check(box.sleeping, "sleep fast-path test box did not sleep");
+        w.step();
+        check(w.step_statistics().stationary_steps == 1 &&
+                  w.step_statistics().active_constraints == 0,
+              "all-sleeping fast path did not report stationary step");
+        if (track)
+            floor.transform.position.y = -5.0f;
+        else
+            floor.set_position({0, -5.0f});
+        w.step();
+        check(!box.sleeping && box.velocity.y < 0.0f,
+              "all-sleeping fast path missed floor move wakeup");
+    }
+    // 5. Configurable TGS relaxation_iterations stays stable on a 20-box stack.
+    for (int relax : {1, 2}) {
+        World::Config cfg;
+        cfg.solver_iterations = 4;
+        cfg.substeps = 4;
+        cfg.lightweight_substeps = true;
+        cfg.contact_hertz = 30.0f;
+        cfg.relaxation_iterations = relax;
+        World w(cfg);
+        w.create_body().static_body().at(0, -0.5f).box(50, 0.5f).friction(0.6f).build();
+        std::vector<Body *> boxes;
+        for (int i = 0; i < 20; ++i)
+            boxes.push_back(&w.create_body().at(0, 0.5f + float(i) * 1.01f)
+                                 .box(0.5f, 0.5f).friction(0.6f).restitution(0).build());
+        for (int f = 0; f < 240; ++f) {
+            for (auto *b : boxes) b->wake();
+            w.step();
+        }
+        check(std::abs(boxes.back()->transform.position.y - 19.5f) < 0.35f,
+              "configured TGS relaxation_iterations failed to hold 20-box stack");
+    }
+}
+
 int main() try {
     queries(); filters(); solver_paths(); swept_envelopes(); soft_contacts(); simd_contacts(); translated_contacts();
     strict_controlled_writes(); graph_colored_simd_stacks(); lightweight_substeps_quality();
     lightweight_angular_sweep_gate();
     lightweight_separated_contacts();
+    milestone_regressions();
     std::cout << "runtime optimization regressions passed\n";
     return 0;
 } catch (const std::exception &e) {

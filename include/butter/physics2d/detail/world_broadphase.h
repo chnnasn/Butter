@@ -89,6 +89,36 @@
             gather(*constraints_[index].b);
         }
     }
+    void begin_joint_velocity_buffer() {
+        velocity_buffer_active_ = config_.buffered_velocities;
+        if (!velocity_buffer_active_)
+            return;
+        solver_bodies_.resize(bodies_.size());
+        solver_body_stamps_.resize(bodies_.size(), 0);
+        if (++solver_body_epoch_ == 0) {
+            std::fill(solver_body_stamps_.begin(), solver_body_stamps_.end(), 0);
+            ++solver_body_epoch_;
+        }
+        solver_body_list_.clear();
+        auto gather = [&](Body &b) {
+            if (solver_body_stamps_[b.slot] == solver_body_epoch_)
+                return;
+            solver_body_stamps_[b.slot] = solver_body_epoch_;
+            const bool moving = b.type != BodyType::Static && !b.sleeping;
+            solver_bodies_[b.slot] = {moving ? b.velocity : Vec2{}, moving ? b.angular_velocity : 0,
+                                      inv_mass(b), inv_inertia(b)};
+            solver_body_list_.push_back(&b);
+        };
+        for (const SolverIsland &island : solver_islands_) {
+            for (std::size_t k = island.joint_begin; k < island.joint_end; ++k) {
+                const auto &j = *joints_[island_joints_[k]];
+                if (j.a)
+                    gather(*j.a);
+                if (j.b)
+                    gather(*j.b);
+            }
+        }
+    }
     void end_velocity_buffer() {
         if (!velocity_buffer_active_)
             return;
@@ -172,6 +202,16 @@
     // edit registry, so a body's public state is captured once.
     mutable std::vector<std::vector<FixtureState>> sync_fixtures_;
     mutable std::vector<AABB> body_bounds_; // fattened union bounds, by body slot
+    mutable std::vector<float> body_radius_; // cached projection radius from body_bounds_
+    float compute_body_radius(std::size_t index) const {
+        const auto &bounds = body_bounds_[index];
+        const auto center = bodies_[index]->transform.position;
+        const Vec2 reach{std::max(std::abs(bounds.min.x - center.x),
+                                  std::abs(bounds.max.x - center.x)),
+                         std::max(std::abs(bounds.min.y - center.y),
+                                  std::abs(bounds.max.y - center.y))};
+        return reach.length() * 1.001f + 0.001f;
+    }
     // Persistent candidate pairs. `neighbors_[i]` is the sorted partner list of
     // body i; the candidate set is exactly { (i, j) : j in neighbors_[i], j > i }.
     // Keeping it sorted means the stream handed to the solver is in the same
@@ -371,6 +411,7 @@
                      std::uint32_t(k));
         snapshot_body(index);
         body_bounds_[index] = union_bounds(index, margin);
+        body_radius_[index] = compute_body_radius(index);
     }
     // Re-file the proxies of one edited body. `move_proxy` keeps the fat box
     // when the tight box still fits inside it, so a slowly moving body is not
@@ -390,6 +431,7 @@
         }
         snapshot_body(index);
         body_bounds_[index] = union_bounds(index, margin);
+        body_radius_[index] = compute_body_radius(index);
         return refiled;
     }
     bool proxies_overlap(std::size_t a, std::size_t b, float margin) const {
@@ -476,7 +518,6 @@
         fresh.clear();
         ++pair_stamp_value_;
         const std::uint32_t fresh_stamp = std::uint32_t(pair_stamp_value_);
-        auto q_start = Clock::now();
         if (config_.enable_broadphase) {
             const Body &self = *bodies_[index];
             for (std::size_t other : fat_neighbors_[index]) {
@@ -495,7 +536,6 @@
                 }
             }
         }
-        (void)q_start;
         ++member_stamp_value_;
         const std::uint32_t member_stamp = std::uint32_t(member_stamp_value_);
         for (std::size_t other : current)
@@ -536,6 +576,7 @@
         sync_sleeping_.assign(count, 0);
         sync_fixtures_.resize(count);
         body_bounds_.assign(count, AABB{});
+        body_radius_.assign(count, -1.0f);
         pair_stamp_.assign(count, 0);
         pair_stamp_value_ = 0;
         member_stamp_.assign(count, 0);
@@ -558,6 +599,8 @@
         for (std::size_t i = 0; i < count; ++i)
             refresh_pairs(i, margin);
         broadphase_dirty_ = false;
+        obstacles_dirty_ = true;
+        obstacle_dirty_slots_.clear();
         engine_mutations_.clear();
     }
     // Refresh the proxy set to match the current body state. Returns true when
@@ -607,6 +650,10 @@
             edited_refile_.push_back(char(flags.refile()));
             edited_type_changed_.push_back(char(flags.type_changed));
             sync_sleeping_[i] = char(bodies_[i]->sleeping);
+            if (flags.type_changed)
+                obstacles_dirty_ = true;
+            else if (bodies_[i]->type != BodyType::Dynamic)
+                obstacle_dirty_slots_.push_back(i);
         };
         if (!config_.track_direct_field_writes) {
             if (external_mutations_) {
@@ -640,7 +687,7 @@
                 refresh_fat_neighbors(idx);
         }
         bool changed = false;
-        auto relist_start = Clock::now();
+        auto relist_start = detail_clock();
         for (std::size_t k = 0; k < edited_bodies_.size(); ++k)
             if (edited_relist_[k])
                 changed |= refresh_pairs(edited_bodies_[k], margin);
@@ -684,6 +731,8 @@
     mutable std::vector<std::vector<FixtureState>> obstacle_fixtures_;
     mutable std::vector<std::size_t> obstacle_stamp_;
     mutable std::size_t obstacle_stamp_value_{0};
+    mutable bool obstacles_dirty_{true};
+    mutable std::vector<std::size_t> obstacle_dirty_slots_;
     // Obstacle bounds depend only on the outline, its local offset and the body
     // transform, so the broad phase's already-memoised geometry snapshots are
     // enough to tell whether an obstacle has to be re-filed.
@@ -764,15 +813,44 @@
     // filed at the pose the position solver actually sees.
     void sync_obstacles() const {
         const std::size_t count = bodies_.size();
-        bool structural = obstacle_types_.size() != count;
-        if (!structural)
-            for (std::size_t i = 0; i < count; ++i)
+        if (obstacles_dirty_ || obstacle_types_.size() != count) {
+            rebuild_obstacles();
+            obstacles_dirty_ = false;
+            obstacle_dirty_slots_.clear();
+            return;
+        }
+        if (synced_motion_ == motion_epoch_) {
+            if (obstacle_dirty_slots_.empty())
+                return;
+            for (std::size_t i : obstacle_dirty_slots_) {
+                if (i >= count)
+                    continue;
                 if (obstacle_types_[i] != bodies_[i]->type) {
-                    structural = true;
-                    break;
+                    rebuild_obstacles();
+                    obstacles_dirty_ = false;
+                    obstacle_dirty_slots_.clear();
+                    return;
                 }
+                if (obstacle_types_[i] == BodyType::Dynamic)
+                    continue;
+                if (same_transform(bodies_[i]->transform, obstacle_transform_[i]) &&
+                    !obstacle_state_changed(i))
+                    continue;
+                refresh_obstacle_body(i);
+            }
+            obstacle_dirty_slots_.clear();
+            return;
+        }
+        bool structural = false;
+        for (std::size_t i = 0; i < count; ++i)
+            if (obstacle_types_[i] != bodies_[i]->type) {
+                structural = true;
+                break;
+            }
         if (structural) {
             rebuild_obstacles();
+            obstacles_dirty_ = false;
+            obstacle_dirty_slots_.clear();
             return;
         }
         for (std::size_t i = 0; i < count; ++i) {
@@ -783,6 +861,7 @@
                 continue;
             refresh_obstacle_body(i);
         }
+        obstacle_dirty_slots_.clear();
     }
     // Visit every non-dynamic body whose fixture bounds can overlap `area`.
     // Candidates are confirmed exactly by the narrow phase below; the index only

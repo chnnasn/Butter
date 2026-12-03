@@ -185,32 +185,78 @@ class DynamicTree {
     void raycast_clipped(Vec2 origin, Vec2 direction, float max_distance, Visitor &&visit) const {
         if (root_ == null_node)
             return;
+        const bool parallel_x = std::abs(direction.x) < 1.0e-8f;
+        const bool parallel_y = std::abs(direction.y) < 1.0e-8f;
+        const float inv_x = parallel_x ? 0.0f : 1.0f / direction.x;
+        const float inv_y = parallel_y ? 0.0f : 1.0f / direction.y;
+        const float inf = std::numeric_limits<float>::max();
+        auto ray_box_fast = [&](const AABB &box, float limit) -> float {
+            float lower = 0.0f, upper = limit;
+            if (parallel_x) {
+                if (origin.x < box.min.x || origin.x > box.max.x)
+                    return inf;
+            } else {
+                float t1 = (box.min.x - origin.x) * inv_x;
+                float t2 = (box.max.x - origin.x) * inv_x;
+                if (t1 > t2)
+                    std::swap(t1, t2);
+                lower = std::max(lower, t1);
+                upper = std::min(upper, t2);
+                if (lower > upper)
+                    return inf;
+            }
+            if (parallel_y) {
+                if (origin.y < box.min.y || origin.y > box.max.y)
+                    return inf;
+            } else {
+                float t1 = (box.min.y - origin.y) * inv_y;
+                float t2 = (box.max.y - origin.y) * inv_y;
+                if (t1 > t2)
+                    std::swap(t1, t2);
+                lower = std::max(lower, t1);
+                upper = std::min(upper, t2);
+                if (lower > upper)
+                    return inf;
+            }
+            return lower;
+        };
+        const float root_d = ray_box_fast(nodes_[root_].box, max_distance);
+        if (root_d > max_distance)
+            return;
         auto &stack = ray_stack_;
         stack.clear();
-        stack.push_back(root_);
+        stack.push_back({root_, root_d});
         while (!stack.empty()) {
-            const std::uint32_t index = stack.back();
+            const RayStackEntry entry = stack.back();
             stack.pop_back();
-            const float distance = ray_box(origin, direction, nodes_[index].box);
-            if (distance > max_distance)
+            if (entry.distance > max_distance)
                 continue;
-            if (nodes_[index].leaf()) {
-                const float limit = visit(nodes_[index].payload, distance);
-                if (limit < 0)
+            const Node &node = nodes_[entry.node];
+            if (node.leaf()) {
+                const float limit = visit(node.payload, entry.distance);
+                if (limit < 0.0f)
                     return;
                 max_distance = std::min(max_distance, limit);
                 continue;
             }
-            const std::uint32_t child1 = nodes_[index].child1, child2 = nodes_[index].child2;
+            const std::uint32_t child1 = node.child1, child2 = node.child2;
+            const float d1 = ray_box_fast(nodes_[child1].box, max_distance);
+            const float d2 = ray_box_fast(nodes_[child2].box, max_distance);
+            const bool hit1 = d1 <= max_distance;
+            const bool hit2 = d2 <= max_distance;
             // Push the farther child first so the nearer one is popped first.
-            const float d1 = ray_box(origin, direction, nodes_[child1].box);
-            const float d2 = ray_box(origin, direction, nodes_[child2].box);
-            if (d1 > d2) {
-                stack.push_back(child1);
-                stack.push_back(child2);
-            } else {
-                stack.push_back(child2);
-                stack.push_back(child1);
+            if (hit1 && hit2) {
+                if (d1 > d2) {
+                    stack.push_back({child1, d1});
+                    stack.push_back({child2, d2});
+                } else {
+                    stack.push_back({child2, d2});
+                    stack.push_back({child1, d1});
+                }
+            } else if (hit1) {
+                stack.push_back({child1, d1});
+            } else if (hit2) {
+                stack.push_back({child2, d2});
             }
         }
     }
@@ -443,11 +489,16 @@ class DynamicTree {
         return a;
     }
 
+    struct RayStackEntry {
+        std::uint32_t node;
+        float distance;
+    };
     std::vector<Node> nodes_;
     std::uint32_t root_{null_node}, free_{null_node};
     std::size_t count_{};
     // Query scratch. Kept on the tree so repeated queries do not allocate.
-    mutable std::vector<std::uint32_t> query_stack_, ray_stack_;
+    mutable std::vector<std::uint32_t> query_stack_;
+    mutable std::vector<RayStackEntry> ray_stack_;
 };
 
 } // namespace butter::physics2d

@@ -182,6 +182,9 @@ class World {
         // Red-Black convergence loss on tall monolithic stacks). Intra-island
         // graph coloring activates when `substeps > 1` or `contact_hertz > 0`.
         bool graph_colored_simd{false};
+        // Unbiased velocity relaxation iterations per substep when using
+        // lightweight soft contacts (TGS). 0 defaults to 1 (Box2D-v3 style).
+        int relaxation_iterations{0};
     };
     World() : World(Config{}) {}
     explicit World(const Config &config) : config_(config) {}
@@ -244,6 +247,7 @@ class World {
         auto &result = *fixture;
         body.fixtures.push_back(std::move(fixture));
         broadphase_dirty_ = true; // The body's proxy set changed.
+        all_sleeping_ = false;
         // Box2D-style ResetMassData: density-weighted mass, centroid and
         // inertia of the whole compound outline.
         if (body.auto_mass)
@@ -284,6 +288,7 @@ class World {
         // The body's proxy set changed, so only this body is re-filed; the
         // obstacle index notices a changed fixture list on its own.
         reindex_body(*body);
+        all_sleeping_ = false;
     }
     // A handle to a body that survives the body's own destruction. The slot is
     // reused, so the index alone is not an identity: the generation is what
@@ -323,6 +328,7 @@ class World {
         wake_neighbors(*joint.a);
         wake_neighbors(*joint.b);
         std::erase_if(joints_, [&](const auto &p) { return p.get() == &joint; });
+        all_sleeping_ = false;
     }
     void destroy_body(Body &body) {
         require_unlocked();
@@ -420,6 +426,7 @@ class World {
         engine_mutations_.clear();
         move_slot(body_first_proxy_, index, last);
         move_slot(body_bounds_, index, last);
+        move_slot(body_radius_, index, last);
         move_slot(sync_transform_, index, last);
         move_slot(sync_type_, index, last);
         move_slot(sync_hash_, index, last);
@@ -448,6 +455,17 @@ class World {
         move_slot(obstacle_transform_, index, last);
         move_slot(obstacle_types_, index, last);
         move_slot(obstacle_fixtures_, index, last);
+        for (std::size_t k = 0; k < obstacle_dirty_slots_.size();) {
+            if (obstacle_dirty_slots_[k] == index) {
+                obstacle_dirty_slots_[k] = obstacle_dirty_slots_.back();
+                obstacle_dirty_slots_.pop_back();
+            } else {
+                if (obstacle_dirty_slots_[k] == last)
+                    obstacle_dirty_slots_[k] = index;
+                ++k;
+            }
+        }
+        all_sleeping_ = false;
         // Identity slots do not move with dense solver storage. Only the
         // destroyed body's handle expires; the survivor keeps its identity.
         compact_proxies_if_needed();
@@ -474,6 +492,7 @@ class World {
         } lock(locked_);
         step_statistics_ = StepStatistics{};
         contact_build_ran_ = false;
+        any_dynamic_awake_this_step_ = false;
         // Everything below may move a body. Nothing has moved yet, so this is
         // also the point at which a public write made between two steps becomes
         // visible to the broad-phase snapshot scan.
@@ -482,7 +501,7 @@ class World {
         // until the next step, however many contacts reference it.
         ++hash_epoch_;
         refresh_joint_filter();
-        auto cache_start = Clock::now();
+        auto cache_start = detail_clock();
         invalidate_edited_contacts();
         step_statistics_.cache_ms += milliseconds(cache_start);
         // Sub-stepping splits the frame into `substeps` integration/solve
@@ -493,13 +512,50 @@ class World {
         // 1, matching an explicit single-window step bit for bit.
         const int substeps = std::clamp(config_.substeps, 1, kMaxSubsteps);
         const float window = dt / float(substeps);
+        if (all_sleeping_ && joints_.empty() && !joint_filter_changed_ && !contact_filter &&
+            !broadphase_dirty_ && !contacts_stale_ && dirty_bodies_.empty() &&
+            active_constraints_.empty() && built_body_count_ == bodies_.size() &&
+            built_joint_count_ == 0 && sleep_body_count_ == bodies_.size() &&
+            sleep_constraint_count_ == constraints_.size() && sleep_joint_count_ == 0 &&
+            window == built_dt_ && !built_with_filter_) {
+            bool still_stationary = true;
+            for (const auto &p : bodies_) {
+                if (p->type == BodyType::Dynamic) {
+                    if (!p->sleeping || p->force.x != 0 || p->force.y != 0 || p->torque != 0 ||
+                        p->velocity.x != 0 || p->velocity.y != 0 || p->angular_velocity != 0) {
+                        still_stationary = false;
+                        break;
+                    }
+                } else if (p->type == BodyType::Kinematic) {
+                    if (p->velocity.x != 0 || p->velocity.y != 0 || p->angular_velocity != 0) {
+                        still_stationary = false;
+                        break;
+                    }
+                }
+            }
+            if (still_stationary) {
+                step_statistics_.unchanged_contact_steps =
+                    (config_.lightweight_substeps && substeps > 1) ? 1u : std::size_t(substeps);
+                step_statistics_.stationary_steps = std::size_t(substeps);
+                step_statistics_.constraints = constraints_.size();
+                step_statistics_.active_constraints = 0;
+                step_statistics_.solver_islands = 0;
+                step_statistics_.sleep_groups = cached_sleep_groups_;
+                ccd_statistics_ = {};
+                ccd_statistics_.advanced_time = dt;
+                if (external_mutations_)
+                    external_mutations_->clear();
+                simulation_time_ += dt;
+                return;
+            }
+        }
         if (config_.lightweight_substeps && substeps > 1) {
             advance_lightweight(dt, substeps);
         } else {
             for (int s = 0; s < substeps; ++s)
                 advance(window, s == 0, s + 1 == substeps);
         }
-        auto sleep_start = Clock::now();
+        auto sleep_start = detail_clock();
         update_sleep();
         step_statistics_.sleeping_ms += milliseconds(sleep_start);
         // Record the state this step ended in. Next step anything that differs

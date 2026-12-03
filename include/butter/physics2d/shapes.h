@@ -925,24 +925,29 @@ inline bool polygon_polygon(const Shape& sa, const Transform& ta, const Shape& s
     const shape_detail::WorldVertices storage_a(sa, ta), storage_b(sb, tb);
     const auto va = storage_a.view(), vb = storage_b.view();
     if (va.size() < 3 || vb.size() < 3) return false;
-    float best = std::numeric_limits<float>::max(); Vec2 best_axis{};
+    float best_a = std::numeric_limits<float>::max(); Vec2 axis_a{};
+    float best_b = std::numeric_limits<float>::max(); Vec2 axis_b{};
     const Vec2 delta = center_of(sb, tb) - center_of(sa, ta);
     auto project = [](std::span<const Vec2> v, Vec2 axis, float& lo, float& hi) {
         lo = hi = v[0].dot(axis);
         for (const auto& p : v) { const float d = p.dot(axis); lo = std::min(lo, d); hi = std::max(hi, d); }
     };
-    auto axes_from = [&](std::span<const Vec2> v) {
+    auto axes_from = [&](std::span<const Vec2> v, float& best_out, Vec2& axis_out) {
         for (std::size_t i = 0; i < v.size(); ++i) {
             const Vec2 edge = v[(i + 1) % v.size()] - v[i];
             Vec2 axis{-edge.y, edge.x}; axis.normalize();
             float alo, ahi, blo, bhi; project(va, axis, alo, ahi); project(vb, axis, blo, bhi);
             const float overlap = std::min(ahi, bhi) - std::max(alo, blo);
             if (overlap <= 0) return false;
-            if (overlap < best) { best = overlap; best_axis = delta.dot(axis) < 0 ? -axis : axis; }
+            if (overlap < best_out) { best_out = overlap; axis_out = delta.dot(axis) < 0 ? -axis : axis; }
         }
         return true;
     };
-    if (!axes_from(va) || !axes_from(vb)) return false;
+    if (!axes_from(va, best_a, axis_a) || !axes_from(vb, best_b, axis_b)) return false;
+    // Box2D-style relative hysteresis: prefer A's face unless B is meaningfully shallower.
+    const bool use_b = best_b < 0.98f * best_a - 0.001f;
+    const float best = use_b ? best_b : best_a;
+    const Vec2 best_axis = use_b ? axis_b : axis_a;
     c.normal = best_axis; c.penetration = best;
     // Center of the overlapping support faces, rather than the center of A.
     const Vec2 tangent{-best_axis.y,best_axis.x};
@@ -1448,15 +1453,25 @@ inline Manifold contact_manifold(const Shape& a, const Transform& ta, const Shap
     int ii = face(inc, -n).first;
     Vec2 p0 = inc[ii], p1 = inc[(ii + 1) % inc.size()];
     float lo = 0, hi = 1;
+    unsigned lo_id = 0, hi_id = 1;
     const float length = (r1 - r0).length();
     float start = (p0 - r0).dot(tangent), delta = (p1 - p0).dot(tangent);
     if (std::abs(delta) < 1e-8f) {
         if (start < 0 || start > length)
             return m;
     } else {
-        float u = -start / delta, v = (length - start) / delta;
-        lo = std::max(0.0f, std::min(u, v));
-        hi = std::min(1.0f, std::max(u, v));
+        const float u = -start / delta, v = (length - start) / delta;
+        const float clip_lo = std::min(u, v), clip_hi = std::max(u, v);
+        if (clip_lo > 0.0f) {
+            lo = clip_lo;
+            if (clip_lo > 1e-6f)
+                lo_id = (u <= v) ? 2u : 3u;
+        }
+        if (clip_hi < 1.0f) {
+            hi = clip_hi;
+            if (clip_hi < 1.0f - 1e-6f)
+                hi_id = (u <= v) ? 3u : 2u;
+        }
     }
     if (lo > hi)
         return m;
@@ -1471,11 +1486,265 @@ inline Manifold contact_manifold(const Shape& a, const Transform& ta, const Shap
         const float d = (p - r0).dot(n) - radius_ref - radius_inc;
         if (d > margin)
             continue;
-        unsigned endpoint = t < 1e-6f ? 0 : t > 1 - 1e-6f ? 1 : 2 + k;
+        unsigned endpoint = k ? hi_id : lo_id;
         m.points[m.count++] = {p - n * (d * 0.5f + radius_inc), d,
                                unsigned((flip ? 1 : 0) << 24 | ri << 16 | ii << 8) | endpoint};
     }
     return m;
+}
+
+// Fast single-pass local-space narrow phase + manifold builder for primitive
+// pairs ({Circle, Box} x {Circle, Box}). Eliminates WorldVertices construction,
+// per-edge sqrt normalizations, and separate test/separation/manifold passes.
+// Returns: 0 = non-primitive pair (caller should use general path),
+//          1 = separated beyond `spec_margin`,
+//          2 = contact/speculative manifold generated (`event_touching` set).
+inline int collide_primitive_manifold(const Shape& sa, const Transform& ta, const Shape& sb,
+                                      const Transform& tb, float spec_margin, float manifold_margin,
+                                      float ccd_event_margin, Contact& c, Manifold& m,
+                                      bool& event_touching) {
+    // --- Circle vs Circle ---
+    if (const auto* ca = std::get_if<Circle>(&sa)) {
+        if (const auto* cb = std::get_if<Circle>(&sb)) {
+            const Vec2 delta = tb.position - ta.position;
+            const float r_sum = ca->radius + cb->radius;
+            const float limit = r_sum + spec_margin;
+            const float d2 = delta.length_squared();
+            if (d2 > limit * limit)
+                return 1;
+            const float d = std::sqrt(d2);
+            const Vec2 n = d > 1e-6f ? delta / d : Vec2{0, 1};
+            const float sep = d - r_sum;
+            const Vec2 pt = ta.position + n * (ca->radius + sep * 0.5f);
+            c = {n, pt, -sep};
+            m.normal = n;
+            m.count = 1;
+            m.points[0] = {pt, sep, 0};
+            event_touching = sep <= ccd_event_margin;
+            return 2;
+        }
+    }
+    // --- Circle vs Box (and Box vs Circle) ---
+    auto circle_vs_box = [&](const Circle& circle, const Transform& tc, const Box& box,
+                             const Transform& tbox, bool circle_is_a) -> int {
+        const Rot rbox(tbox.angle);
+        const Vec2 diff_w = tc.position - tbox.position;
+        // Express circle center in box's local frame (R^T * diff_w).
+        const Vec2 lc{diff_w.x * rbox.c + diff_w.y * rbox.s,
+                      -diff_w.x * rbox.s + diff_w.y * rbox.c};
+        const float hx = box.half_extents.x, hy = box.half_extents.y;
+        const Vec2 clamped{std::clamp(lc.x, -hx, hx), std::clamp(lc.y, -hy, hy)};
+        const Vec2 delta_l = lc - clamped;
+        const float d2 = delta_l.length_squared();
+        Vec2 n_box_to_circle{};
+        Vec2 pt_w{};
+        float sep{};
+        if (d2 > 1e-12f) {
+            const float limit = circle.radius + spec_margin;
+            if (d2 > limit * limit)
+                return 1;
+            const float d = std::sqrt(d2);
+            const Vec2 nl = delta_l / d;
+            sep = d - circle.radius;
+            n_box_to_circle = rotate(nl, rbox);
+            const Vec2 clamped_w = tbox.position + rotate(clamped, rbox);
+            pt_w = clamped_w + n_box_to_circle * (sep * 0.5f);
+        } else {
+            // Circle center lies inside the box: push out through the shallowest face.
+            const float dx = hx - std::abs(lc.x);
+            const float dy = hy - std::abs(lc.y);
+            Vec2 nl{}, surface_l{};
+            if (dx < dy) {
+                const float s = lc.x >= 0.0f ? 1.0f : -1.0f;
+                nl = {s, 0.0f};
+                surface_l = {s * hx, lc.y};
+                sep = -(dx + circle.radius);
+            } else {
+                const float s = lc.y >= 0.0f ? 1.0f : -1.0f;
+                nl = {0.0f, s};
+                surface_l = {lc.x, s * hy};
+                sep = -(dy + circle.radius);
+            }
+            n_box_to_circle = rotate(nl, rbox);
+            const Vec2 surface_w = tbox.position + rotate(surface_l, rbox);
+            pt_w = surface_w + n_box_to_circle * (sep * 0.5f);
+        }
+        const Vec2 n_ab = circle_is_a ? -n_box_to_circle : n_box_to_circle;
+        c = {n_ab, pt_w, -sep};
+        m.normal = n_ab;
+        m.count = 1;
+        m.points[0] = {pt_w, sep, 0};
+        event_touching = sep <= ccd_event_margin;
+        return 2;
+    };
+    if (const auto* ca = std::get_if<Circle>(&sa)) {
+        if (const auto* bb = std::get_if<Box>(&sb))
+            return circle_vs_box(*ca, ta, *bb, tb, true);
+    }
+    if (const auto* ba = std::get_if<Box>(&sa)) {
+        if (const auto* cb = std::get_if<Circle>(&sb))
+            return circle_vs_box(*cb, tb, *ba, ta, false);
+    }
+    // --- Box vs Box (4-axis local SAT with hysteresis + topological clipping) ---
+    const auto* ba = std::get_if<Box>(&sa);
+    const auto* bb = std::get_if<Box>(&sb);
+    if (!ba || !bb)
+        return 0;
+    const Rot ra(ta.angle), rb(tb.angle);
+    const Vec2 ax{ra.c, ra.s}, ay{-ra.s, ra.c};
+    const Vec2 bx{rb.c, rb.s}, by{-rb.s, rb.c};
+    const Vec2 dp = tb.position - ta.position;
+    const float dpAx = dp.dot(ax), dpAy = dp.dot(ay);
+    const float dpBx = dp.dot(bx), dpBy = dp.dot(by);
+    const float r00 = ax.dot(bx), r01 = ax.dot(by);
+    const float r10 = ay.dot(bx), r11 = ay.dot(by);
+    const float absR00 = std::abs(r00), absR01 = std::abs(r01);
+    const float absR10 = std::abs(r10), absR11 = std::abs(r11);
+    const Vec2 ha = ba->half_extents, hb = bb->half_extents;
+    const float sepA0 = std::abs(dpAx) - (ha.x + hb.x * absR00 + hb.y * absR01);
+    if (sepA0 > spec_margin)
+        return 1;
+    const float sepA1 = std::abs(dpAy) - (ha.y + hb.x * absR10 + hb.y * absR11);
+    if (sepA1 > spec_margin)
+        return 1;
+    const float sepB0 = std::abs(dpBx) - (hb.x + ha.x * absR00 + ha.y * absR10);
+    if (sepB0 > spec_margin)
+        return 1;
+    const float sepB1 = std::abs(dpBy) - (hb.y + ha.x * absR01 + ha.y * absR11);
+    if (sepB1 > spec_margin)
+        return 1;
+    // Pick shallowest penetration (largest signed separation) with Box2D hysteresis.
+    const int axisA = (sepA1 > sepA0 + 0.001f) ? 1 : 0;
+    const float sepA = axisA ? sepA1 : sepA0;
+    const int axisB = (sepB1 > sepB0 + 0.001f) ? 1 : 0;
+    const float sepB = axisB ? sepB1 : sepB0;
+    const float tolA = sepA < 0.0f ? (0.98f * sepA + 0.001f) : (sepA + 0.001f);
+    const bool flip = sepB > tolA;
+    const float best_sep = flip ? sepB : sepA;
+
+    Vec2 ref_center{}, inc_center{};
+    Vec2 n_ref{}, t_ref{}, inc_x{}, inc_y{};
+    Vec2 h_inc{};
+    float ref_extent{}, ref_side{};
+    unsigned ri{};
+    if (!flip) {
+        ref_center = ta.position;
+        inc_center = tb.position;
+        inc_x = bx;
+        inc_y = by;
+        h_inc = hb;
+        if (axisA == 0) {
+            const bool pos = dpAx >= 0.0f;
+            n_ref = pos ? ax : -ax;
+            t_ref = pos ? ay : -ay;
+            ref_extent = ha.x;
+            ref_side = ha.y;
+            ri = pos ? 0u : 2u;
+        } else {
+            const bool pos = dpAy >= 0.0f;
+            n_ref = pos ? ay : -ay;
+            t_ref = pos ? -ax : ax;
+            ref_extent = ha.y;
+            ref_side = ha.x;
+            ri = pos ? 1u : 3u;
+        }
+    } else {
+        ref_center = tb.position;
+        inc_center = ta.position;
+        inc_x = ax;
+        inc_y = ay;
+        h_inc = ha;
+        if (axisB == 0) {
+            const bool pos = dpBx <= 0.0f; // B -> A is -dp
+            n_ref = pos ? bx : -bx;
+            t_ref = pos ? by : -by;
+            ref_extent = hb.x;
+            ref_side = hb.y;
+            ri = pos ? 0u : 2u;
+        } else {
+            const bool pos = dpBy <= 0.0f;
+            n_ref = pos ? by : -by;
+            t_ref = pos ? -bx : bx;
+            ref_extent = hb.y;
+            ref_side = hb.x;
+            ri = pos ? 1u : 3u;
+        }
+    }
+    // Incident face: the face of `inc` most anti-parallel to `n_ref`.
+    const float nx_inc = n_ref.dot(inc_x);
+    const float ny_inc = n_ref.dot(inc_y);
+    Vec2 face_center{}, half_seg{};
+    unsigned ii{};
+    if (std::abs(nx_inc) >= std::abs(ny_inc)) {
+        const float s = nx_inc > 0.0f ? -1.0f : 1.0f;
+        face_center = inc_center + inc_x * (s * h_inc.x);
+        half_seg = inc_y * (s * h_inc.y);
+        ii = s > 0.0f ? 0u : 2u;
+    } else {
+        const float s = ny_inc > 0.0f ? -1.0f : 1.0f;
+        face_center = inc_center + inc_y * (s * h_inc.y);
+        half_seg = inc_x * (-s * h_inc.x);
+        ii = s > 0.0f ? 1u : 3u;
+    }
+    Vec2 p0 = face_center - half_seg;
+    Vec2 p1 = face_center + half_seg;
+    const float s0 = (p0 - ref_center).dot(t_ref);
+    const float s1 = (p1 - ref_center).dot(t_ref);
+    const float s_delta = s1 - s0;
+    float lo = 0.0f, hi = 1.0f;
+    unsigned lo_id = 0u, hi_id = 1u;
+    if (std::abs(s_delta) < 1e-8f) {
+        if (s0 < -ref_side || s0 > ref_side)
+            return 1;
+    } else {
+        const float u = (-ref_side - s0) / s_delta;
+        const float v = (ref_side - s0) / s_delta;
+        const float clip_lo = std::min(u, v);
+        const float clip_hi = std::max(u, v);
+        if (clip_lo > 0.0f) {
+            lo = clip_lo;
+            if (clip_lo > 1e-6f)
+                lo_id = (u <= v) ? 2u : 3u;
+        }
+        if (clip_hi < 1.0f) {
+            hi = clip_hi;
+            if (clip_hi < 1.0f - 1e-6f)
+                hi_id = (u <= v) ? 3u : 2u;
+        }
+    }
+    if (lo > hi)
+        return 1;
+    const Vec2 n_ab = flip ? -n_ref : n_ref;
+    m.normal = n_ab;
+    m.count = 0;
+    const unsigned base_id = (unsigned(flip ? 1u : 0u) << 24) | (ri << 16) | (ii << 8);
+    float min_sep = std::numeric_limits<float>::max();
+    Vec2 pt_sum{};
+    for (int k = 0; k < 2; ++k) {
+        const float t = k ? hi : lo;
+        if (k && hi - lo < 1e-6f)
+            break;
+        const Vec2 p = p0 + (p1 - p0) * t;
+        const float d = (p - ref_center).dot(n_ref) - ref_extent;
+        if (d > manifold_margin)
+            continue;
+        const Vec2 mid = p - n_ref * (d * 0.5f);
+        m.points[m.count++] = {mid, d, base_id | (k ? hi_id : lo_id)};
+        min_sep = std::min(min_sep, d);
+        pt_sum += mid;
+    }
+    if (m.count == 0) {
+        if (best_sep > 0.0f)
+            return 1;
+        const Vec2 mid = (p0 + p1) * 0.5f - n_ref * (best_sep * 0.5f);
+        m.points[0] = {mid, best_sep, base_id};
+        m.count = 1;
+        min_sep = best_sep;
+        pt_sum = mid;
+    }
+    c = {n_ab, pt_sum / float(m.count), -min_sep};
+    event_touching = min_sep <= ccd_event_margin;
+    return 2;
 }
 
 // The manifold of `other` against the one boundary edge of the mesh that the

@@ -70,6 +70,8 @@ struct JointGeometryKey {
     }
 };
 
+enum class JointKind : std::uint8_t { Distance = 0, Hinge = 1 };
+
 struct DistanceJoint {
     Body *a{};
     Body *b{};
@@ -78,6 +80,7 @@ struct DistanceJoint {
     Vec2 anchor_a{}, anchor_b{};
     float spring_stiffness{0}, damping{0};
     bool collide_connected{true};
+    JointKind kind{JointKind::Distance};
     std::uint64_t user_data{};
     virtual ~DistanceJoint() = default;
     // Warm starting hook, run once per step in the velocity phase.
@@ -216,6 +219,7 @@ struct SpringJoint : DistanceJoint {};
 // and adds the motor and angle limits that a revolute joint is expected to
 // have.
 struct HingeJoint : DistanceJoint {
+    HingeJoint() { kind = JointKind::Hinge; }
     // Relative angle of the reference pose. The motor drives `angle()` towards
     // zero-based values and the limits are measured from here, so a hinge that
     // was just created sits at angle 0.
@@ -362,51 +366,68 @@ struct HingeJoint : DistanceJoint {
         // --- Point-to-point: the 2x2 block over both translation axes. ---
         // Solving the anchor as a block instead of one axis at a time is what
         // makes the hinge hold sideways instead of only radially.
-        if (g.det <= 1.0e-12f)
+        if (g.inv_det <= 0.0f)
             return;
         const Vec2 cdot = point_velocity(*b, g.rb) - point_velocity(*a, g.ra);
-        const float ix = -(g.k22 * cdot.x - g.k12 * cdot.y) / g.det;
-        const float iy = -(-g.k12 * cdot.x + g.k11 * cdot.y) / g.det;
+        const float ix = -(g.inv_k11 * cdot.x + g.inv_k12 * cdot.y);
+        const float iy = -(g.inv_k12 * cdot.x + g.inv_k22 * cdot.y);
         const Vec2 delta{ix, iy};
         impulse += delta;
         if (g.movable_a) {
-            a->velocity -= delta * a->inverse_mass;
-            a->angular_velocity -= g.ra.cross(delta) * a->inverse_inertia;
+            a->velocity -= delta * g.ma;
+            a->angular_velocity -= g.ra.cross(delta) * g.ia;
         }
         if (g.movable_b) {
-            b->velocity += delta * b->inverse_mass;
-            b->angular_velocity += g.rb.cross(delta) * b->inverse_inertia;
+            b->velocity += delta * g.mb;
+            b->angular_velocity += g.rb.cross(delta) * g.ib;
         }
     }
 
-    void solve_position(float dt) override {
+    void solve_position_fast() {
         if (!a || !b)
             return;
-        const Geometry g = geometry();
-        if (g.det <= 1.0e-12f || (!g.movable_a && !g.movable_b))
+        const bool movable_a = a->is_dynamic(), movable_b = b->is_dynamic();
+        if (!movable_a && !movable_b)
             return;
-        Vec2 separation = g.point_b - g.point_a;
-        const float error = separation.length();
-        if (error <= 1.0e-7f)
+        const Rot rot_a(a->transform.angle), rot_b(b->transform.angle);
+        const Vec2 point_a = a->transform.position + rotate(anchor_a, rot_a);
+        const Vec2 point_b = b->transform.position + rotate(anchor_b, rot_b);
+        Vec2 separation = point_b - point_a;
+        const float error_sq = separation.length_squared();
+        if (error_sq <= 1.0e-14f)
+            return;
+        const Vec2 point = (point_a + point_b) * 0.5f;
+        const Vec2 ra = point - a->center_of_mass(rot_a);
+        const Vec2 rb = point - b->center_of_mass(rot_b);
+        const float ma = movable_a ? a->inverse_mass : 0.0f;
+        const float mb = movable_b ? b->inverse_mass : 0.0f;
+        const float ia = movable_a && !a->fixed_rotation ? a->inverse_inertia : 0.0f;
+        const float ib = movable_b && !b->fixed_rotation ? b->inverse_inertia : 0.0f;
+        const float k11 = ma + mb + ia * ra.y * ra.y + ib * rb.y * rb.y;
+        const float k12 = -ia * ra.x * ra.y - ib * rb.x * rb.y;
+        const float k22 = ma + mb + ia * ra.x * ra.x + ib * rb.x * rb.x;
+        const float det = k11 * k22 - k12 * k12;
+        if (det <= 1.0e-12f)
             return;
         // Box2D clamps the position error before solving; without it a heavily
         // loaded chain overshoots and oscillates instead of converging.
-        const float clamped = std::min(error, max_position_correction);
-        separation *= clamped / error;
-        // The same 2x2 block inverts the position error, so the rotational
-        // coupling of an offset anchor is handled exactly.
-        const float px = -(g.k22 * separation.x - g.k12 * separation.y) / g.det * stiffness;
-        const float py = -(-g.k12 * separation.x + g.k11 * separation.y) / g.det * stiffness;
-        const Vec2 correction{px, py};
-        if (g.movable_a) {
-            a->transform.position -= correction * g.ma;
-            a->rotate_by(-g.ra.cross(correction) * g.ia);
+        const float max_corr = max_position_correction;
+        if (error_sq > max_corr * max_corr)
+            separation *= max_corr / std::sqrt(error_sq);
+        const float scale = -stiffness / det;
+        const Vec2 correction{(k22 * separation.x - k12 * separation.y) * scale,
+                              (-k12 * separation.x + k11 * separation.y) * scale};
+        if (movable_a) {
+            a->transform.position -= correction * ma;
+            a->rotate_by(-ra.cross(correction) * ia);
         }
-        if (g.movable_b) {
-            b->transform.position += correction * g.mb;
-            b->rotate_by(g.rb.cross(correction) * g.ib);
+        if (movable_b) {
+            b->transform.position += correction * mb;
+            b->rotate_by(rb.cross(correction) * ib);
         }
     }
+
+    void solve_position(float) override { solve_position_fast(); }
 
   private:
     // Everything the velocity and position phases share: the anchor geometry,
@@ -414,7 +435,8 @@ struct HingeJoint : DistanceJoint {
     struct Geometry {
         Vec2 point_a{}, point_b{}, ra{}, rb{};
         float ma{}, mb{}, ia{}, ib{};
-        float k11{}, k12{}, k22{}, det{};
+        float k11{}, k12{}, k22{}, det{}, inv_det{};
+        float inv_k11{}, inv_k12{}, inv_k22{};
         float axial_mass{};
         bool movable_a{}, movable_b{};
         // False only when the joint has no endpoints to solve at all. The
@@ -467,6 +489,10 @@ struct HingeJoint : DistanceJoint {
         g.k12 = -g.ia * g.ra.x * g.ra.y - g.ib * g.rb.x * g.rb.y;
         g.k22 = g.ma + g.mb + g.ia * g.ra.x * g.ra.x + g.ib * g.rb.x * g.rb.x;
         g.det = g.k11 * g.k22 - g.k12 * g.k12;
+        g.inv_det = g.det > 1.0e-12f ? 1.0f / g.det : 0.0f;
+        g.inv_k11 = g.k22 * g.inv_det;
+        g.inv_k12 = -g.k12 * g.inv_det;
+        g.inv_k22 = g.k11 * g.inv_det;
         g.axial_mass = (g.ia + g.ib) > 0 ? 1.0f / (g.ia + g.ib) : 0.0f;
         return g;
     }
