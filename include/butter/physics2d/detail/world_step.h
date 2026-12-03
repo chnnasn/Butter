@@ -221,18 +221,6 @@
     // `step_continuous` so thin-wall CCD protection is preserved.
     void advance_lightweight(float dt, int substeps) {
         const float window = dt / float(substeps);
-        lightweight_frame_ = true;
-        lightweight_moved_.clear();
-        if (++lightweight_moved_epoch_ == 0) {
-            std::fill(lightweight_moved_stamp_.begin(), lightweight_moved_stamp_.end(), 0);
-            ++lightweight_moved_epoch_;
-        }
-        // Stale stamps hold older epochs, and 0 never collides because the
-        // epoch starts at 1 and skips 0 on wrap; the array only has to grow
-        // with the world. Zeroing it unconditionally would make the epoch
-        // scheme pointless and add an O(bodies) walk per frame.
-        if (lightweight_moved_stamp_.size() != bodies_.size())
-            lightweight_moved_stamp_.assign(bodies_.size(), 0);
         bool has_event_bodies = false;
         bool need_ccd_substep = false;
         for (auto &p : bodies_) {
@@ -251,6 +239,7 @@
         sync_obstacles();
         step_statistics_.cache_ms += milliseconds(obstacle_start);
         ccd_frame_totals_ = {};
+        bool any_moved_this_frame = false;
         const int pos_iterations =
             config_.position_iterations > 0
                 ? config_.position_iterations
@@ -270,38 +259,37 @@
                     const float speed_sq = p->velocity.length_squared();
                     if (speed_sq > 0 || p->angular_velocity != 0) {
                         any_moving = true;
-                        // The swept extent of the fastest point on the body
-                        // this window: linear travel plus the arc the outline
-                        // sweeps about the centroid. A thin rod spinning
-                        // near a stationary centre barely moves its origin,
-                        // and a linear-only test let its tips sweep
-                        // straight through a wall the discrete phase had not
-                        // seen yet. The radius comes from the filed body
-                        // bounds, which the substeps keep current.
-                        float travel = std::sqrt(speed_sq) * window;
-                        if (p->angular_velocity != 0) {
-                            const float radius = body_projection_radius(p->slot);
-                            if (radius > 0)
-                                travel += std::abs(p->angular_velocity) * radius * window;
+                        if (!fast_mover) {
+                            // Linear sweep threshold (0.2 m per window) short-circuits
+                            // without sqrt; rotating bodies also add their tip arc.
+                            if (speed_sq * window * window > 0.04f) {
+                                fast_mover = true;
+                            } else if (p->angular_velocity != 0) {
+                                const float radius = body_projection_radius(p->slot);
+                                if (radius > 0 &&
+                                    std::sqrt(speed_sq) * window +
+                                            std::abs(p->angular_velocity) * radius * window >
+                                        0.2f)
+                                    fast_mover = true;
+                            }
                         }
-                        // 0.2 m per window, the threshold the linear-only
-                        // form of this test used.
-                        if (travel > 0.2f)
-                            fast_mover = true;
                     }
                 } else if (p->type == BodyType::Kinematic &&
                            (p->velocity.length_squared() > 0 || p->angular_velocity != 0)) {
                     any_moving = true;
-                    // A fast-spinning kinematic platform sweeps the dynamics
-                    // resting on it just as hard as a fast dynamic does.
-                    float travel = p->velocity.length() * window;
-                    if (p->angular_velocity != 0) {
-                        const float radius = body_projection_radius(p->slot);
-                        if (radius > 0)
-                            travel += std::abs(p->angular_velocity) * radius * window;
+                    if (!fast_mover) {
+                        const float speed_sq = p->velocity.length_squared();
+                        if (speed_sq * window * window > 0.04f) {
+                            fast_mover = true;
+                        } else if (p->angular_velocity != 0) {
+                            const float radius = body_projection_radius(p->slot);
+                            if (radius > 0 &&
+                                std::sqrt(speed_sq) * window +
+                                        std::abs(p->angular_velocity) * radius * window >
+                                    0.2f)
+                                fast_mover = true;
+                        }
                     }
-                    if (travel > 0.2f)
-                        fast_mover = true;
                 }
                 if (last) {
                     p->force = {};
@@ -329,12 +317,7 @@
                 step_continuous(window);
                 step_statistics_.ccd_ms += milliseconds(ccd_start);
                 ccd_frame_totals_.accumulate(ccd_statistics_);
-                // The continuous pass may have carried any mover part of the
-                // way and clamped the rest; the refresh below cannot know which
-                // ones, so this rare branch marks every possible mover.
-                for (auto &p : bodies_)
-                    if (p->type != BodyType::Static)
-                        mark_lightweight_moved(p->slot);
+                any_moved_this_frame = true;
             } else {
                 for (auto &p : bodies_) {
                     if (p->is_dynamic() || p->type == BodyType::Kinematic) {
@@ -343,7 +326,7 @@
                         p->transform.position += p->velocity * window;
                         if (p->angular_velocity != 0)
                             p->rotate_by(p->angular_velocity * window);
-                        mark_lightweight_moved(p->slot);
+                        any_moved_this_frame = true;
                         if (!config_.track_direct_field_writes)
                             engine_mutations_.mark(p->slot);
                     }
@@ -352,94 +335,13 @@
                 disc.advanced_time = window;
                 ccd_frame_totals_.accumulate(disc);
             }
-            // The manifolds detected at the frame start are now behind the
-            // substep's integration: their anchors are local and stay valid,
-            // but the world normal, the manifold points and the restitution
-            // targets drift as the bodies settle, and a stack solved against
-            // day-old geometry both creeps and walks sideways. Re-detect the
-            // candidate pairs of everything this frame has moved -- the list
-            // is collected by the engine's own integration and position
-            // passes, so this costs no broad-phase scan per substep. The
-            // refresh rewrites constraints in place and declines when the
-            // contact *set* must change; that fallback is what the next
-            // frame's build answers.
-            // Keep the broad phase current for this frame's own movers, per
-            // substep. Two things ride on it:
-            //
-            // * A pair that comes into speculative range mid-frame has to be
-            //   discovered while it is still speculative; the frame-start
-            //   build only sees the pair set as of the previous refresh.
-            // * The next frame's build has to recognise the frame's own
-            //   motion as ordinary engine writes. A body left filed at the
-            //   frame-start pose reads as externally edited, forces a full
-            //   rebuild, and a rebuild re-matches warm-start impulses by
-            //   feature id and proximity: every mismatch resets an
-            //   accumulator, and a 50x crate on light boxes creeps and walks
-            //   sideways on exactly those resets. Refiling lets the build
-            //   take its retain path instead, which carries the accumulated
-            //   impulses across untouched.
-            //
-            // This is the scan-free half of what `sync_broadphase` does for
-            // the classic window: the movers are known, so there is no
-            // O(bodies) snapshot comparison to run. The two passes mirror
-            // `sync_broadphase` exactly: every mover is re-filed first (a
-            // pair derived from another mover's stale box would see a gap
-            // that no longer exists), a mover whose tree leaf was re-inserted
-            // also refreshes its fat-box adjacency -- `refresh_pairs` walks
-            // only that superset, so an approach missed here is invisible to
-            // it -- and only then are the movers' candidate pairs re-derived.
-            // The re-file has already snapshotted the new pose, so the next
-            // frame's registry scan will report the movers as unmoved; any
-            // pair membership the re-derivation changed therefore rides in
-            // `pairs_changed_offline_`, which is what makes the frame-start
-            // build rebuild instead of retaining a frozen contact set.
-            {
-                const float margin = fat_margin();
-                for (std::size_t index : lightweight_moved_) {
-                    if (index >= bodies_.size())
-                        continue;
-                    if (refresh_body_proxies(index, margin) && config_.enable_broadphase)
-                        refresh_fat_neighbors(index);
-                }
-                for (std::size_t index : lightweight_moved_) {
-                    if (index >= bodies_.size())
-                        continue;
-                    if (refresh_pairs(index, margin))
-                        pairs_changed_offline_ = true;
-                }
-            }
-            // Offer the moved pairs an in-place manifold refresh so the
-            // retained constraints' normals and points follow the substep's
-            // geometry. The accumulators the sweeps have built must survive
-            // the rewrite, so the cache is brought up to date first -- the
-            // rewrite transfers impulses through it. Only a frame that
-            // rebuilt its contacts has a stale cache; a retained frame
-            // already holds the live accumulators in `points_` and its cache
-            // is not consulted. The feasibility probe runs before the save:
-            // a fully active scene fails the majority guard every substep,
-            // and paying the transfer there every substep was pure overhead.
-            if (contact_build_ran_ && collect_affected_pairs(lightweight_moved_, window)) {
-                save_constraints(window);
-                if (!refresh_pairs_in_place(lightweight_moved_, window, false) &&
-                    refresh_conflict_) {
-                    // The refresh aborted after mutating: a fixture pair that
-                    // owned no constraint started touching (or the reverse),
-                    // and the appended constraints leave the array unsorted
-                    // and outside the islands. Retaining that state -- or
-                    // worse, growing it every substep -- is the bug; rebuild
-                    // now, from the candidate pairs the loops above keep
-                    // current. The islands index into the constraint array,
-                    // so they have to be rebuilt with it.
-                    build_constraints(window, false, true);
-                    build_solver_islands();
-                }
-            }
             if (config_.contact_hertz > 0) {
                 solve_velocities(window, false);
                 if (!config_.interleave_joints)
                     solve_joint_velocities(window);
             } else {
                 auto position_start = Clock::now();
+                const std::size_t corrections_before = step_statistics_.position_corrections;
                 for (int iteration = 0; iteration < pos_iterations; ++iteration) {
                     for (const SolverIsland &island : solver_islands_) {
                         for (std::size_t k = island.joint_begin; k < island.joint_end; ++k) {
@@ -451,11 +353,10 @@
                             guard_projection(*joint.a, ta, body_projection_radius(joint.a->slot));
                             guard_projection(*joint.b, tb, body_projection_radius(joint.b->slot));
                             if (joint.a->transform.position != ta.position ||
-                                joint.a->transform.angle != ta.angle)
-                                mark_lightweight_moved(joint.a->slot);
-                            if (joint.b->transform.position != tb.position ||
+                                joint.a->transform.angle != ta.angle ||
+                                joint.b->transform.position != tb.position ||
                                 joint.b->transform.angle != tb.angle)
-                                mark_lightweight_moved(joint.b->slot);
+                                any_moved_this_frame = true;
                             if (!config_.track_direct_field_writes) {
                                 if (joint.a->is_dynamic())
                                     engine_mutations_.mark(joint.a->slot);
@@ -467,6 +368,8 @@
                             solve_position(constraints_[island_constraints_[k]], fast_mover);
                     }
                 }
+                if (step_statistics_.position_corrections > corrections_before)
+                    any_moved_this_frame = true;
                 step_statistics_.position_ms += milliseconds(position_start);
             }
         }
@@ -474,6 +377,12 @@
         ++motion_epoch_;
         contact_build_ran_ = true;
         if (has_event_bodies || !active_contacts_.empty() || !active_triggers_.empty()) {
+            // `for_each_candidate_pair` calls `sync_broadphase()` and snapshots
+            // the post-frame poses into `sync_transform_`. Mark contacts stale
+            // whenever anything moved this frame so the next frame's
+            // `contacts_unchanged` cannot skip rebuilding against those poses.
+            if (any_moved_this_frame)
+                contacts_stale_ = true;
             auto event_start = Clock::now();
             current_triggers_.clear();
             current_contacts_.clear();
@@ -537,10 +446,6 @@
             }
             step_statistics_.events_ms += milliseconds(event_start);
         }
-        // The flag told `solve_position` to report its corrections into this
-        // frame's moved list; a classic frame must not pay that, and a
-        // stale true would keep writing into a list nobody reads.
-        lightweight_frame_ = false;
     }
 
     std::vector<Body *> query_aabb_impl(const AABB &area, bool synchronize) const {
@@ -641,33 +546,10 @@
     std::vector<std::uint32_t> ccd_moved_stamp_;
     std::uint32_t ccd_moved_epoch_{0};
     bool ccd_all_moved_{true};
-    // Bodies moved by the lightweight substep's own integration and position
-    // passes, collected per frame: each slot appears at most once per frame.
-    // Two consumers, both per substep: the proxies and candidate pairs of the
-    // movers are re-filed (so a pair coming into speculative range mid-frame is
-    // discovered, and the next frame's build recognises the frame's own motion
-    // as ordinary engine writes), and the pairs that moved are offered an
-    // in-place manifold refresh.
-    std::vector<std::size_t> lightweight_moved_;
-    std::vector<std::uint32_t> lightweight_moved_stamp_;
-    std::uint32_t lightweight_moved_epoch_{0};
-    bool lightweight_frame_{false};
-    // Set when a substep's own pair refresh added or removed a candidate pair.
-    // The re-file above has already snapshotted the movers' new pose, so the
-    // next frame's registry scan reports them as unmoved and the memo answer
-    // alone would call the world unchanged -- this flag is what makes the
-    // frame-start build rebuild and turn the new pair into a constraint (or
-    // retire the constraint of a pair that separated). Consumed by
-    // `build_constraints`.
-    bool pairs_changed_offline_{false};
-    void mark_lightweight_moved(std::size_t slot) {
-        if (slot >= lightweight_moved_stamp_.size())
-            return;
-        if (lightweight_moved_stamp_[slot] == lightweight_moved_epoch_)
-            return;
-        lightweight_moved_stamp_[slot] = lightweight_moved_epoch_;
-        lightweight_moved_.push_back(slot);
-    }
+    // Set when `advance_lightweight`'s end-of-frame event pass synced the broad
+    // phase after bodies moved, snapshotting their final poses so the next
+    // frame's `sync_broadphase()` sees no diff. Cleared by `build_constraints`.
+    bool contacts_stale_{false};
     void step_continuous(float dt) {
         auto &motions = ccd_motions_;
         auto &legacy = ccd_legacy_;

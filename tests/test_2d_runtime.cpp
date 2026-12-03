@@ -535,6 +535,108 @@ static void lightweight_separated_contacts() {
                 check(box.transform.position.y < 2.0f,
                       "lightweight substeps kept a stale contact after separation");
             }
+            // 5. Non-empty constraint array + approaching box (exercises the
+            //    [speculative_margin, 2*fat_margin] dead zone when contacts
+            //    already exist in the world).
+            for (float y0 : {0.55f, 1.5f}) {
+                World world(config(hz, track));
+                world.create_body().static_body().at(0, -.5f).box(100, .5f).friction(.6f).build();
+                auto &resting = world.create_body().at(-5, .5f).box(.5f, .5f)
+                                    .friction(.6f).restitution(0).build();
+                auto &falling = world.create_body().at(5, y0).box(.5f, .5f)
+                                    .friction(.6f).restitution(0).build();
+                resting.linear_damping = resting.angular_damping = 0;
+                falling.linear_damping = falling.angular_damping = 0;
+                for (int frame = 0; frame < 180; ++frame) {
+                    resting.wake();
+                    falling.wake();
+                    world.step();
+                    check(falling.transform.position.y > 0.1f,
+                          "lightweight substeps tunneled a falling box with an existing contact");
+                }
+            }
+            // 6. Existing contact + slow horizontal box approaching a wall.
+            {
+                World::Config cfg = config(hz, track);
+                cfg.gravity = {};
+                World world(cfg);
+                world.create_body().static_body().at(-10, -.5f).box(5, .5f).friction(.6f).build();
+                auto &resting = world.create_body().at(-10, .5f).box(.5f, .5f).friction(.6f).build();
+                world.create_body().static_body().at(5, 0).box(.5f, 5).friction(.6f).build();
+                auto &drifter = world.create_body().at(3, 0).box(.5f, .5f)
+                                    .velocity(.5f, 0).friction(.6f).restitution(0).build();
+                resting.linear_damping = resting.angular_damping = 0;
+                drifter.linear_damping = drifter.angular_damping = 0;
+                for (int frame = 0; frame < 300; ++frame) {
+                    resting.wake();
+                    drifter.wake();
+                    world.step();
+                    check(drifter.transform.position.x < 4.2f,
+                          "lightweight substeps let a slow box pass through a wall with an existing contact");
+                }
+            }
+            // 7. Many resting contacts + 1 slow approaching box (below the
+            //    majority guard, ensuring a retained frame never freezes detection).
+            {
+                World::Config cfg = config(hz, track);
+                cfg.gravity = {};
+                World world(cfg);
+                world.create_body().static_body().at(0, -.5f).box(100, .5f).friction(.6f).build();
+                std::vector<Body *> dyn;
+                for (int i = 0; i < 10; ++i) {
+                    auto &r = world.create_body().at(-30.0f + float(i) * 3.0f, .5f)
+                                  .box(.5f, .5f).friction(.6f).build();
+                    r.linear_damping = r.angular_damping = 0;
+                    dyn.push_back(&r);
+                }
+                auto &approacher = world.create_body().at(30, .65f).box(.5f, .5f)
+                                       .velocity(0, -.3f).friction(.6f).restitution(0).build();
+                approacher.linear_damping = approacher.angular_damping = 0;
+                dyn.push_back(&approacher);
+                for (int frame = 0; frame < 300; ++frame) {
+                    for (auto *b : dyn) b->wake();
+                    world.step();
+                    check(approacher.transform.position.y > 0.1f,
+                          "lightweight substeps missed a slow approach beside resting contacts");
+                }
+            }
+            // 8. Ten boxes dropped from staggered heights all land cleanly.
+            {
+                World world(config(hz, track));
+                world.create_body().static_body().at(0, -.5f).box(100, .5f).friction(.6f).build();
+                std::vector<Body *> dyn;
+                for (int i = 0; i < 10; ++i) {
+                    auto &b = world.create_body().at(-15.0f + float(i) * 3.0f, 1.0f + float(i) * .8f)
+                                  .box(.5f, .5f).friction(.6f).restitution(0).build();
+                    b.linear_damping = b.angular_damping = 0;
+                    dyn.push_back(&b);
+                }
+                for (int frame = 0; frame < 240; ++frame) {
+                    for (auto *b : dyn) b->wake();
+                    world.step();
+                }
+                for (auto *b : dyn)
+                    check(b->transform.position.y > 0.1f && b->transform.position.y < 0.8f,
+                          "lightweight substeps tunneled one of the staggered falling boxes");
+            }
+            // 9. Trigger present in the world (exercises end-of-frame event
+            //    broadphase sync not hiding motion from the next frame).
+            {
+                World world(config(hz, track));
+                world.create_body().static_body().at(0, -.5f).box(100, .5f).friction(.6f).build();
+                world.create_body().static_body().at(50, 50).box(1, 1).trigger().build();
+                auto &box = world.create_body().at(0, 5).box(.5f, .5f)
+                                .friction(.6f).restitution(0).build();
+                box.linear_damping = box.angular_damping = 0;
+                for (int frame = 0; frame < 240; ++frame) {
+                    box.wake();
+                    world.step();
+                    check(box.transform.position.y > 0.1f,
+                          "lightweight substeps tunneled when a trigger was present");
+                }
+                check(box.transform.position.y > 0.3f && box.transform.position.y < 0.8f,
+                      "lightweight substeps failed to settle with a trigger present");
+            }
         }
     }
 }
