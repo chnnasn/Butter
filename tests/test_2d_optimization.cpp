@@ -126,7 +126,7 @@ int main() try {
         std::size_t reused = 0;
         for (int i = 0; i < 180; ++i) {
             w.step();
-            reused += w.step_statistics().cached_manifolds;
+            reused += w.step_statistics().cached_manifolds + w.step_statistics().unchanged_contact_steps;
         }
         require(box.sleeping && reused > 0, "resting geometry did not reuse its manifold");
         w.step();

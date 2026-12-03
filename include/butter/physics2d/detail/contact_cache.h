@@ -82,11 +82,12 @@ struct ContactPoints {
 struct Constraint {
     ContactKey key{};
     Body *a{}, *b{};
-    Vec2 normal{};
+    Vec2 normal{}, local_normal{};
     float friction{};
     float projection_radius_a{}, projection_radius_b{};
     int count{};
     int point_begin{};
+    std::size_t cache_slot{std::size_t(-1)};
     const Shape *shape_a{}, *shape_b{};
     // Content hashes captured when the constraint was built, so the cache
     // never has to re-hash an outline while saving or validating it.
@@ -145,34 +146,36 @@ class FlatContactCache {
         tombstones_ = 0;
     }
     bool contains(const ContactKey &key) const {
-        return const_cast<FlatContactCache *>(this)->find(key) != nullptr;
+        const auto *entry = find(key);
+        return entry && entry->c.a;
     }
     CachedContact *find(const ContactKey &key) {
-        if (slots_.empty())
-            return nullptr;
-        auto index = slot_of(key);
-        for (std::size_t probe = 0; probe < slots_.size(); ++probe) {
-            Slot &slot = slots_[index];
-            if (slot.state == Empty)
-                return nullptr;
-            if (slot.state == Occupied && slot.key == key)
-                return &slot.value;
-            index = (index + 1) & (slots_.size() - 1);
-        }
-        return nullptr;
+        auto *slot = find_slot(key);
+        return slot ? &slot->value : nullptr;
     }
     const CachedContact *find(const ContactKey &key) const {
         return const_cast<FlatContactCache *>(this)->find(key);
     }
     // Insert-or-get. The value is default constructed on first use.
     CachedContact &operator[](const ContactKey &key) {
-        if (auto *existing = find(key))
-            return *existing;
-        if (slots_.empty())
-            grow(64);
+        std::size_t hint = std::size_t(-1);
+        return acquire(key, hint);
+    }
+    // A cached index is only a hint: topology edits and rehashing can move
+    // the record. Validate its key before taking the hash-free path.
+    CachedContact &acquire(const ContactKey &key, std::size_t &hint) {
+        if (hint < slots_.size() && slots_[hint].state == Occupied && slots_[hint].key == key)
+            return slots_[hint].value;
+        if (auto *slot = find_slot(key)) {
+            hint = std::size_t(slot - slots_.data());
+            return slot->value;
+        }
+        if (slots_.empty()) grow(64);
         else if ((size_ + tombstones_ + 1) * 10 >= slots_.size() * 7)
             grow((size_ + 1) * 10 >= slots_.size() * 7 ? slots_.size() * 2 : slots_.size());
-        return insert(key).value;
+        auto &slot = insert(key);
+        hint = std::size_t(&slot - slots_.data());
+        return slot.value;
     }
     template <class Predicate> void erase_if(Predicate predicate) {
         for (Slot &slot : slots_)
@@ -190,6 +193,20 @@ class FlatContactCache {
     }
 
   private:
+    Slot *find_slot(const ContactKey &key) {
+        if (slots_.empty())
+            return nullptr;
+        auto index = slot_of(key);
+        for (std::size_t probe = 0; probe < slots_.size(); ++probe) {
+            Slot &slot = slots_[index];
+            if (slot.state == Empty)
+                return nullptr;
+            if (slot.state == Occupied && slot.key == key)
+                return &slot;
+            index = (index + 1) & (slots_.size() - 1);
+        }
+        return nullptr;
+    }
     static std::uint64_t hash_key(const ContactKey &key) {
         std::uint64_t h = 1469598103934665603ull;
         for (auto word : key) {

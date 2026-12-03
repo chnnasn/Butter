@@ -41,6 +41,54 @@ static Body &shot(World &w, float x = -5, float velocity = 600, float restitutio
     return b;
 }
 int main() try {
+    for (int substeps : {1, 4}) {
+        auto cfg = config();
+        cfg.substeps = substeps;
+        World world(cfg);
+        auto &fixed = world.create_empty_body();
+        fixed.type = BodyType::Static;
+        Fixture f;
+        f.material.friction = f.material.restitution = 0;
+        f.shape = Box{{3, .1f}};
+        f.local.position = {0, -.15f};
+        world.add_fixture(fixed, f);
+        f.shape = Box{{.001f, 1}};
+        f.local.position = {};
+        world.add_fixture(fixed, f);
+        auto &ball = shot(world, -.4f, 48);
+        world.step();
+        check(ball.transform.position.x <= -.05f, "CCD missed a second fixture on a known support body");
+        const auto &stats = world.step_statistics();
+        check(stats.toi_refresh_windows > 0 && stats.detection_passes == 1 + stats.toi_refresh_windows,
+              "new fixture TOI did not refresh the single detection pass");
+    }
+    {
+        World world(config());
+        auto &target = shot(world, 0, 0);
+        target.sleeping = true;
+        shot(world, -1, 120).bullet = true;
+        auto &free = shot(world, 0, 6);
+        free.transform.position.y = 10;
+        world.step();
+        check(world.ccd_statistics().impacts > 0 && std::abs(free.transform.position.x - .1f) < 1e-6f,
+              "waking a CCD target integrated an unrelated mover twice");
+    }
+    for (bool lightweight : {false, true}) {
+        auto c = config();
+        c.lightweight_substeps = lightweight;
+        c.substeps = lightweight ? 2 : 1;
+        World w(c);
+        w.create_body().static_body().at(0, 0).box(.001f, 1).build();
+        auto &near = w.create_body().at(-.065f, 0).circle(.005f).velocity(9, 0).build();
+        auto &far = w.create_body().at(-.065f, 10).circle(.005f).velocity(9, 0).build();
+        no_damping(near);
+        no_damping(far);
+        w.step();
+        check(near.transform.position.x <= -.0059f && w.ccd_statistics().impacts > 0,
+              "short, non-bullet sweep crossed a thin wall");
+        check(std::abs(far.transform.position.x - .085f) < 1e-6f,
+              "obstacle-free mover integrated for the wrong duration");
+    }
     {
         // Exercise the heap fallback as well as small on-stack CCD geometry.
         for (int vertices : {4, 16, 17, 64}) {
@@ -520,6 +568,21 @@ int main() try {
         check(!ccd_detail::separated_during_sweep(floor, ground, Shape{Circle{.1f}}, offset, {0, 1},
                                                   .0001f),
               "offset circle rotation was incorrectly certified safe");
+        // Analytic circle/face CCD must give the same contact for either
+        // argument order, including a shallow initial overlap.
+        for (Vec2 n : {Vec2{1,0}, Vec2{-1,0}, Vec2{0,1}, Vec2{0,-1}}) {
+            const Shape square = Box{{2,2}}, circle = Circle{.5f};
+            const Transform square_pose{{4,-2},0};
+            for (float gap : {-.1f, .2f}) {
+                const Transform circle_pose{square_pose.position + n*(2.5f + gap), .3f};
+                const auto ab = ccd_detail::separation(square,square_pose,circle,circle_pose);
+                const auto ba = ccd_detail::separation(circle,circle_pose,square,square_pose);
+                check(std::abs(ab.distance-gap) < 1e-6f && ab.distance == ba.distance &&
+                      ab.normal == n && ba.normal == -n && ab.point == ba.point &&
+                      (ab.point - (square_pose.position + n*(2+.5f*gap))).length() < 1e-6f,
+                      "axis-aligned circle/face separation or witness changed");
+            }
+        }
         std::mt19937 rng(7919);
         std::uniform_real_distribution<float> dist(-3, 3);
         for (int i = 0; i < 80; ++i) {

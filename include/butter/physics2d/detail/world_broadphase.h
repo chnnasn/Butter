@@ -137,7 +137,7 @@
     }
     std::vector<std::size_t> island_constraints_; // positions in active_constraints_
     std::vector<std::size_t> island_joints_;      // indices into joints_
-    std::vector<std::size_t> island_root_, island_union_, island_cursor_;
+    std::vector<std::size_t> island_root_, island_cursor_;
     std::vector<std::size_t> island_constraint_counts_, island_constraint_starts_;
     std::vector<std::size_t> island_joint_counts_, island_joint_starts_;
     std::vector<std::uint64_t> active_triggers_{};
@@ -242,6 +242,7 @@
     // may have happened. `sync_broadphase`'s O(bodies) snapshot scan is memoised
     // on it, so several callers inside one pose share a single scan.
     mutable std::uint64_t motion_epoch_{0};
+    mutable std::uint64_t broadphase_revision_{}, detected_revision_{};
     mutable std::uint64_t synced_motion_{~std::uint64_t(0)};
     // Whether the last scan saw a pair appear or disappear.
     mutable bool broadphase_changed_{true};
@@ -250,19 +251,33 @@
     mutable std::size_t built_joint_count_{std::size_t(-1)};
     mutable bool built_with_filter_{false};
     mutable float built_dt_{-1};
-    float speculative_margin() const {
+    float speculative_margin(bool both_dynamic = false, bool box_faces = false) const {
         const float base = config_.ccd.enabled ? config_.ccd.tolerance * 2.0f : 0.002f;
-        return config_.lightweight_substeps ? std::max(0.04f, base) : base;
+        // The two dynamic proxies each contribute one prediction margin.
+        // A fixed obstacle contributes no extra prediction distance.
+        constexpr float proxy_margin = 0.04f;
+        if (config_.single_detect && both_dynamic) return std::max(2 * proxy_margin, base);
+        // An extended box face supports a loaded stack before the two corners
+        // touch. Curved supports only need the linear position tolerance.
+        if (config_.lightweight_substeps || (config_.single_detect && (box_faces || config_.substeps > 1)))
+            return std::max(proxy_margin, base);
+        return config_.single_detect ? std::max(base, position_slop) : base;
     }
     float fat_margin() const {
         if (config_.broadphase_fat_margin >= 0)
             return config_.broadphase_fat_margin;
-        return std::max(0.002f, speculative_margin());
+        return std::max(0.002f, config_.single_detect ? speculative_margin(true) : speculative_margin());
     }
     static bool pair_allowed(const Body &a, const Body &b) {
         return a.type == BodyType::Dynamic || b.type == BodyType::Dynamic;
     }
+    // A moving primitive gains several neighbours as it settles into a pile.
+    // Allocate a small row on first use and let broad floors grow normally.
+    static void reserve_neighbor_row(std::vector<std::size_t> &list, std::size_t initial = 16) {
+        if (!list.capacity()) list.reserve(initial);
+    }
     static void insert_sorted(std::vector<std::size_t> &list, std::size_t value) {
+        reserve_neighbor_row(list);
         list.insert(std::lower_bound(list.begin(), list.end(), value), value);
     }
     static void erase_sorted(std::vector<std::size_t> &list, std::size_t value) {
@@ -435,6 +450,11 @@
         return refiled;
     }
     bool proxies_overlap(std::size_t a, std::size_t b, float margin) const {
+        if (!body_bounds_[a].overlaps(body_bounds_[b]))
+            return false;
+        // For a single default fixture the padded union is the proxy itself.
+        if (sync_default_[a] && sync_default_[b])
+            return true;
         for (std::uint32_t p = body_first_proxy_[a]; p != kNoFixture; p = proxies_[p].next) {
             const AABB box = fatten(proxies_[p].tight, margin);
             for (std::uint32_t q = body_first_proxy_[b]; q != kNoFixture; q = proxies_[q].next)
@@ -497,10 +517,13 @@
                 added.push_back(other);
         for (std::size_t other : removed)
             erase_sorted(fat_neighbors_[other], index);
-        for (std::size_t other : added)
+        for (std::size_t other : added) {
+            reserve_neighbor_row(fat_neighbors_[other], bodies_[other]->type == BodyType::Static ? 64 : 32);
             insert_sorted(fat_neighbors_[other], index);
+        }
         for (std::size_t other : removed)
             erase_sorted(current, other);
+        if (!added.empty()) reserve_neighbor_row(current, self.type == BodyType::Static ? 64 : 32);
         for (std::size_t other : added)
             insert_sorted(current, other);
     }
@@ -510,59 +533,39 @@
         if (config_.enable_broadphase && index < fat_neighbors_.size() &&
             fat_neighbors_[index].empty() && current.empty())
             return false;
-        if (pair_stamp_.size() != body_count)
-            pair_stamp_.assign(body_count, 0);
-        if (member_stamp_.size() != body_count)
-            member_stamp_.assign(body_count, 0);
+        // Both candidate sources are already sorted and unique. In a moving
+        // pile most lists are unchanged; avoid stamping both endpoints of
+        // every edge or editing either adjacency list in that case.
         auto &fresh = fresh_neighbors_;
         fresh.clear();
-        ++pair_stamp_value_;
-        const std::uint32_t fresh_stamp = std::uint32_t(pair_stamp_value_);
+        const Body &self = *bodies_[index];
+        auto consider = [&](std::size_t other) {
+            if (other != index && pair_allowed(self, *bodies_[other]) &&
+                proxies_overlap(index, other, margin))
+                fresh.push_back(other);
+        };
         if (config_.enable_broadphase) {
-            const Body &self = *bodies_[index];
-            for (std::size_t other : fat_neighbors_[index]) {
-                if (other != index && pair_stamp_[other] != fresh_stamp &&
-                    pair_allowed(self, *bodies_[other]) && proxies_overlap(index, other, margin)) {
-                    pair_stamp_[other] = fresh_stamp;
-                    fresh.push_back(other);
-                }
-            }
+            for (auto other : fat_neighbors_[index]) consider(other);
         } else {
-            for (std::size_t other = 0; other < body_count; ++other) {
-                if (other != index && pair_allowed(*bodies_[index], *bodies_[other]) &&
-                    proxies_overlap(index, other, margin)) {
-                    pair_stamp_[other] = fresh_stamp;
-                    fresh.push_back(other);
-                }
+            for (std::size_t other = 0; other < body_count; ++other) consider(other);
+        }
+        if (current == fresh) return false;
+        auto old = current.begin(), next = fresh.begin();
+        while (old != current.end() || next != fresh.end()) {
+            if (next == fresh.end() || (old != current.end() && *old < *next)) {
+                erase_sorted(neighbors_[*old++], index);
+                --broadphase_candidate_count_;
+            } else if (old == current.end() || *next < *old) {
+                insert_sorted(neighbors_[*next++], index);
+                ++broadphase_candidate_count_;
+            } else {
+                ++old;
+                ++next;
             }
         }
-        ++member_stamp_value_;
-        const std::uint32_t member_stamp = std::uint32_t(member_stamp_value_);
-        for (std::size_t other : current)
-            member_stamp_[other] = member_stamp;
-        auto &removed = pair_removed_;
-        auto &added = pair_added_;
-        removed.clear();
-        added.clear();
-        for (std::size_t other : current)
-            if (pair_stamp_[other] != fresh_stamp)
-                removed.push_back(other);
-        for (std::size_t other : fresh)
-            if (member_stamp_[other] != member_stamp)
-                added.push_back(other);
-        for (std::size_t other : removed) {
-            erase_sorted(neighbors_[other], index);
-            --broadphase_candidate_count_;
-        }
-        for (std::size_t other : added) {
-            insert_sorted(neighbors_[other], index);
-            ++broadphase_candidate_count_;
-        }
-        for (std::size_t other : removed)
-            erase_sorted(current, other);
-        for (std::size_t other : added)
-            insert_sorted(current, other);
-        return !removed.empty() || !added.empty();
+        if (!fresh.empty()) reserve_neighbor_row(current);
+        current.assign(fresh.begin(), fresh.end());
+        return true;
     }
     void rebuild_broadphase(float margin) const {
         tree_.reset();
@@ -628,6 +631,7 @@
             // included, since they hold pointers to Fixtures.
             ccd_view_invalid_ = true;
             synced_motion_ = motion_epoch_;
+            ++broadphase_revision_;
             broadphase_changed_ = true;
             return true;
         }
@@ -637,6 +641,7 @@
         if (!force && synced_motion_ == motion_epoch_)
             return broadphase_changed_;
         synced_motion_ = motion_epoch_;
+        ++broadphase_revision_;
         edited_bodies_.clear();
         edited_relist_.clear();
         edited_refile_.clear();
@@ -881,9 +886,10 @@
     }
     // Whether any static or kinematic obstacle overlaps `area`. Stops at the
     // first hit instead of materialising the candidate list.
-    bool obstacle_near(const AABB &area) const {
+    bool obstacle_near(const AABB &area, const Body *ignore) const {
         bool found = false;
-        obstacle_tree_.query_any(area, 0.0f, [&](std::uint32_t) {
+        obstacle_tree_.query_any(area, 0.0f, [&](std::uint32_t payload) {
+            if (ignore && obstacle_proxies_[payload].body == ignore->slot) return true;
             found = true;
             return false;
         });

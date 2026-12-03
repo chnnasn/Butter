@@ -55,6 +55,7 @@ struct Run {
 // pure waste.
 Run run(bool incremental) {
     World::Config c;
+    c.single_detect = false; // Exercise the full pipeline's incremental post-integration pass.
     c.incremental_contacts = incremental;
     World w(c);
     w.create_body().static_body().at(0, -0.5f).box(30, 0.5f).friction(0.6f).build();
@@ -73,18 +74,19 @@ Run run(bool incremental) {
                             .dynamic()
                             .at(14.0f, 0.5f + 1.002f * float(row))
                             .box(0.5f, 0.5f)
-                            .friction(0.6f)
+                            .friction(0.0f)
                             .build());
     for (int frame = 0; frame < kSettle; ++frame)
         w.step();
     Run out{};
     const auto start = std::chrono::steady_clock::now();
     for (int frame = 0; frame < kFrames; ++frame) {
-        // Waking a resting tower is enough: its boxes shift by fractions of a
-        // micron every frame, which is a move the broad phase has to report but
-        // not a pair that appears or disappears.
-        for (Body *b : tower)
+        // Slide the tower without changing its contact topology. A balanced
+        // tower can stay exactly still even when explicitly woken.
+        for (Body *b : tower) {
             b->wake();
+            b->velocity.x = 0.1f;
+        }
         w.step();
         const auto &s = w.step_statistics();
         out.candidate_pairs += s.candidate_pairs;
@@ -100,6 +102,10 @@ Run run(bool incremental) {
         out.positions.push_back(b->transform.position);
         out.angles.push_back(b->transform.angle);
         out.asleep += b->sleeping ? 1 : 0;
+    }
+    for (Body *b : tower) {
+        out.positions.push_back(b->transform.position);
+        out.angles.push_back(b->transform.angle);
     }
     return out;
 }

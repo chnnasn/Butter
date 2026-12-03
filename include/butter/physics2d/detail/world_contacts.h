@@ -38,7 +38,7 @@
     // zero. The solve order is preserved, which is what keeps the trajectories
     // of the surviving contacts comparable.
     template <class Drop> void drop_constraints_for(Drop &&drop) {
-        if (constraints_.empty())
+        if (std::none_of(constraints_.begin(), constraints_.end(), drop))
             return;
         ContactPoints kept;
         kept.reserve(points_.size());
@@ -55,8 +55,6 @@
             c.point_begin = begin;
             constraints_[write++] = c;
         }
-        if (write == constraints_.size())
-            return;
         constraints_.resize(write);
         points_ = std::move(kept);
         points_live_ = points_.size();
@@ -66,9 +64,9 @@
                 active_constraints_.push_back(i);
         solid_contacts_.clear();
         for (const Constraint &c : constraints_)
-            if (c.event_contact)
+            if (!config_.single_detect && c.event_contact && !c.default_a && !c.default_b)
                 solid_contacts_.push_back(c.key);
-        std::sort(solid_contacts_.begin(), solid_contacts_.end());
+        if (solid_contacts_.size() > 1) std::sort(solid_contacts_.begin(), solid_contacts_.end());
         velocity_geometry_.clear();
     }
     // Move the last slot's entry into `index` and drop it. Every per-slot view
@@ -160,6 +158,8 @@
     // list is re-derived. Used when a fixture is added to or removed from a body
     // that is already in the index.
     void reindex_body(Body &body) {
+        ccd_pending_edits_.mark(body.slot);
+        ccd_static_edited_ |= body.type == BodyType::Static;
         if (broadphase_dirty_ || body_first_proxy_.size() != bodies_.size())
             return; // Nothing filed yet: the next sync builds it from the fixtures.
         const std::size_t index = body.slot;
@@ -298,6 +298,19 @@
     Clock::time_point detail_clock() const {
         return config_.detailed_profiling ? Clock::now() : Clock::time_point{};
     }
+    // Contact assembly and both solver passes are serial when they read
+    // rotations. The angle itself is the key, including after a joint moves
+    // a body, a projection is clamped, or a dense body slot is reused.
+    struct ContactRotation { float angle{}; Rot rotation{}; };
+    std::vector<ContactRotation> contact_rotations_;
+    Rot contact_rotation(const Body &body) {
+        auto &entry = contact_rotations_[body.slot];
+        if (entry.angle != body.transform.angle) {
+            entry.angle = body.transform.angle;
+            entry.rotation = Rot(entry.angle);
+        }
+        return entry.rotation;
+    }
     using ConstraintPoint = detail::ConstraintPoint;
     using ContactKey = detail::ContactKey;
     using ContactPoints = detail::ContactPoints;
@@ -306,6 +319,8 @@
     using FlatContactCache = detail::FlatContactCache;
     std::size_t cache_generation_{};
     FlatContactCache contact_cache_;
+    std::vector<std::vector<std::size_t>> pair_hints_;
+    std::size_t persistent_count_{};
     std::vector<Constraint> constraints_;
     ContactPoints points_;
     std::vector<std::size_t> active_constraints_;
@@ -365,22 +380,30 @@
     }
     void save_constraints(float dt) {
         auto start = detail_clock();
-        ++cache_generation_;
+        if (!config_.single_detect) ++cache_generation_;
         for (auto &c : constraints_) {
-            auto &cached = contact_cache_[c.key];
-            cached.c = c;
-            cached.dt = dt;
-            cached.generation = cache_generation_;
-            // Copied, not recomputed: the hashes were captured once when the
-            // constraint was built.
-            cached.shape_hash_a = c.shape_hash_a;
-            cached.shape_hash_b = c.shape_hash_b;
+            auto &cached = contact_cache_.acquire(c.key, c.cache_slot);
             cached.transform_a = c.a->transform;
             cached.transform_b = c.b->transform;
-            for (int k = 0; k < c.count; ++k)
-                cached.points[k] = points_.value(std::size_t(c.point_begin + k));
+            if (config_.single_detect) {
+                // Geometry stays in the broad-phase pair until its next
+                // detection. Only the two solved impulses changed in the pass.
+                for (int k = 0; k < c.count; ++k) {
+                    const auto &hot = points_.hot[c.point_begin + k];
+                    cached.points[k].normal_impulse = hot.normal_impulse;
+                    cached.points[k].tangent_impulse = hot.tangent_impulse;
+                }
+            } else {
+                cached.c = c;
+                cached.dt = dt;
+                cached.generation = cache_generation_;
+                cached.shape_hash_a = c.shape_hash_a;
+                cached.shape_hash_b = c.shape_hash_b;
+                for (int k = 0; k < c.count; ++k)
+                    cached.points[k] = points_.value(std::size_t(c.point_begin + k));
+            }
         }
-        contact_cache_.erase_if([&](const ContactKey &, const CachedContact &item) {
+        if (!config_.single_detect) contact_cache_.erase_if([&](const ContactKey &, const CachedContact &item) {
             return item.generation != cache_generation_;
         });
         step_statistics_.cache_ms += milliseconds(start);
@@ -624,6 +647,7 @@
             all_sleeping_ = false;
             contact_cache_.erase_if([&](const ContactKey &, const CachedContact &old) {
                 auto &c = old.c;
+                if (!c.a) return false;
                 if (!dirty(c.a->slot) && !dirty(c.b->slot))
                     return false;
                 if (c.a->type == BodyType::Dynamic)
@@ -641,6 +665,7 @@
         all_sleeping_ = false;
         contact_cache_.erase_if([&](const ContactKey &, const CachedContact &old) {
             auto &c = old.c;
+            if (!c.a) return false;
             auto edited = [&](Body *body, bool first, const Transform &transform,
                               std::uint64_t saved, Transform local) {
                 const bool default_shape = first ? c.default_a : c.default_b;
@@ -768,6 +793,7 @@
     // Record what the contact set was derived from, so the next step can tell
     // whether it is still valid without re-deriving anything.
     void note_build(float dt) const {
+        detected_revision_ = broadphase_revision_;
         built_body_count_ = bodies_.size();
         built_joint_count_ = joints_.size();
         built_with_filter_ = bool(contact_filter);
@@ -776,7 +802,10 @@
     bool contacts_unchanged(float dt) const {
         if (joint_filter_changed_)
             return false;
-        if (contacts_stale_)
+        // An intervening query can consume the list of movers since detection.
+        // Otherwise the next broad-phase sync still compares against that exact
+        // pose and can prove that only isolated bodies moved.
+        if (contacts_stale_ && detected_revision_ != broadphase_revision_)
             return false;
         if (contact_filter || broadphase_dirty_ || !dirty_bodies_.empty())
             return false;
@@ -818,7 +847,8 @@
     // event membership flipped. Those are the cases that need the array to grow
     // or shrink, and the caller answers them with a full rebuild.
     bool assemble_pair(std::size_t i, std::size_t j, const FixtureView &fa, const FixtureView &fb,
-                       float dt, bool warm, Constraint *in_place) {
+                       float dt, bool warm, Constraint *in_place, CachedContact *pair = nullptr,
+                       std::size_t hint = std::size_t(-1)) {
         ++step_statistics_.fixture_pairs;
         if (!allowed(fa, fb) || fa.trigger || fb.trigger)
             return false;
@@ -839,6 +869,30 @@
             c.projection_radius_b =
                 config_.ccd.enabled && c.b->is_dynamic() ? body_projection_radius(j) : -1;
             c.count = count;
+            if (pair) {
+                const auto out = persistent_count_++;
+                c.point_begin = int(2 * out);
+                c.cache_slot = hint;
+                if (out == constraints_.size()) {
+                    if (out == constraints_.capacity()) {
+                        const auto capacity = std::bit_ceil(out + 1);
+                        constraints_.reserve(capacity);
+                        points_.reserve(2 * capacity);
+                    }
+                    constraints_.emplace_back();
+                }
+                while (points_.size() < 2 * (out + 1)) points_.push({});
+                for (int k = 0; k < count; ++k) {
+                    write_point(2 * out + k, source[k]);
+                    pair->points[k] = source[k];
+                }
+                pair->c = c;
+                pair->dt = dt;
+                pair->shape_hash_a = c.shape_hash_a;
+                pair->shape_hash_b = c.shape_hash_b;
+                constraints_[out] = c;
+                return;
+            }
             if (in_place && count <= in_place->count) {
                 c.point_begin = in_place->point_begin;
                 for (int k = 0; k < count; ++k)
@@ -855,19 +909,19 @@
                 constraints_.push_back(c);
         };
         const ContactKey pair_contact_key = contact_key(fa, fb);
-        auto *old = contact_cache_.find(pair_contact_key);
+        auto *old = pair ? (pair->c.a ? pair : nullptr) : contact_cache_.find(pair_contact_key);
         const auto *previous_contact = old;
         auto t_narrow = detail_clock();
         if (auto cached = sleeping_cache(fa, fb, previous_contact)) {
             step_statistics_.narrow_ms += milliseconds(t_narrow);
             ++step_statistics_.reused_manifolds;
             auto t_build2 = detail_clock();
-            remember(*cached, previous_contact->points, cached->count);
-            (in_place ? *in_place : constraints_.back()).friction =
-                std::sqrt(std::max(0.0f, fa.material.friction * fb.material.friction));
+            Constraint restored = *cached;
+            restored.friction = std::sqrt(std::max(0.0f, fa.material.friction * fb.material.friction));
+            remember(restored, previous_contact->points, restored.count);
             if (in_place && cached->event_contact != in_place->event_contact)
                 refresh_conflict_ = true;
-            if (cached->event_contact && !in_place)
+            if (!pair && cached->event_contact && !in_place && fa.fixture && fb.fixture)
                 solid_contacts_.push_back(pair_contact_key);
             step_statistics_.assemble_ms += milliseconds(t_build2);
             ++step_statistics_.sleeping_contacts;
@@ -884,6 +938,9 @@
                 ++step_statistics_.translated_manifolds;
             }
         }
+        const bool both_dynamic = fa.body->type == BodyType::Dynamic && fb.body->type == BodyType::Dynamic;
+        const bool box_faces = std::holds_alternative<Box>(*fa.shape) && std::holds_alternative<Box>(*fb.shape);
+        const float spec_margin = speculative_margin(both_dynamic, box_faces);
         bool touching = false;
         bool event_contact = false;
         bool has_manifold = false;
@@ -898,7 +955,6 @@
             ++step_statistics_.reused_manifolds;
         } else {
             ++step_statistics_.narrow_tests;
-            const float spec_margin = speculative_margin();
             const float manifold_margin = std::max(0.002f, spec_margin);
             const float ccd_event_margin =
                 config_.ccd.enabled ? 2.0f * config_.ccd.tolerance : 0.0f;
@@ -922,7 +978,6 @@
         auto t_build2 = detail_clock();
         if (!touching && ccd_detail::supported(*fa.shape) && ccd_detail::supported(*fb.shape)) {
             auto sep = ccd_detail::separation(*fa.shape, ta, *fb.shape, tb);
-            const float spec_margin = speculative_margin();
             if (sep.distance > spec_margin) {
                 step_statistics_.assemble_ms += milliseconds(t_build2);
                 refresh_conflict_ |= in_place != nullptr;
@@ -939,7 +994,7 @@
         }
         if (in_place && event_contact != in_place->event_contact)
             refresh_conflict_ = true;
-        if (event_contact && !in_place)
+        if (!pair && event_contact && !in_place && fa.fixture && fb.fixture)
             solid_contacts_.push_back(pair_contact_key);
         if (!warm && !in_place && on_contact_diagnostic && contact.penetration > 0)
             on_contact_diagnostic({fa.body, fb.body, fa.body->velocity, fb.body->velocity,
@@ -966,14 +1021,16 @@
         c.friction = std::sqrt(std::max(0.0f, fa.material.friction * fb.material.friction));
         if (!has_manifold)
             m = contact_manifold(*fa.shape, ta, *fb.shape, tb, contact.normal, contact.point,
-                                 -contact.penetration, std::max(0.002f, speculative_margin()));
+                                 -contact.penetration, std::max(0.002f, spec_margin));
         c.manifold = m;
         // One rotation/centroid pair per constraint: every contact
         // point shares it, and the solver converts back for free.
-        const Rot rot_a(c.a->transform.angle), rot_b(c.b->transform.angle);
+        const Rot rot_a = contact_rotation(*c.a), rot_b = contact_rotation(*c.b);
         const Vec2 center_a = c.a->center_of_mass(rot_a);
         const Vec2 center_b = c.b->center_of_mass(rot_b);
         const Rot inv_a = inverse(rot_a), inv_b = inverse(rot_b);
+        if (m.reference != ReferenceFace::None)
+            c.local_normal = rotate(c.normal, m.reference == ReferenceFace::A ? inv_a : inv_b);
         ConstraintPoint built[2]{};
         for (int k = 0; k < m.count; ++k) {
             auto &p = built[k];
@@ -1077,18 +1134,19 @@
         for (std::size_t index : moved_list) {
             if (index >= neighbors_.size())
                 continue;
-            for (std::size_t partner : neighbors_[index])
-                affected.push_back({std::min(index, partner), std::max(index, partner)});
+            for (std::size_t partner : neighbors_[index]) {
+                // Adjacency is symmetric. Emit a moved/moved edge only from
+                // its lower slot, so the count is exact before sorting.
+                if (partner < index && refresh_stamp_[partner] == stamp)
+                    continue;
+                affected.emplace_back(std::min(index, partner), std::max(index, partner));
+                if (affected.size() * 2 >= constraints_.size())
+                    return false;
+            }
         }
         if (affected.empty())
             return false;
         std::sort(affected.begin(), affected.end());
-        affected.erase(std::unique(affected.begin(), affected.end()), affected.end());
-        // When nearly every pair moved there is nothing to step over: the
-        // rebuild is the cheaper of the two, and it is also what the counters
-        // of a fully active scene have always described.
-        if (affected.size() * 2 >= constraints_.size())
-            return false;
         refresh_conflict_ = false;
         // The constraint array is ordered by the candidate pair each constraint
         // came from, so a pair's constraints are contiguous and both lists can
@@ -1143,12 +1201,31 @@
     }
     // Everything a contact build does once the constraint array is final,
     // whichever pass produced it.
+    std::size_t solver_contact_capacity_{};
+    void reserve_solver_contacts(std::size_t count) {
+        if (count <= solver_contact_capacity_) return;
+        solver_contact_capacity_ = std::bit_ceil(count);
+        const auto n = solver_contact_capacity_;
+        active_constraints_.reserve(n);
+        island_signature_.reserve(1 + n + joints_.size());
+        previous_solver_signature_.reserve(1 + n + joints_.size());
+        island_root_.reserve(n + joints_.size());
+        island_constraints_.reserve(n);
+        velocity_geometry_.reserve(n);
+        if (config_.graph_colored_simd) {
+            ordered_edges_.reserve(n);
+            color_constraints_.reserve(n);
+            packets_.reserve((n + packet_width - 1) / packet_width);
+        }
+    }
     void finish_contact_build(Clock::time_point start, double cache_before, float dt, bool warm) {
+        ccd_supports_dirty_ = true;
         auto wake_start = detail_clock();
         wake_connected();
         double wake_ms = milliseconds(wake_start);
         step_statistics_.sleeping_ms += wake_ms;
-        std::sort(solid_contacts_.begin(), solid_contacts_.end());
+        if (solid_contacts_.size() > 1) std::sort(solid_contacts_.begin(), solid_contacts_.end());
+        if (config_.single_detect) reserve_solver_contacts(constraints_.size());
         active_constraints_.clear();
         for (std::size_t i = 0; i < constraints_.size(); ++i)
             if (constraints_[i].a->is_dynamic() || constraints_[i].b->is_dynamic())
@@ -1161,10 +1238,13 @@
             milliseconds(start) - wake_ms - (step_statistics_.cache_ms - cache_before);
         note_build(dt);
     }
-    void build_constraints(float dt, bool warm) {
+    void build_constraints(float dt, bool warm, bool force_refresh = false) {
+        ++step_statistics_.detection_passes;
         auto start = detail_clock();
         double cache_before = step_statistics_.cache_ms;
-        if (contacts_unchanged(dt)) {
+        if (!force_refresh && contacts_unchanged(dt)) {
+            contacts_stale_ = false;
+            note_build(dt);
             ++step_statistics_.unchanged_contact_steps;
             step_statistics_.constraints = constraints_.size();
             step_statistics_.active_constraints = active_constraints_.size();
@@ -1177,6 +1257,9 @@
                 apply_warm_start();
             return;
         }
+        // A lightweight window may have synchronized several intermediate
+        // poses. The latest edit list alone cannot describe all those movers.
+        const bool full_refresh = contacts_stale_;
         contacts_stale_ = false;
         contact_build_ran_ = true;
         auto t_ids = detail_clock();
@@ -1188,7 +1271,46 @@
         // Only the pairs that moved need re-detecting, and they can be rewritten
         // where they are. When the contact *set* has to change instead, this
         // declines and the rebuild below does the job as before.
-        if (refresh_moved_contacts(dt, warm)) {
+        if (config_.single_detect) {
+            // Candidate pairs persist in the broad-phase adjacency lists. Their
+            // fixture records survive separation until the broad-phase edge is
+            // removed. Only the solver's dense prefix contains live manifolds.
+            sync_broadphase();
+            ++cache_generation_;
+            persistent_count_ = 0;
+            solid_contacts_.clear();
+            pair_hints_.resize(bodies_.size());
+            std::size_t visited = 0;
+            for (std::size_t i = 0; i < neighbors_.size(); ++i) {
+                auto &hints = pair_hints_[i];
+                std::size_t cursor = 0;
+                for (auto j : neighbors_[i]) {
+                    if (j <= i) continue;
+                    ++step_statistics_.candidate_pairs;
+                    visit_pair_views(*bodies_[i], *bodies_[j], [&](const FixtureView &a, const FixtureView &b) {
+                        if (cursor == hints.size()) {
+                            reserve_neighbor_row(hints);
+                            hints.push_back(std::size_t(-1));
+                        }
+                        auto &hint = hints[cursor++];
+                        auto &pair = contact_cache_.acquire(contact_key(a, b), hint);
+                        pair.generation = cache_generation_;
+                        if (!assemble_pair(i, j, a, b, dt, warm, nullptr, &pair, hint))
+                            pair.c.a = nullptr;
+                    });
+                }
+                hints.resize(cursor);
+                visited += cursor;
+            }
+            if (contact_cache_.size() > visited)
+                contact_cache_.erase_if([&](const ContactKey &, const CachedContact &p) {
+                    return p.generation != cache_generation_;
+                });
+            constraints_.resize(persistent_count_);
+            finish_contact_build(start, cache_before, dt, warm);
+            return;
+        }
+        if (!full_refresh && refresh_moved_contacts(dt, warm)) {
             ++step_statistics_.refreshed_contact_steps;
             finish_contact_build(start, cache_before, dt, warm);
             return;
@@ -1217,7 +1339,7 @@
             auto &c = constraints_[i];
             if (!c.a->is_dynamic() && !c.b->is_dynamic())
                 continue;
-            const Rot rot_a(c.a->transform.angle), rot_b(c.b->transform.angle);
+            const Rot rot_a = contact_rotation(*c.a), rot_b = contact_rotation(*c.b);
             for (int k = 0; k < c.count; ++k) {
                 auto p = points_.at(std::size_t(c.point_begin + k));
                 Vec2 ra = rotate(p.local_a, rot_a), rb = rotate(p.local_b, rot_b);

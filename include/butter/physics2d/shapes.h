@@ -1350,7 +1350,13 @@ inline bool mesh_against(const Mesh& mesh, const Transform& tm, const Shape& oth
 // Clip the incident edge against the reference face. Feature IDs are edge/endpoint
 // IDs (including generated intersections), independent of world coordinates.
 struct ManifoldPoint { Vec2 point{}; float separation{}; unsigned feature{}; };
-struct Manifold { Vec2 normal{}; ManifoldPoint points[2]{}; int count{}; };
+enum class ReferenceFace : unsigned char { None, A, B };
+struct Manifold {
+    Vec2 normal{};
+    ManifoldPoint points[2]{};
+    int count{};
+    ReferenceFace reference{ReferenceFace::None};
+};
 inline Manifold mesh_manifold(const Mesh& mesh, const Transform& tm, const Shape& other,
                               const Transform& to, Vec2 normal, Vec2 fallback, float separation,
                               float margin);
@@ -1490,6 +1496,7 @@ inline Manifold contact_manifold(const Shape& a, const Transform& ta, const Shap
         m.points[m.count++] = {p - n * (d * 0.5f + radius_inc), d,
                                unsigned((flip ? 1 : 0) << 24 | ri << 16 | ii << 8) | endpoint};
     }
+    m.reference = flip ? ReferenceFace::B : ReferenceFace::A;
     return m;
 }
 
@@ -1717,6 +1724,7 @@ inline int collide_primitive_manifold(const Shape& sa, const Transform& ta, cons
     const Vec2 n_ab = flip ? -n_ref : n_ref;
     m.normal = n_ab;
     m.count = 0;
+    m.reference = flip ? ReferenceFace::B : ReferenceFace::A;
     const unsigned base_id = (unsigned(flip ? 1u : 0u) << 24) | (ri << 16) | (ii << 8);
     float min_sep = std::numeric_limits<float>::max();
     Vec2 pt_sum{};

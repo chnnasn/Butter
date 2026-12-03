@@ -21,6 +21,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -72,6 +73,11 @@ class World {
         std::size_t simd_packets{};
         std::size_t color_waves{};
         std::size_t translated_manifolds{};
+        std::size_t velocity_constraint_visits_saved{}; // Contact visits skipped after convergence.
+        // Per velocity pass, before iteration. Four scheduled contacts per packet.
+        std::size_t color_builds{}, color_edges_reused{}, colored_contact_visits{}, mixed_packets{};
+        std::size_t toi_refresh_windows{}, detection_passes{};
+        double color_build_ms{}, packet_prepare_ms{}; // detailed_profiling only
     };
     struct ContactDiagnostic {
         Body *a{}, *b{};
@@ -157,16 +163,16 @@ class World {
         // unbiased relaxation pass. Zero retains the established rigid solver.
         float contact_hertz{0};
         float contact_damping_ratio{1};
-        // Four independent single-point islands per packet. General islands
+        // Pack independent single-contact islands of the same point count. Other islands
         // retain the scalar/block solver; packet execution is opt-in.
         bool simd_contacts{false};
         // Conservative local-anchor reuse for axis-aligned box faces moving
         // only along their contact normal. All other motion uses narrow phase.
         bool translated_box_contacts{false};
-        // Position solver iterations per window. 0 inherits `solver_iterations`
-        // for backwards compatibility; positive values decouple the position
-        // budget (for example, 3 like Box2D).
-        int position_iterations{0};
+        // Automatic contact-only budget: up to four sweeps (three in lightweight
+        // windows). Jointed islands in standard windows keep their solver budget. Positive values
+        // set an explicit budget; zero retains the legacy per-window behavior.
+        int position_iterations{-1};
         // When true (default), every step scans public body/fixture fields to
         // catch direct writes that bypassed controlled setters. Engines that
         // exclusively mutate through setters can set this to false to eliminate
@@ -176,15 +182,23 @@ class World {
         // once per frame while the substeps perform lightweight velocity solve,
         // integration and position/relaxation passes (Box2D-v3 style).
         bool lightweight_substeps{false};
-        // Wave-parallel 4-lane SIMD contact solving. At `substeps == 1` with
-        // rigid contacts, waves are packed strictly *across* disjoint islands
-        // so every island keeps its exact sequential Gauss-Seidel order (avoiding
-        // Red-Black convergence loss on tall monolithic stacks). Intra-island
-        // graph coloring activates when `substeps > 1` or `contact_hertz > 0`.
+        // Graph-colored contact packets. Single-step rigid waves preserve the
+        // sequential order on every writable body. Substeps and soft contacts
+        // allow greedy coloring across the island.
         bool graph_colored_simd{false};
         // Unbiased velocity relaxation iterations per substep when using
         // lightweight soft contacts (TGS). 0 defaults to 1 (Box2D-v3 style).
         int relaxation_iterations{0};
+        // Positive tolerance in m/s allows converged rigid contact sweeps to stop early.
+        float velocity_tolerance{0};
+        // Reorder each island's velocity contacts by load and impact severity.
+        bool prioritize_contacts{false};
+        // Use truncated bfloat16 friction coefficients in intermediate SIMD sweeps.
+        // Impulses, body state and the first and final sweeps stay in float.
+        bool compact_packet_friction{false};
+        // Detect once per frame, refreshing before projection on a new TOI pair
+        // or CCD limit. Disable for full pre/post detection in standard windows.
+        bool single_detect{true};
     };
     World() : World(Config{}) {}
     explicit World(const Config &config) : config_(config) {}
@@ -490,6 +504,7 @@ class World {
             Lock(bool &f) : flag(f) { flag = true; }
             ~Lock() { flag = false; }
         } lock(locked_);
+        contact_rotations_.resize(bodies_.size());
         step_statistics_ = StepStatistics{};
         contact_build_ran_ = false;
         any_dynamic_awake_this_step_ = false;
@@ -503,6 +518,10 @@ class World {
         refresh_joint_filter();
         auto cache_start = detail_clock();
         invalidate_edited_contacts();
+        for (auto i : dirty_bodies_) {
+            ccd_pending_edits_.mark(std::uint32_t(i));
+            ccd_static_edited_ |= bodies_[i]->type == BodyType::Static;
+        }
         step_statistics_.cache_ms += milliseconds(cache_start);
         // Sub-stepping splits the frame into `substeps` integration/solve
         // windows of dt/substeps each. The persistent contact cache and the
@@ -535,7 +554,7 @@ class World {
             }
             if (still_stationary) {
                 step_statistics_.unchanged_contact_steps =
-                    (config_.lightweight_substeps && substeps > 1) ? 1u : std::size_t(substeps);
+                    ((config_.lightweight_substeps || config_.single_detect) && substeps > 1) ? 1u : std::size_t(substeps);
                 step_statistics_.stationary_steps = std::size_t(substeps);
                 step_statistics_.constraints = constraints_.size();
                 step_statistics_.active_constraints = 0;
@@ -549,7 +568,7 @@ class World {
                 return;
             }
         }
-        if (config_.lightweight_substeps && substeps > 1) {
+        if ((config_.lightweight_substeps || config_.single_detect) && substeps > 1) {
             advance_lightweight(dt, substeps);
         } else {
             for (int s = 0; s < substeps; ++s)

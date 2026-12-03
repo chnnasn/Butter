@@ -69,6 +69,21 @@ Column column_at(int rows, float spacing, int iterations, int substeps, float re
 } // namespace
 int main() try {
     {
+        // Both corners of a level box penetrate equally. A single projection
+        // should translate its center without introducing any rotation.
+        World::Config cfg;
+        cfg.gravity = {};
+        cfg.position_iterations = 1;
+        World world(cfg);
+        world.create_body().static_body().at(0, -0.5f).box(4, 0.5f).build();
+        auto &box = world.create_body().at(0, 0.45f).box(0.5f, 0.5f).build();
+        world.step();
+        const float expected = 0.45f + cfg.position_relaxation * (0.05f - 0.001f);
+        check(std::abs(box.transform.angle) < 1e-6f, "level face projection tilted the box");
+        check(std::abs(box.transform.position.y - expected) < 1e-6f,
+              "level face projection failed to correct both corners together");
+    }
+    {
         // Check the local correction against its analytic value. This is the
         // monotonic property relaxation promises, unlike a whole stack's final pose.
         const float relaxations[] = {0.2f, 0.4f, 0.6f, 0.8f, 1.0f};

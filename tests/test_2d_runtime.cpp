@@ -249,6 +249,175 @@ static void strict_controlled_writes() {
           "moved strict world lost setter tracking");
 }
 
+static void block_packet_complementarity() {
+    solver_detail::NormalBlock matrix;
+    matrix.k00.fill(2);
+    matrix.k11.fill(2);
+    matrix.k01.fill(1);
+    matrix.inv00.fill(.5f);
+    matrix.inv11.fill(.5f);
+    matrix.inv_det.fill(1.0f / 3);
+    solver_detail::Lanes a{1, 1, 1, 1}, b{2, 2, 2, 2};
+    // Subtract K * (1,2) from four different right-hand sides. The
+    // solutions support both points, only the first, only the second, or none.
+    solver_detail::Lanes rhs0{-1,-2,-5,-6}, rhs1{-2,-6,-1,-8};
+    const auto solution = solver_detail::two_point_normal_packet(matrix, a, b, rhs0, rhs1);
+    check(solution.solved == solver_detail::packet_mask && solution.first == solver_detail::Lanes{1,1,0,0} &&
+          solution.second == solver_detail::Lanes{1,0,2,0}, "two-point packet LCP active sets");
+    matrix.inv_det[1] = 0;
+    const auto singular = solver_detail::two_point_normal_packet(matrix, a, b, rhs0, rhs1);
+    check(singular.solved == (solver_detail::packet_mask ^ 2u), "singular lane must fall back independently");
+}
+
+static void packet_and_iteration_options() {
+    auto run = [](World::Config cfg, std::size_t &packets, std::size_t &saved) {
+        World world(cfg);
+        world.create_body().static_body().at(0,-.5f).box(80,.5f).friction(.63f).build();
+        std::vector<Body *> boxes;
+        for (int i = 0; i < 9; ++i) {
+            auto &box = world.create_body().at(3.0f*i,.5f).box(.5f,.5f)
+                .velocity(.4f,0).friction(.37f).restitution(0).build();
+            // One singular two-point block shares a packet with regular
+            // faces. Its scalar solve must see and return this sweep's impulses.
+            box.fixed_rotation = i == 1;
+            boxes.push_back(&box);
+        }
+        for (int frame = 0; frame < 80; ++frame) {
+            for (auto *box : boxes) box->wake();
+            // Change the point count of a live contact in just one lane.
+            if (frame == 20) boxes[2]->angular_velocity = 2;
+            world.step();
+            if (frame == 10)
+                check(world.step_statistics().warm_started_points > 0, "packet impulses lost between steps");
+            packets += world.step_statistics().simd_packets;
+            saved += world.step_statistics().velocity_constraint_visits_saved;
+        }
+        std::vector<Transform> poses;
+        for (auto *box : boxes) poses.push_back(box->transform);
+        return poses;
+    };
+    std::size_t packets = 0, saved = 0;
+    const auto reference = run({}, packets, saved);
+    for (int mode = 0; mode < 4; ++mode) {
+        World::Config cfg;
+        cfg.simd_contacts = mode == 0;
+        cfg.graph_colored_simd = mode != 0;
+        cfg.compact_packet_friction = mode >= 2;
+        cfg.prioritize_contacts = mode == 2;
+        cfg.velocity_tolerance = mode == 2 ? .0001f : 0;
+        packets = saved = 0;
+        const auto result = run(cfg, packets, saved);
+        check(packets > 0, "independent box faces never dispatched in packets");
+        check(mode == 2 ? saved > 0 : saved == 0, "adaptive sweeps did not follow tolerance");
+        const float tolerance = mode >= 2 ? .002f : 1e-5f;
+        for (std::size_t i = 0; i < result.size(); ++i)
+            check((result[i].position-reference[i].position).length() < tolerance &&
+                  std::abs(result[i].angle-reference[i].angle) < tolerance, "packet trajectory drift");
+    }
+}
+static void mixed_wave_topology() {
+    for (int singles = 1; singles < int(solver_detail::packet_width); ++singles) {
+        World::Config cfg;
+        cfg.graph_colored_simd = true;
+        World scalar, packed(cfg);
+        auto populate = [&](World &w) {
+            w.create_body().static_body().at(0,-.5f).box(30,.5f).build();
+            std::vector<Body *> bodies;
+            for (int i = 0; i < int(solver_detail::packet_width); ++i) {
+                auto b = w.create_body().at(2.0f*i,.5f).velocity(.3f,0).restitution(0);
+                if (i < singles) b.circle(.5f); else b.box(.5f,.5f);
+                bodies.push_back(&b.build());
+            }
+            return bodies;
+        };
+        auto a = populate(scalar), b = populate(packed);
+        std::size_t mixed = 0, reused_edges = 0;
+        for (int frame = 0; frame < 16; ++frame) {
+            if (frame == 6) {
+                scalar.destroy_body(*a[1]); packed.destroy_body(*b[1]);
+                a.erase(a.begin()+1); b.erase(b.begin()+1);
+            }
+            if (frame == 9) {
+                a.push_back(&scalar.create_body().at(20,.5f).box(.5f,.5f).build());
+                b.push_back(&packed.create_body().at(20,.5f).box(.5f,.5f).build());
+            }
+            scalar.step(); packed.step();
+            mixed += packed.step_statistics().mixed_packets;
+            reused_edges += packed.step_statistics().color_edges_reused;
+            for (std::size_t i=0; i<a.size(); ++i)
+                check((a[i]->velocity-b[i]->velocity).length() < 1e-5f &&
+                      std::abs(a[i]->angular_velocity-b[i]->angular_velocity) < 1e-5f &&
+                      (a[i]->transform.position-b[i]->transform.position).length() < 1e-5f,
+                      "mixed packet changed scalar contact response after slot reuse");
+        }
+        check(mixed > 0 && reused_edges > 0, "mixed tails or incremental wave update never ran");
+    }
+}
+// One connected island with many independent contacts per level. Dependency
+// waves may change the visit order only for contacts with disjoint writes.
+static void connected_packet_waves() {
+    World::Config cfg;
+    cfg.graph_colored_simd = true;
+    cfg.parallel_for = [](std::size_t n, const std::function<void(std::size_t)> &work) {
+        for (std::size_t i = 0; i < n; ++i) work(i);
+    };
+    World colored(cfg), scalar;
+    auto populate = [](World &w) {
+        std::vector<Body *> bodies;
+        w.create_body().static_body().at(0,-.5f).box(20,.5f).build();
+        for (int i = 0; i < 12; ++i)
+            bodies.push_back(&w.create_body().at(float(i)-5.5f,.5f).box(.41f,.5f).build());
+        bodies.push_back(&w.create_body().at(0,1.5f).box(6,.5f).mass(10).build());
+        return bodies;
+    };
+    const auto a = populate(scalar), b = populate(colored);
+    std::size_t packets = 0;
+    for (int frame = 0; frame < 12; ++frame) {
+        scalar.step();
+        colored.step();
+        check(colored.step_statistics().solver_islands == 1, "packet test split into islands");
+        packets += colored.step_statistics().simd_packets;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            check((a[i]->velocity-b[i]->velocity).length() < 1e-5f &&
+                  std::abs(a[i]->angular_velocity-b[i]->angular_velocity) < 1e-5f,
+                  "single-step packets reordered dependent constraints");
+        }
+    }
+    check(packets > 0, "connected single-step island used no packets");
+}
+static void parallel_packet_tails() {
+    World::Config cfg;
+    cfg.graph_colored_simd = true;
+    cfg.prioritize_contacts = true;
+    cfg.velocity_tolerance = .0001f;
+    World serial(cfg);
+    int dispatches = 0;
+    cfg.parallel_for = [&](std::size_t count, const std::function<void(std::size_t)> &work) {
+        ++dispatches;
+        std::thread worker([&] { for (std::size_t i = 1; i < count; i += 2) work(i); });
+        for (std::size_t i = 0; i < count; i += 2) work(i);
+        worker.join();
+    };
+    World parallel(cfg);
+    auto populate = [](World &w) {
+        std::vector<Body *> bodies;
+        w.create_body().static_body().at(0, -.5f).box(180,.5f).build();
+        for (int i = 0; i < 73; ++i)
+            bodies.push_back(&w.create_body().at(2.0f*i,.5f).box(.5f,.5f)
+                .velocity(.1f,0).build());
+        return bodies;
+    };
+    const auto a = populate(serial), b = populate(parallel);
+    for (int step = 0; step < 8; ++step) {
+        serial.step();
+        parallel.step();
+        for (std::size_t i = 0; i < a.size(); ++i)
+            check(a[i]->velocity == b[i]->velocity &&
+                  a[i]->angular_velocity == b[i]->angular_velocity &&
+                  a[i]->transform.position == b[i]->transform.position, "parallel packet tail mismatch");
+    }
+    check(dispatches > 0, "parallel packet tail regression did not dispatch");
+}
 static void graph_colored_simd_stacks() {
     World::Config cfg;
     cfg.graph_colored_simd = true;
@@ -261,7 +430,7 @@ static void graph_colored_simd_stacks() {
     World world(cfg);
     world.create_body().static_body().at(0, -.5f).box(100, .5f).build();
     std::vector<Body *> boxes;
-    for (int col = 0; col < 6; ++col)
+    for (int col = 0; col < int(solver_detail::packet_width) + 2; ++col)
         for (int row = 0; row < 5; ++row)
             boxes.push_back(&world.create_body().at(float(col) * 2.0f, .5f + float(row) * 1.01f)
                                  .box(.5f, .5f).friction(.6f).build());
@@ -432,11 +601,13 @@ static void lightweight_angular_sweep_gate() {
                     .restitution(0)
                     .build();
     rod.linear_damping = rod.angular_damping = 0;
+    std::size_t impacts = 0;
     for (int frame = 0; frame < 30; ++frame) {
         rod.wake();
         world.step();
+        impacts += world.ccd_statistics().impacts;
     }
-    check(world.ccd_statistics().impacts > 0,
+    check(impacts > 0,
           "lightweight fast-mover gate missed a spinning rod sweeping a thin wall");
 }
 
@@ -778,6 +949,7 @@ static void milestone_regressions() {
 
 int main() try {
     queries(); filters(); solver_paths(); swept_envelopes(); soft_contacts(); simd_contacts(); translated_contacts();
+    block_packet_complementarity(); packet_and_iteration_options(); mixed_wave_topology(); connected_packet_waves(); parallel_packet_tails();
     strict_controlled_writes(); graph_colored_simd_stacks(); lightweight_substeps_quality();
     lightweight_angular_sweep_gate();
     lightweight_separated_contacts();

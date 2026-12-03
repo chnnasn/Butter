@@ -5,6 +5,7 @@
 #include <box2d/box2d.h>
 #include "task_pool.h"
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -135,7 +136,7 @@ struct Butter {
     std::vector<bp::Body *> bodies;
     std::vector<bp::HingeJoint *> joints;
     std::string mode;
-    static bp::World::Config config(const Scene &s, int iterations, int substeps, const std::string &mode, TaskPool *pool) {
+    static bp::World::Config config(const Scene &s, int iterations, int substeps, const std::string &mode, TaskPool *pool, bool profile) {
         bp::World::Config c;
         c.gravity = {0, s.gravity}; c.solver_iterations = iterations; c.substeps = substeps;
         if (mode == "baseline") {
@@ -144,19 +145,33 @@ struct Butter {
             c.detailed_profiling = true;
         } else if (mode == "soft") c.contact_hertz = 20;
         else if (mode == "simd") c.simd_contacts = true;
-        else if (mode == "colored") c.graph_colored_simd = true;
+        else if (mode == "colored" || mode == "double_detect") {
+            c.graph_colored_simd = true;
+            c.single_detect = mode != "double_detect";
+        }
+        else if (mode == "adaptive") c.velocity_tolerance = 0.001f;
+        else if (mode == "priority") c.prioritize_contacts = true;
+        else if (mode == "compact" || mode == "scheduled") {
+            c.graph_colored_simd = true;
+            c.compact_packet_friction = true;
+            if (mode == "scheduled") {
+                c.prioritize_contacts = true;
+                c.velocity_tolerance = 0.001f;
+            }
+        }
         else if (mode == "strict") c.track_direct_field_writes = false;
         else if (mode == "pos3") c.position_iterations = 3;
         else if (mode == "lightweight") { c.lightweight_substeps = true; c.track_direct_field_writes = false; }
         else if (mode == "tgs") { c.lightweight_substeps = true; c.track_direct_field_writes = false; c.contact_hertz = 30; }
         else if (mode == "tgs60") { c.lightweight_substeps = true; c.track_direct_field_writes = false; c.contact_hertz = 60; c.relaxation_iterations = 1; }
         else if (mode == "anchors") c.translated_box_contacts = true;
+        c.detailed_profiling |= profile;
         if (pool) c.parallel_for = [pool](std::size_t n, const std::function<void(std::size_t)> &job) { pool->run(n,job); };
         return c;
     }
-    Butter(const Scene &s, int it, int sub, const std::string &m)
+    Butter(const Scene &s, int it, int sub, const std::string &m, bool profile = false)
         : tasks(m == "parallel" ? std::make_unique<TaskPool>(3) : nullptr),
-          world(config(s, it, sub, m, tasks.get())), mode(m) {
+          world(config(s, it, sub, m, tasks.get(), profile)), mode(m) {
         for (const auto &d : s.bodies) {
             auto b = world.create_body().at(d.x, d.y).box(d.hx, d.hy).mass(d.mass)
                         .velocity(d.vx, d.vy).friction(.6f).restitution(0).bullet(d.bullet);
@@ -219,7 +234,7 @@ struct Box2D {
     std::vector<b2Body *> bodies;
     std::vector<b2Joint *> joints;
     int iterations, substeps;
-    Box2D(const Scene &s, int it, int sub, const std::string &) : world({0,s.gravity}), iterations(it), substeps(sub) {
+    Box2D(const Scene &s, int it, int sub, const std::string &, bool = false) : world({0,s.gravity}), iterations(it), substeps(sub) {
         for (const auto &d : s.bodies) {
             b2BodyDef bd; bd.type = d.fixed ? b2_staticBody : b2_dynamicBody;
             if (d.kinematic) bd.type = b2_kinematicBody;
@@ -282,12 +297,31 @@ struct Box2D {
     std::size_t limits() const { return 0; } // Not exposed by Box2D; printed as unavailable below.
 };
 
+// Maximum overlap of the actual outlines, including the initial collapse.
+struct PileOutline {
+    double x, y, c, s, hx, hy;
+};
+double pile_depth(const PileOutline &a, const PileOutline &b, bool circle) {
+    const double dx = b.x - a.x, dy = b.y - a.y;
+    if (circle) return a.hx + b.hx - std::hypot(dx, dy);
+    const double c = std::abs(a.c * b.c + a.s * b.s), s = std::abs(a.c * b.s - a.s * b.c);
+    return std::min({a.hx + b.hx*c + b.hy*s - std::abs(dx*a.c + dy*a.s),
+                     a.hy + b.hx*s + b.hy*c - std::abs(dy*a.c - dx*a.s),
+                     b.hx + a.hx*c + a.hy*s - std::abs(dx*b.c + dy*b.s),
+                     b.hy + a.hx*s + a.hy*c - std::abs(dy*b.c - dx*b.s)});
+}
+
 template<class Engine> void run(const Scene &s, const char *engine_name, int frames, int it, int sub,
-                                 bool awake, const std::string &mode, int round) {
-    Engine engine(s,it,sub,mode);
+                                 bool awake, const std::string &mode, int round, bool profile, bool quality_trace) {
+    Engine engine(s,it,sub,mode,profile);
+    std::array<double, 17> phase_totals{};
     std::vector<double> times; times.reserve(frames);
-    std::size_t active=0, allocations=0, bytes=0, limits=0;
+    std::size_t active=0, allocations=0, bytes=0, limits=0, visits_saved=0;
     double penetration=0,gap=0,query_sum=0,residual=0;
+    double max_pair_depth = 0;
+    const bool pile = quality_trace && (s.name == "box_pile" || s.name == "circle_pile");
+    std::vector<PileOutline> outlines;
+    if (pile) outlines.reserve(s.bodies.size());
     const bool is_query = s.name == "queries" || s.name == "queries_grid";
     const int warmup = s.name == "sleep_stack" ? 300 : 60;
     for(int frame=-warmup;frame<frames;++frame) {
@@ -301,12 +335,29 @@ template<class Engine> void run(const Scene &s, const char *engine_name, int fra
         const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
         count_new=false;
         if(frame>=0) { times.push_back(ms); allocations+=new_calls; bytes+=new_bytes; limits+=engine.limits(); }
+        if constexpr (std::is_same_v<Engine, Butter>) {
+            if (frame >= 0 && !is_query) {
+                const auto &stats = engine.world.step_statistics();
+                visits_saved += stats.velocity_constraint_visits_saved;
+                if (profile) {
+                    const decltype(phase_totals) sample{stats.detection_ms, stats.position_ms,
+                        stats.velocity_ms, stats.ccd_ms, stats.color_build_ms, stats.packet_prepare_ms,
+                        double(stats.color_builds), double(stats.color_edges_reused),
+                        double(stats.colored_contact_visits), double(stats.simd_packets), double(stats.mixed_packets),
+                        double(stats.position_clamps), double(stats.projection_sweeps),
+                        double(engine.world.ccd_statistics().impacts), double(stats.toi_refresh_windows),
+                        double(stats.toi_refresh_windows != 0), double(stats.detection_passes)};
+                    for (std::size_t i = 0; i < sample.size(); ++i) phase_totals[i] += sample[i];
+                }
+            }
+        }
         if(s.probe >= 0) {
             const double expected = double(frame + warmup + 1) * dt;
             if(std::abs(engine.state(s.probe).x - expected) > 1e-4 + 1e-5 * expected)
                 throw std::runtime_error("independent motion probe did not advance full time");
         } else if(s.name == "queries" && std::abs(query_sum - 450) > .01) throw std::runtime_error("ray query checksum failed");
         else if(s.name == "queries_grid" && !(std::isfinite(query_sum) && query_sum > 0)) throw std::runtime_error("grid ray query checksum failed");
+        outlines.clear();
         for(std::size_t i=0;i<s.bodies.size();++i) if(!s.bodies[i].fixed && !s.bodies[i].kinematic) {
             auto b=engine.state(i);
             if(!std::isfinite(b.x+b.y+b.angle+b.vx+b.vy+b.spin))
@@ -314,12 +365,28 @@ template<class Engine> void run(const Scene &s, const char *engine_name, int fra
             const auto &d=s.bodies[i];
             const double ex=d.circle ? d.hx : std::abs(std::cos(b.angle))*d.hx+std::abs(std::sin(b.angle))*d.hy;
             const double ey=d.circle ? d.hx : std::abs(std::sin(b.angle))*d.hx+std::abs(std::cos(b.angle))*d.hy;
+            if (pile) {
+                const PileOutline outline{b.x, b.y, std::cos(double(b.angle)), std::sin(double(b.angle)), d.hx, d.hy};
+                for (const auto &other : outlines)
+                    max_pair_depth = std::max(max_pair_depth, pile_depth(outline, other, d.circle));
+                outlines.push_back(outline);
+            }
             if(s.floor) penetration=std::max(penetration,ey-b.y);
             if(s.name=="fast") penetration=std::max(penetration,double(b.x)+ex+.05);
             residual=std::max(residual,std::hypot(double(b.vx),double(b.vy)));
         }
         gap=std::max(gap,engine.gap());
     }
+    if constexpr (std::is_same_v<Engine, Butter>) {
+        if (profile && !is_query) {
+            std::fprintf(stderr, "profile,%s,%s,%d", s.name.c_str(), mode.c_str(), round);
+            for (auto total : phase_totals) std::fprintf(stderr, ",%.6f", total / frames);
+            std::fputc('\n', stderr);
+        }
+    }
+    if (pile)
+        std::fprintf(stderr, "quality,%s,%s,%d,%d,%d,%.9f,%.9f\n", engine_name,
+                     s.name.c_str(), round, it, sub, penetration, max_pair_depth);
     double mean=0; for(double t:times) mean+=t; mean/=times.size();
     std::sort(times.begin(),times.end());
     auto quantile=[&](double q){return times[std::size_t(std::ceil(q*times.size()))-1];};
@@ -329,7 +396,9 @@ template<class Engine> void run(const Scene &s, const char *engine_name, int fra
         mean,quantile(.5),quantile(.95),quantile(.99),times.back(),penetration,gap,top_error,active,allocations,bytes);
     if constexpr(std::is_same_v<Engine,Butter>) std::printf("%zu",limits); else std::printf("unavailable");
     const bool quality = penetration <= (s.name == "fast" ? .001 : .025) && gap <= .05 && top_error <= .5;
-    std::printf(",%.9f,%.9f,%.9f,%d\n",query_sum,residual,is_query?0:double(frames)*dt,int(quality));
+    std::printf(",%.9f,%.9f,%.9f,%d,",query_sum,residual,is_query?0:double(frames)*dt,int(quality));
+    if constexpr (std::is_same_v<Engine, Butter>) std::printf("%zu\n", visits_saved);
+    else std::puts("unavailable");
     std::fflush(stdout);
 }
 int main(int argc,char **argv) try {
@@ -338,16 +407,23 @@ int main(int argc,char **argv) try {
     const int iterations=argc>4?std::stoi(argv[4]):8,substeps=argc>5?std::stoi(argv[5]):1;
     const bool awake=argc>6 && std::string(argv[6])=="awake";
     const std::string mode=argc>7?argv[7]:"optimized";
+    const bool profile = argc > 8 && std::string(argv[8]) == "profile";
+    const bool quality_trace = argc > 8 && std::string(argv[8]) == "quality";
+    if (argc > 9 || (argc == 9 && !profile && !quality_trace))
+        throw std::invalid_argument("expected optional profile or quality flag");
+    if (quality_trace) std::fputs("quality,engine,scenario,round,iterations,substeps,max_floor_m,max_dynamic_pair_m\n", stderr);
+    if (profile) std::fputs("profile,scenario,mode,round,detection_ms,position_ms,velocity_ms,ccd_ms,color_ms,pack_ms,color_builds,reused_edges,colored_contacts,packets,mixed_packets,position_clamps,projection_sweeps,toi_impacts,toi_refresh_windows,toi_refresh_frame_rate,detection_passes\n", stderr);
     if(frames<1||frames>20000||count<1||count>10000||iterations<1||substeps<1||substeps>16 ||
        (mode!="optimized"&&mode!="baseline"&&mode!="soft"&&mode!="simd"&&mode!="parallel"&&mode!="anchors"&&
-        mode!="colored"&&mode!="strict"&&mode!="pos3"&&mode!="lightweight"&&mode!="tgs"&&mode!="tgs60"))
+        mode!="colored"&&mode!="double_detect"&&mode!="adaptive"&&mode!="priority"&&mode!="compact"&&
+        mode!="scheduled"&&mode!="strict"&&mode!="pos3"&&mode!="lightweight"&&mode!="tgs"&&mode!="tgs60"))
         throw std::invalid_argument("invalid arguments");
     std::fprintf(stderr,"compiler=%s config=%s box2d=2.4.1 source_sha256=%s butter_sha256=%s dt=1/60 warmup=60\n",
         BUTTER_COMPILER,BUTTER_BUILD_CONFIG,BUTTER_BOX2D_HASH,BUTTER_SOURCE_HASH);
-    std::fprintf(stderr,"Butter position iterations=velocity iterations; Box2D position iterations=3. Equal settings are not equal quality.\n");
+    std::fprintf(stderr,"Butter position iterations depend on mode and joint budget; Box2D position iterations=3. Compare quality separately.\n");
     std::fprintf(stderr,"cpp_new excludes aligned allocation, malloc and Box2D block allocator; CCD limits unavailable for Box2D.\n");
     std::fprintf(stderr,"Box2D polygon skin is its default 0.01m; outline height error includes skin gaps. Quality gates: floor<=25mm, fast wall<=1mm, joint<=50mm, stack height error<=0.5m.\n");
-    std::puts("engine,mode,scenario,round,bodies,frames,iterations,substeps,activity,mean_ms,p50_ms,p95_ms,p99_ms,max_ms,max_penetration_m,max_joint_gap_m,final_top_error_m,awake_body_steps,cpp_new_calls,cpp_new_bytes,ccd_limits,query_checksum,max_speed,measured_simulation_s,quality_pass");
+    std::puts("engine,mode,scenario,round,bodies,frames,iterations,substeps,activity,mean_ms,p50_ms,p95_ms,p99_ms,max_ms,max_penetration_m,max_joint_gap_m,final_top_error_m,awake_body_steps,cpp_new_calls,cpp_new_bytes,ccd_limits,query_checksum,max_speed,measured_simulation_s,quality_pass,velocity_constraint_visits_saved");
     bool found = false;
     const std::vector<std::string> core_names{"stack","mass_ratio","chain","fast","obstacles","queries","free","circles"};
     const std::vector<std::string> ext_names{"circle_pile","box_pile","queries_grid","sleep_stack"};
@@ -362,9 +438,9 @@ int main(int argc,char **argv) try {
         found = true;
         const auto s=scene(name,count);
         for(int round=0;round<3;++round) {
-            if(round%2==0) run<Butter>(s,"Butter",frames,iterations,substeps,awake,mode,round);
-            run<Box2D>(s,"Box2D-2.4.1",frames,iterations,substeps,awake,mode,round);
-            if(round%2!=0) run<Butter>(s,"Butter",frames,iterations,substeps,awake,mode,round);
+            if(round%2==0) run<Butter>(s,"Butter",frames,iterations,substeps,awake,mode,round,profile,quality_trace);
+            run<Box2D>(s,"Box2D-2.4.1",frames,iterations,substeps,awake,mode,round,profile,quality_trace);
+            if(round%2!=0) run<Butter>(s,"Butter",frames,iterations,substeps,awake,mode,round,profile,quality_trace);
         }
     }
     if (!found) throw std::invalid_argument("unknown scenario");

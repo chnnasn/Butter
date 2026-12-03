@@ -8,12 +8,8 @@
 // The bought half is measured on the two scenes that separate the two ways a
 // contact solver fails:
 //
-//   * A tall column under its own weight is a *propagation* problem. More
-//     Gauss-Seidel sweeps push the load down the chain, so iterations are what
-//     fix it -- but a single window at the default eight iterations buckles it.
-//   * A large mass ratio converges poorly at the tested single-window budgets.
-//     Multiple smaller windows can help; these tests do not assert that every
-//     larger iteration budget fails, or that substeps always improve error.
+//   * A tall column transmits its own weight through many contact faces.
+//   * A large mass ratio concentrates the load at the top of the column.
 //
 // The free half is that `substeps == 1` is the default single-window step, so
 // asking for `substeps = 1` explicitly reproduces the untouched default
@@ -97,9 +93,9 @@ static ColumnResult column(int iterations, int substeps, bool keep_awake) {
 // ---------------------------------------------------------------------------
 // Ten light boxes carrying a crate fifty times heavier.
 // ---------------------------------------------------------------------------
-static float heavy_drop_mm(int iterations, int substeps) {
+static float heavy_height_error_mm(const World::Config &cfg, float top_offset = 0.0f) {
     constexpr int light_count = 10;
-    World world(config(iterations, substeps));
+    World world(cfg);
     add_ground(world);
     std::vector<Body *> bodies;
     for (int i = 0; i < light_count; ++i)
@@ -111,7 +107,7 @@ static float heavy_drop_mm(int iterations, int substeps) {
                              .restitution(0)
                              .build());
     auto &heavy = world.create_body()
-                      .at(0, 0.5f + float(light_count) * 1.01f)
+                      .at(top_offset, 0.5f + float(light_count) * 1.01f)
                       .box(0.5f, 0.5f)
                       .mass(50.0f)
                       .friction(0.6f)
@@ -124,33 +120,31 @@ static float heavy_drop_mm(int iterations, int substeps) {
     }
     // 0.5 + 10 * 1.0 is where a rigid, in-contact stack would hold the crate.
     const float ideal = 0.5f + float(light_count);
-    return std::max(0.0f, ideal - heavy.transform.position.y) * 1000.0f;
+    return std::abs(ideal - heavy.transform.position.y) * 1000.0f;
 }
 
-// A single window at the default iteration count cannot hold the crate, and no
-// iteration count rescues it -- the failure is not a lack of sweeps. Sub-stepping
-// does, because what the light bodies need is more *time* to push back in, not
-// more sweeps of the same instant.
-static void mass_ratio_needs_windows_not_sweeps() {
-    const float single = heavy_drop_mm(8, 1);
-    const float many_sweeps = heavy_drop_mm(16, 1);
-    const float windows = heavy_drop_mm(4, 4);
-    std::cout << "mass_ratio drop(mm): iter8/sub1=" << single << " iter16/sub1=" << many_sweeps
-              << " iter4/sub4=" << windows << '\n';
-    check(std::isfinite(single) && std::isfinite(many_sweeps), "mass-ratio reference diverged");
+static void mass_ratio_holds_at_default_and_substepped_budgets() {
+    const float single = heavy_height_error_mm(config(8, 1));
+    const float many_sweeps = heavy_height_error_mm(config(16, 1));
+    const float windows = heavy_height_error_mm(config(4, 4));
+    auto lightweight = config(8, 4);
+    lightweight.lightweight_substeps = true;
+    const float offset = heavy_height_error_mm(lightweight, 0.05f);
+    std::cout << "mass_ratio height error (mm): iter8/sub1=" << single
+              << " iter16/sub1=" << many_sweeps << " iter4/sub4=" << windows
+              << " offset lightweight iter8/sub4=" << offset << '\n';
+    check(single < 100.0f && many_sweeps < 100.0f, "single-window stack lost the heavy crate");
+    check(offset < 100.0f, "lightweight substeps lost the off-center crate");
     check(windows < 100.0f, "sub-stepping did not hold the heavy crate");
 }
 
-// The column is the opposite case: one window buckles it, and it takes many
-// iterations to stand up straight. Sub-stepping must not make it worse, and a
-// fully awake column is the harsher of the two measurements.
-static void column_buckles_in_one_window() {
+static void column_stands_at_both_budgets() {
     const ColumnResult single = column(8, 1, true);
     const ColumnResult windows = column(8, 2, true);
     const float contact_height = 0.5f + 19.0f;
     std::cout << "column top_y: iter8/sub1=" << single.top_y << " iter8/sub2=" << windows.top_y
               << " (contact height " << contact_height << ")\n";
-    check(std::isfinite(single.top_y), "single-window reference diverged");
+    check(std::abs(single.top_y - contact_height) < 0.15f, "single-window column did not stand");
     check(windows.top_y > single.top_y, "sub-stepping made the column worse");
     check(std::abs(windows.top_y - contact_height) < 0.15f, "sub-stepped column did not stand");
 }
@@ -306,6 +300,8 @@ static void external_impulse_is_independent_of_substeps() {
         body.force = {8, 0};
         body.torque = 6;
         world.step(kDt);
+        check(world.step_statistics().detection_passes == 1 && world.step_statistics().toi_refresh_windows == 0,
+              "an unobstructed frame repeated contact detection");
         check(std::abs(body.velocity.y + .2f) < 1e-6f, "substeps changed gravity impulse");
         check(std::abs(body.velocity.x - 4 * kDt) < 1e-6f, "substeps changed force impulse");
         check(std::abs(body.angular_velocity - 3 * kDt) < 1e-6f, "substeps changed torque impulse");
@@ -321,8 +317,8 @@ static void external_impulse_is_independent_of_substeps() {
 int main() try {
     external_impulse_is_independent_of_substeps();
     one_window_is_the_classic_step();
-    mass_ratio_needs_windows_not_sweeps();
-    column_buckles_in_one_window();
+    mass_ratio_holds_at_default_and_substepped_budgets();
+    column_stands_at_both_budgets();
     column_settles_and_sleeps();
     substeps_are_clamped();
     time_and_ccd_are_per_frame();

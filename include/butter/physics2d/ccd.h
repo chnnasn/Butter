@@ -1,4 +1,5 @@
 #pragma once
+#include <bit>
 
 #include "butter/physics2d/shapes.h"
 #include <array>
@@ -129,8 +130,33 @@ struct Separation {
     float distance{-std::numeric_limits<float>::infinity()};
     Vec2 normal{1, 0}, point{};
 };
-inline Separation separation(const Shape &a, const Transform &ta, const Shape &b,
+template<bool WithPoint>
+inline Separation separation_query(const Shape &a, const Transform &ta, const Shape &b,
                              const Transform &tb) {
+    // A circle whose center projects onto an exterior face of an axis-aligned
+    // box has a known closest feature. Floor/wall projection queries use this
+    // case repeatedly. Corners, interior centers and rotated boxes use SAT.
+    const bool circle_first = std::holds_alternative<Circle>(a);
+    const auto *circle = std::get_if<Circle>(circle_first ? &a : &b);
+    const auto *box = std::get_if<Box>(circle_first ? &b : &a);
+    const Transform &tc = circle_first ? ta : tb, &tbx = circle_first ? tb : ta;
+    if (circle && box && tbx.angle == 0) {
+        const Vec2 h = box->half_extents;
+        const Vec2 delta = tc.position - tbx.position;
+        Vec2 outward{}, face = tc.position;
+        if (std::abs(delta.x) < h.x && std::abs(delta.y) >= h.y) {
+            outward.y = std::copysign(1.0f, delta.y);
+            face.y = tbx.position.y + outward.y * h.y;
+        } else if (std::abs(delta.y) < h.y && std::abs(delta.x) >= h.x) {
+            outward.x = std::copysign(1.0f, delta.x);
+            face.x = tbx.position.x + outward.x * h.x;
+        }
+        if (outward.x != 0 || outward.y != 0) {
+            const Vec2 surface = tc.position - outward * circle->radius;
+            return {(surface - face).dot(outward), circle_first ? -outward : outward,
+                    (surface + face) * 0.5f};
+        }
+    }
     Separation result;
     // A capsule contributes its segment, not a tessellation. Building the
     // eighteen-gon here cost a heap allocation on every separation evaluation --
@@ -237,6 +263,7 @@ inline Separation separation(const Shape &a, const Transform &ta, const Shape &b
             axis_test(v - tb.position);
     if (!std::isfinite(result.distance))
         axis_test({1, 0});
+    if constexpr (!WithPoint) return result;
     const Vec2 tangent{-result.normal.y, result.normal.x};
     auto feature = [&](const Shape &shape, const Transform &t, std::span<const Vec2> vertices,
                        Vec2 n) {
@@ -263,6 +290,9 @@ inline Separation separation(const Shape &a, const Transform &ta, const Shape &b
     result.point = result.normal * result.point.dot(result.normal) + tangent * along;
     return result;
 }
+inline Separation separation(const Shape &a, const Transform &ta, const Shape &b, const Transform &tb) {
+    return separation_query<true>(a, ta, b, tb);
+}
 // Bounds every projected vertex over the entire angular interval, including
 // interior extrema. Endpoint-only checks would miss a rotating shape's return.
 inline std::pair<double, double> projected_motion(const Shape &shape, const ShapeSweep &sweep,
@@ -272,17 +302,53 @@ inline std::pair<double, double> projected_motion(const Shape &shape, const Shap
     const double linear = double(drift.x) * axis.x + double(drift.y) * axis.y;
     const double center = double(sweep.start.position.x - origin.x) * axis.x +
                           double(sweep.start.position.y - origin.y) * axis.y;
+    // Common projection guards pair a centered shape with a stationary
+    // floor. Their supports need no vertex transforms or angular extrema.
+    if (sweep.local.position.x == 0 && sweep.local.position.y == 0) {
+        if (const auto *circle = std::get_if<Circle>(&shape))
+            return {center + std::min(0.0, linear) - circle->radius,
+                    center + std::max(0.0, linear) + circle->radius};
+        if (start == 0 && angle == 0 && sweep.local.angle == 0) {
+            if (const auto *box = std::get_if<Box>(&shape)) {
+                const double half = std::abs(double(axis.x)) * box->half_extents.x +
+                                    std::abs(double(axis.y)) * box->half_extents.y;
+                return {center + std::min(0.0, linear) - half,
+                        center + std::max(0.0, linear) + half};
+            }
+        }
+    }
+    // A nonrotating shape has constant support along this axis.
+    const double start_cos = std::cos(start), start_sin = std::sin(start);
+    const double end_cos = angle == 0 ? start_cos : std::cos(start + angle);
+    const double end_sin = angle == 0 ? start_sin : std::sin(start + angle);
     auto vertex = [&](Vec2 q) {
         double x = double(axis.x) * q.x + double(axis.y) * q.y;
         double y = double(axis.y) * q.x - double(axis.x) * q.y;
+        if (angle == 0 || (q.x == 0 && q.y == 0)) {
+            const double support = x * start_cos + y * start_sin;
+            lo = std::min(lo, center + std::min(0.0, linear) + support);
+            hi = std::max(hi, center + std::max(0.0, linear) + support);
+            return;
+        }
         auto sample = [&](double t) {
             double theta = start + angle * t;
             double value = center + linear * t + x * std::cos(theta) + y * std::sin(theta);
             lo = std::min(lo, value);
             hi = std::max(hi, value);
         };
-        sample(0);
-        sample(1);
+        const double first = center + x * start_cos + y * start_sin;
+        const double last = center + linear + x * end_cos + y * end_sin;
+        lo = std::min({lo, first, last});
+        hi = std::max({hi, first, last});
+        // If the initial derivative cannot cross zero on [0,1], the
+        // endpoints already contain the entire path. Bound |f''| on the
+        // full interval before skipping the angular extremum search.
+        const double extent = std::abs(x) + std::abs(y);
+        const double slope = linear + angle * (y * start_cos - x * start_sin);
+        const double roundoff = 8 * std::numeric_limits<double>::epsilon() *
+                                (1 + std::abs(linear) + std::abs(angle) * extent);
+        if (std::abs(slope) > angle * angle * extent + roundoff)
+            return;
         constexpr double pi = 3.14159265358979323846;
         if (std::abs(angle) > 2 * pi) {
             // Constant-time conservative bound for arbitrarily many revolutions.
@@ -429,6 +495,8 @@ struct CcdMotion {
     bool dynamic{}, kinematic{}, bullet{};
     std::vector<CcdCollider> colliders;
     bool blocked{}; // Local conservative clamp, reset for each advance call.
+    std::size_t support_obstacle{std::size_t(-1)};
+    Vec2 support_normal{};
     bool moves() const { return !blocked && (kinematic || (dynamic && (!sleeping || !*sleeping))); }
     bool has_motion() const {
         return moves() &&
@@ -581,6 +649,15 @@ inline CcdStatistics advance_continuous_group_impl(std::vector<CcdMotion> &bodie
         return stats;
     const bool partitioned = islands.of != nullptr && islands.islands != 0;
     const std::size_t island_count = partitioned ? islands.islands : 1;
+    // A different subset of active movers can reach obstacles each window.
+    // Size scratch once for that active population rather than each subset.
+    const auto active_capacity = std::bit_ceil(std::max(scratch.active.size(), island_count));
+    scratch.movers.reserve(active_capacity);
+    scratch.island_offset.reserve(active_capacity + 1);
+    scratch.island_cursor.reserve(active_capacity);
+    scratch.island_members.reserve(active_capacity);
+    scratch.hits.reserve(active_capacity);
+    scratch.bounds.reserve(active_capacity);
     // A body's island, or 0 when the caller did not partition.
     auto island_of_body = [&](std::size_t i) {
         return partitioned ? islands.of[i] : std::size_t(0);
@@ -838,6 +915,16 @@ inline CcdStatistics advance_continuous_group_impl(std::vector<CcdMotion> &bodie
                                 !ccd_detail::tight_swept_bounds(*fx.shape, x.sweep(remaining, fx), settings.tolerance)
                                     .overlaps(ccd_detail::tight_swept_bounds(*fy.shape, y.sweep(remaining, fy), settings.tolerance))) {
                                 ++stats.fixture_bounds_rejections;
+                                continue;
+                            }
+                            // A known support supplies a candidate separating axis.
+                            // Certify the *entire* relative sweep on that axis, even
+                            // for tiny translations or rotating, off-center shapes.
+                            if (!x.bullet && x.support_obstacle == j && !y.dynamic && !y.kinematic &&
+                                ccd_detail::supported(*fx.shape) && ccd_detail::supported(*fy.shape) &&
+                                ccd_detail::separated_during_sweep(*fx.shape, x.sweep(remaining, fx),
+                                    *fy.shape, y.sweep(remaining, fy), x.support_normal, 0)) {
+                                ++stats.persistent_contacts;
                                 continue;
                             }
                             ++stats.sweeps;
@@ -1175,6 +1262,7 @@ inline CcdStatistics advance_continuous_impl(std::vector<CcdMotion> &bodies, flo
     auto &active = scratch.active;
     active.clear();
     bool hazard = false;            // A mover that can reach geometry which is not.
+    bool any_bullet = false;
     bool sleeper_bullet = false;
     bool sleeper_kinematic = false; // Stationary kinematics can still block normal dynamics.
     for (std::size_t i = 0; i < bodies.size(); ++i) {
@@ -1184,6 +1272,7 @@ inline CcdStatistics advance_continuous_impl(std::vector<CcdMotion> &bodies, flo
             statics.push_back(i);
             continue;
         }
+        any_bullet |= b.bullet;
         if (b.has_motion()) {
             active.push_back(i);
             hazard |= b.bullet || b.kinematic;
@@ -1193,6 +1282,7 @@ inline CcdStatistics advance_continuous_impl(std::vector<CcdMotion> &bodies, flo
             sleeper_kinematic |= b.kinematic;
         }
     }
+    if (stationary_changed) scratch.stationary_valid = false;
     if (active.empty()) {
         total.advanced_time = dt;
         return total;
@@ -1209,6 +1299,92 @@ inline CcdStatistics advance_continuous_impl(std::vector<CcdMotion> &bodies, flo
     if (statics.empty() && !hazard && !sleeper_bullet && !sleeper_kinematic) {
         for (std::size_t i : active)
             bodies[i].integrate(dt);
+        total.advanced_time = dt;
+        return total;
+    }
+    // A prescribed kinematic trajectory cannot be deflected by a collision.
+    // If all such sweeps are disjoint from every dynamic (including sleepers),
+    // ordinary movers can still use the independent static-obstacle islands.
+    bool isolated_kinematics = false;
+    auto motion_envelope = [&](const CcdMotion &m) {
+        float radius = 0;
+        for (const auto &f : m.colliders) {
+            if (!ccd_detail::supported(*f.shape)) {
+                const float infinity = std::numeric_limits<float>::infinity();
+                return AABB{{-infinity, -infinity}, {infinity, infinity}};
+            }
+            radius = std::max(radius, ccd_detail::radius(*f.shape) + f.local.position.length());
+        }
+        radius += 2 * m.local_center.length() + settings.tolerance;
+        const auto start = m.transform->position, end = start + m.linear() * dt;
+        return AABB{{std::min(start.x, end.x) - radius, std::min(start.y, end.y) - radius},
+                    {std::max(start.x, end.x) + radius, std::max(start.y, end.y) + radius}};
+    };
+    if ((hazard || sleeper_kinematic) && !any_bullet) {
+        AABB kinematics{{std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity()},
+                        {-std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()}};
+        for (const auto &m : bodies) if (m.kinematic) {
+            const auto box = motion_envelope(m);
+            kinematics.min.x = std::min(kinematics.min.x, box.min.x);
+            kinematics.min.y = std::min(kinematics.min.y, box.min.y);
+            kinematics.max.x = std::max(kinematics.max.x, box.max.x);
+            kinematics.max.y = std::max(kinematics.max.y, box.max.y);
+        }
+        isolated_kinematics = std::none_of(bodies.begin(), bodies.end(), [&](const CcdMotion &m) {
+            return m.dynamic && motion_envelope(m).overlaps(kinematics);
+        });
+    }
+    // Ordinary dynamics only sweep against obstacles. Without bullets or
+    // kinematics each mover is already a complete TOI island. In small
+    // obstacle sets, also reject isolated primitive movers before building
+    // any fixture sweeps. This remains exact even for a very thin wall.
+    if ((!hazard && !sleeper_bullet && !sleeper_kinematic) || isolated_kinematics) {
+        auto &ids = scratch.body_island;
+        ids.assign(bodies.size(), CcdIslands::kSkipIsland);
+        std::array<AABB, 8> obstacles;
+        std::size_t used = 0;
+        bool small_set = statics.size() <= obstacles.size();
+        if (small_set) {
+            for (auto i : statics) {
+                const auto &fixed = bodies[i];
+                for (const auto &f : fixed.colliders) {
+                    if (used == obstacles.size()) { small_set = false; break; }
+                    obstacles[used++] = compute_aabb(*f.shape, fixed.sweep(0, f).at(0));
+                }
+                if (!small_set) break;
+            }
+        }
+        std::size_t islands = 0;
+        for (auto i : active) {
+            const auto &m = bodies[i];
+            if (m.kinematic) {
+                bodies[i].integrate(dt);
+                continue;
+            }
+            if (small_set && m.colliders.size() == 1 && m.local_center == Vec2{} &&
+                m.colliders[0].local.position == Vec2{}) {
+                const auto &shape = *m.colliders[0].shape;
+                float radius = -1;
+                if (const auto *c = std::get_if<Circle>(&shape)) radius = c->radius;
+                if (const auto *b = std::get_if<Box>(&shape))
+                    radius = b->half_extents.x + b->half_extents.y;
+                if (radius >= 0) {
+                    radius += settings.tolerance;
+                    const Vec2 start = m.transform->position, end = start + m.linear() * dt;
+                    const AABB sweep{{std::min(start.x, end.x) - radius, std::min(start.y, end.y) - radius},
+                                     {std::max(start.x, end.x) + radius, std::max(start.y, end.y) + radius}};
+                    if (std::none_of(obstacles.begin(), obstacles.begin() + used,
+                                     [&](const AABB &box) { return box.overlaps(sweep); })) {
+                        bodies[i].integrate(dt);
+                        continue;
+                    }
+                }
+            }
+            ids[i] = islands++;
+        }
+        if (islands)
+            total = advance_continuous_group_impl(bodies, dt, settings, filter, impact, &scratch,
+                                                  stationary_changed, CcdIslands{ids.data(), islands, false});
         total.advanced_time = dt;
         return total;
     }
@@ -1257,7 +1433,9 @@ inline CcdStatistics advance_continuous_impl(std::vector<CcdMotion> &bodies, flo
     // plain non-bullet dynamics can only collide with active bullets/kinematics.
     // Any non-bullet dynamic whose swept AABB stays clear of that hazard union
     // can be integrated immediately and skipped by sorting/partitioning.
-    if (statics.empty() && !sleeper_bullet && !sleeper_kinematic) {
+    // A reachable sleeper switches to the unpartitioned solve below. In that
+    // case no mover may have been integrated ahead of the fallback.
+    if (statics.empty() && sleepers.empty()) {
         AABB hazard_union{};
         bool has_hazard_box = false;
         for (std::size_t i : active) {
