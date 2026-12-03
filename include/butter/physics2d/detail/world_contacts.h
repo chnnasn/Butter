@@ -719,6 +719,13 @@
     bool contacts_unchanged(float dt) const {
         if (joint_filter_changed_)
             return false;
+        // A lightweight frame's substep pair refresh changed the candidate pair
+        // set. The movers' poses were snapshotted by the substep's own re-file,
+        // so the registry scan below reports them as unmoved; without this flag
+        // a pair that appeared or separated mid-frame would stay undiscovered
+        // (or stay solved) forever.
+        if (pairs_changed_offline_)
+            return false;
         if (contact_filter || broadphase_dirty_ || !dirty_bodies_.empty())
             return false;
         // Installing or removing the user filter flips every filter answer at
@@ -966,25 +973,29 @@
     // moved body is re-detected where its constraint sits; when the contact
     // *set* has to change, this declines so the caller can fall back to a full
     // rebuild or keep the set it has, as appropriate.
-    bool refresh_pairs_in_place(const std::vector<std::size_t> &moved, float dt, bool warm) {
+    //
+    // Guards and affected-pair collection live in `collect_affected_pairs` so a
+    // caller can ask "would the refresh apply?" before paying for anything;
+    // this function re-asks and proceeds when it would.
+    bool collect_affected_pairs(const std::vector<std::size_t> &moved, float dt) {
+        // Declines below leave the constraint array untouched, so a caller
+        // reading `refresh_conflict_` after a false return can tell a guard
+        // decline (clean) from a conflict abort (dirty) only if the flag is
+        // cleared on the way in.
+        refresh_conflict_ = false;
         if (joint_filter_changed_)
             return false;
         if (!config_.incremental_contacts)
             return false;
-        if (contact_filter || broadphase_dirty_ || constraints_.empty())
+        if (contact_filter || broadphase_dirty_)
             return false;
         // Installing or removing the filter flips every filter answer at once.
         if (built_with_filter_ != bool(contact_filter))
             return false;
         if (built_body_count_ != bodies_.size() || built_joint_count_ != joints_.size())
             return false;
+        // A different timestep rescales the impulses the rewrite would carry.
         if (dt != built_dt_)
-            return false;
-        // A pair whose manifold narrows keeps its span, so the point store
-        // cannot grow much -- but it cannot shrink either, and the way to
-        // reclaim it is the rebuild this pass is avoiding. Defer once the waste
-        // is larger than the live set.
-        if (points_.size() > 4 * points_live_ + 1024)
             return false;
         ++refresh_stamp_value_;
         const std::uint32_t stamp = refresh_stamp_value_;
@@ -1007,9 +1018,19 @@
         affected.erase(std::unique(affected.begin(), affected.end()), affected.end());
         // When nearly every pair moved there is nothing to step over: the
         // rebuild is the cheaper of the two, and it is also what the counters
-        // of a fully active scene have always described.
-        if (affected.size() * 2 >= constraints_.size())
+        // of a fully active scene have always described. An empty array is the
+        // other side of that trade: there are no retained accumulators to
+        // protect, and a candidate pair that starts touching must grow the
+        // array -- the conflict path answers that with a rebuild, so the
+        // refresh has to be allowed to run.
+        if (!constraints_.empty() && affected.size() * 2 >= constraints_.size())
             return false;
+        return true;
+    }
+    bool refresh_pairs_in_place(const std::vector<std::size_t> &moved, float dt, bool warm) {
+        if (!collect_affected_pairs(moved, dt))
+            return false;
+        const auto &affected = affected_pairs_;
         refresh_conflict_ = false;
         // The constraint array is ordered by the candidate pair each constraint
         // came from, so a pair's constraints are contiguous and both lists can
@@ -1100,10 +1121,15 @@
             milliseconds(start) - wake_ms - (step_statistics_.cache_ms - cache_before);
         note_build(dt);
     }
-    void build_constraints(float dt, bool warm) {
+    // `force_rebuild` skips the unchanged shortcut. The lightweight substep
+    // passes it when an in-place refresh aborted on a conflict and left
+    // appended constraints behind: the registry scan reports the movers as
+    // unmoved (their pose was snapshotted by the substep's own re-file), so
+    // the shortcut would otherwise retain the dirty array forever.
+    void build_constraints(float dt, bool warm, bool force_rebuild = false) {
         auto start = Clock::now();
         double cache_before = step_statistics_.cache_ms;
-        if (contacts_unchanged(dt)) {
+        if (!force_rebuild && contacts_unchanged(dt)) {
             ++step_statistics_.unchanged_contact_steps;
             step_statistics_.constraints = constraints_.size();
             step_statistics_.active_constraints = active_constraints_.size();
@@ -1116,6 +1142,8 @@
                 apply_warm_start();
             return;
         }
+        // A change the registry scan cannot see has been answered here.
+        pairs_changed_offline_ = false;
         contact_build_ran_ = true;
         auto t_ids = Clock::now();
         // During the second solve, impulses are already in velocities. Transfer

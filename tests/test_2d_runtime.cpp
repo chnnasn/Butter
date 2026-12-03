@@ -440,10 +440,110 @@ static void lightweight_angular_sweep_gate() {
           "lightweight fast-mover gate missed a spinning rod sweeping a thin wall");
 }
 
+// Bodies that start *separated* and meet their partner at ordinary speeds.
+// The lightweight path re-files and re-pairs the frame's own movers per
+// substep; when that update skipped the fat-neighbour refresh, a mover
+// approaching a new partner was never discovered: its pose was already
+// snapshotted by the re-file, so the next frame's registry scan read it as
+// unmoved and the frame-start build retained a frozen contact set forever.
+// Boxes fell through the floor and drifted through walls, in every mode
+// combination. The frozen topology also kept a separated pair's contact
+// alive, which the teleport check catches from the other side.
+static void lightweight_separated_contacts() {
+    auto config = [](float hz, bool track) {
+        World::Config cfg;
+        cfg.solver_iterations = 4;
+        cfg.substeps = 4;
+        cfg.lightweight_substeps = true;
+        cfg.contact_hertz = hz;
+        cfg.track_direct_field_writes = track;
+        return cfg;
+    };
+    for (float hz : {0.0f, 30.0f}) {
+        for (bool track : {false, true}) {
+            // 1. A box dropped from height lands on the floor.
+            {
+                World world(config(hz, track));
+                world.create_body().static_body().at(0, -.05f).box(40, .05f).friction(.6f).build();
+                auto &box = world.create_body().at(0, 5).box(.5f, .5f)
+                                .friction(.6f).restitution(0).build();
+                for (int frame = 0; frame < 240; ++frame) {
+                    box.wake();
+                    world.step();
+                    check(box.transform.position.y > 0.05f,
+                          "lightweight substeps let a dropped box tunnel through the floor");
+                }
+                check(box.transform.position.y > 0.3f && box.transform.position.y < 0.8f,
+                      "lightweight substeps did not settle a dropped box on the floor");
+            }
+            // 2. A box drifting sideways stops against a wall.
+            {
+                World::Config cfg = config(hz, track);
+                cfg.gravity = {};
+                World world(cfg);
+                world.create_body().static_body().at(5, 0).box(.5f, 10).build();
+                auto &box = world.create_body().at(-2, 0).box(.5f, .5f)
+                                .velocity(5, 0).friction(.6f).restitution(0).build();
+                for (int frame = 0; frame < 150; ++frame) {
+                    box.wake();
+                    world.step();
+                    check(box.transform.position.x < 4.6f,
+                          "lightweight substeps let a drifting box tunnel through a wall");
+                }
+                check(std::abs(box.transform.position.x - 4.0f) < 0.35f,
+                      "lightweight substeps did not stop a drifting box against the wall");
+            }
+            // 3. Two boxes approaching head-on meet instead of passing through.
+            {
+                World::Config cfg = config(hz, track);
+                cfg.gravity = {};
+                World world(cfg);
+                auto &left = world.create_body().at(-3, 0).box(.5f, .5f)
+                                 .velocity(2, 0).friction(.6f).restitution(0).build();
+                auto &right = world.create_body().at(3, 0).box(.5f, .5f)
+                                  .velocity(-2, 0).friction(.6f).restitution(0).build();
+                for (int frame = 0; frame < 240; ++frame) {
+                    left.wake();
+                    right.wake();
+                    world.step();
+                    check(left.transform.position.x < right.transform.position.x,
+                          "lightweight substeps let two boxes pass through each other");
+                }
+                const float gap = right.transform.position.x - left.transform.position.x;
+                check(gap > 0.85f && gap < 1.3f,
+                      "lightweight substeps did not rest two head-on boxes against each other");
+            }
+            // 4. A contact has to leave when its pair separates: rest a box on
+            //    the floor, teleport it up, and it has to fall again. A frozen
+            //    retained contact keeps it hovering mid-air.
+            {
+                World world(config(hz, track));
+                world.create_body().static_body().at(0, -.05f).box(40, .05f).friction(.6f).build();
+                auto &box = world.create_body().at(0, 5).box(.5f, .5f)
+                                .friction(.6f).restitution(0).build();
+                for (int frame = 0; frame < 240; ++frame) {
+                    box.wake();
+                    world.step();
+                }
+                check(box.transform.position.y < 0.8f,
+                      "lightweight box never landed before teleport");
+                box.set_position({0, 5});
+                for (int frame = 0; frame < 120; ++frame) {
+                    box.wake();
+                    world.step();
+                }
+                check(box.transform.position.y < 2.0f,
+                      "lightweight substeps kept a stale contact after separation");
+            }
+        }
+    }
+}
+
 int main() try {
     queries(); filters(); solver_paths(); swept_envelopes(); soft_contacts(); simd_contacts(); translated_contacts();
     strict_controlled_writes(); graph_colored_simd_stacks(); lightweight_substeps_quality();
     lightweight_angular_sweep_gate();
+    lightweight_separated_contacts();
     std::cout << "runtime optimization regressions passed\n";
     return 0;
 } catch (const std::exception &e) {

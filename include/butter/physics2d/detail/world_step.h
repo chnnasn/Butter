@@ -227,9 +227,12 @@
             std::fill(lightweight_moved_stamp_.begin(), lightweight_moved_stamp_.end(), 0);
             ++lightweight_moved_epoch_;
         }
-        // No body is on this frame's list yet; 0 never collides with the
-        // epoch because the epoch starts at 1 and skips 0 on wrap.
-        lightweight_moved_stamp_.assign(bodies_.size(), 0);
+        // Stale stamps hold older epochs, and 0 never collides because the
+        // epoch starts at 1 and skips 0 on wrap; the array only has to grow
+        // with the world. Zeroing it unconditionally would make the epoch
+        // scheme pointless and add an O(bodies) walk per frame.
+        if (lightweight_moved_stamp_.size() != bodies_.size())
+            lightweight_moved_stamp_.assign(bodies_.size(), 0);
         bool has_event_bodies = false;
         bool need_ccd_substep = false;
         for (auto &p : bodies_) {
@@ -378,12 +381,32 @@
             //
             // This is the scan-free half of what `sync_broadphase` does for
             // the classic window: the movers are known, so there is no
-            // O(bodies) snapshot comparison to run.
-            for (std::size_t index : lightweight_moved_) {
-                if (index >= bodies_.size())
-                    continue;
-                refresh_body_proxies(index, fat_margin());
-                refresh_pairs(index, fat_margin());
+            // O(bodies) snapshot comparison to run. The two passes mirror
+            // `sync_broadphase` exactly: every mover is re-filed first (a
+            // pair derived from another mover's stale box would see a gap
+            // that no longer exists), a mover whose tree leaf was re-inserted
+            // also refreshes its fat-box adjacency -- `refresh_pairs` walks
+            // only that superset, so an approach missed here is invisible to
+            // it -- and only then are the movers' candidate pairs re-derived.
+            // The re-file has already snapshotted the new pose, so the next
+            // frame's registry scan will report the movers as unmoved; any
+            // pair membership the re-derivation changed therefore rides in
+            // `pairs_changed_offline_`, which is what makes the frame-start
+            // build rebuild instead of retaining a frozen contact set.
+            {
+                const float margin = fat_margin();
+                for (std::size_t index : lightweight_moved_) {
+                    if (index >= bodies_.size())
+                        continue;
+                    if (refresh_body_proxies(index, margin) && config_.enable_broadphase)
+                        refresh_fat_neighbors(index);
+                }
+                for (std::size_t index : lightweight_moved_) {
+                    if (index >= bodies_.size())
+                        continue;
+                    if (refresh_pairs(index, margin))
+                        pairs_changed_offline_ = true;
+                }
             }
             // Offer the moved pairs an in-place manifold refresh so the
             // retained constraints' normals and points follow the substep's
@@ -392,10 +415,24 @@
             // rewrite transfers impulses through it. Only a frame that
             // rebuilt its contacts has a stale cache; a retained frame
             // already holds the live accumulators in `points_` and its cache
-            // is not consulted.
-            if (contact_build_ran_) {
+            // is not consulted. The feasibility probe runs before the save:
+            // a fully active scene fails the majority guard every substep,
+            // and paying the transfer there every substep was pure overhead.
+            if (contact_build_ran_ && collect_affected_pairs(lightweight_moved_, window)) {
                 save_constraints(window);
-                refresh_pairs_in_place(lightweight_moved_, window, false);
+                if (!refresh_pairs_in_place(lightweight_moved_, window, false) &&
+                    refresh_conflict_) {
+                    // The refresh aborted after mutating: a fixture pair that
+                    // owned no constraint started touching (or the reverse),
+                    // and the appended constraints leave the array unsorted
+                    // and outside the islands. Retaining that state -- or
+                    // worse, growing it every substep -- is the bug; rebuild
+                    // now, from the candidate pairs the loops above keep
+                    // current. The islands index into the constraint array,
+                    // so they have to be rebuilt with it.
+                    build_constraints(window, false, true);
+                    build_solver_islands();
+                }
             }
             if (config_.contact_hertz > 0) {
                 solve_velocities(window, false);
@@ -500,6 +537,10 @@
             }
             step_statistics_.events_ms += milliseconds(event_start);
         }
+        // The flag told `solve_position` to report its corrections into this
+        // frame's moved list; a classic frame must not pay that, and a
+        // stale true would keep writing into a list nobody reads.
+        lightweight_frame_ = false;
     }
 
     std::vector<Body *> query_aabb_impl(const AABB &area, bool synchronize) const {
@@ -611,6 +652,14 @@
     std::vector<std::uint32_t> lightweight_moved_stamp_;
     std::uint32_t lightweight_moved_epoch_{0};
     bool lightweight_frame_{false};
+    // Set when a substep's own pair refresh added or removed a candidate pair.
+    // The re-file above has already snapshotted the movers' new pose, so the
+    // next frame's registry scan reports them as unmoved and the memo answer
+    // alone would call the world unchanged -- this flag is what makes the
+    // frame-start build rebuild and turn the new pair into a constraint (or
+    // retire the constraint of a pair that separated). Consumed by
+    // `build_constraints`.
+    bool pairs_changed_offline_{false};
     void mark_lightweight_moved(std::size_t slot) {
         if (slot >= lightweight_moved_stamp_.size())
             return;
