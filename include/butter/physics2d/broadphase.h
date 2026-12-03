@@ -81,9 +81,10 @@ class DynamicTree {
     }
 
     // Refresh a proxy. The fat box is only rebuilt when the padded tight box
-    // escapes it, which is what makes resting bodies free. The displacement
-    // pads the new fat box so a steadily moving body is not re-filed every
-    // step. Invariant: `box` always contains `tight` inflated by `margin`, so
+    // escapes it, which is what makes resting bodies free. The padding keeps a
+    // full step of slack beyond the containment envelope, so a steadily moving
+    // body is re-filed every other step (as in Box2D) and a resting body never.
+    // Invariant: `box` always contains `tight` inflated by `margin`, so
     // a query can filter leaves with the same predicate the caller uses.
     bool move_proxy(std::uint32_t id, const AABB &tight, Vec2 displacement, float margin) {
         Node &node = nodes_[id];
@@ -91,7 +92,7 @@ class DynamicTree {
         if (contains(node.box, fatten(tight, margin)))
             return false;
         remove_leaf(id);
-        const float padding = margin + std::max(std::abs(displacement.x), std::abs(displacement.y));
+        const float padding = margin + 2.0f * std::max(std::abs(displacement.x), std::abs(displacement.y));
         node.box = fatten(tight, padding);
         insert_leaf(id);
         return true;

@@ -1009,6 +1009,13 @@
                 if (c.b->is_dynamic())
                     engine_mutations_.mark(c.b->slot);
             }
+            // A correction moved the endpoints, so the next substep's manifold
+            // refresh has to see them. Only the lightweight substep path
+            // consumes this list; it clears it at the frame start.
+            if (lightweight_frame_) {
+                mark_lightweight_moved(c.a->slot);
+                mark_lightweight_moved(c.b->slot);
+            }
             if (on_contact_diagnostic)
                 on_contact_diagnostic({c.a, c.b, c.a->velocity, c.b->velocity, c.normal,
                                        -separation, before_a, before_b, c.a->transform,

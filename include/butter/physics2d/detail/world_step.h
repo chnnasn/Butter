@@ -221,6 +221,15 @@
     // `step_continuous` so thin-wall CCD protection is preserved.
     void advance_lightweight(float dt, int substeps) {
         const float window = dt / float(substeps);
+        lightweight_frame_ = true;
+        lightweight_moved_.clear();
+        if (++lightweight_moved_epoch_ == 0) {
+            std::fill(lightweight_moved_stamp_.begin(), lightweight_moved_stamp_.end(), 0);
+            ++lightweight_moved_epoch_;
+        }
+        // No body is on this frame's list yet; 0 never collides with the
+        // epoch because the epoch starts at 1 and skips 0 on wrap.
+        lightweight_moved_stamp_.assign(bodies_.size(), 0);
         bool has_event_bodies = false;
         bool need_ccd_substep = false;
         for (auto &p : bodies_) {
@@ -258,12 +267,38 @@
                     const float speed_sq = p->velocity.length_squared();
                     if (speed_sq > 0 || p->angular_velocity != 0) {
                         any_moving = true;
-                        if (speed_sq * window * window > 0.04f)
+                        // The swept extent of the fastest point on the body
+                        // this window: linear travel plus the arc the outline
+                        // sweeps about the centroid. A thin rod spinning
+                        // near a stationary centre barely moves its origin,
+                        // and a linear-only test let its tips sweep
+                        // straight through a wall the discrete phase had not
+                        // seen yet. The radius comes from the filed body
+                        // bounds, which the substeps keep current.
+                        float travel = std::sqrt(speed_sq) * window;
+                        if (p->angular_velocity != 0) {
+                            const float radius = body_projection_radius(p->slot);
+                            if (radius > 0)
+                                travel += std::abs(p->angular_velocity) * radius * window;
+                        }
+                        // 0.2 m per window, the threshold the linear-only
+                        // form of this test used.
+                        if (travel > 0.2f)
                             fast_mover = true;
                     }
                 } else if (p->type == BodyType::Kinematic &&
                            (p->velocity.length_squared() > 0 || p->angular_velocity != 0)) {
                     any_moving = true;
+                    // A fast-spinning kinematic platform sweeps the dynamics
+                    // resting on it just as hard as a fast dynamic does.
+                    float travel = p->velocity.length() * window;
+                    if (p->angular_velocity != 0) {
+                        const float radius = body_projection_radius(p->slot);
+                        if (radius > 0)
+                            travel += std::abs(p->angular_velocity) * radius * window;
+                    }
+                    if (travel > 0.2f)
+                        fast_mover = true;
                 }
                 if (last) {
                     p->force = {};
@@ -291,6 +326,12 @@
                 step_continuous(window);
                 step_statistics_.ccd_ms += milliseconds(ccd_start);
                 ccd_frame_totals_.accumulate(ccd_statistics_);
+                // The continuous pass may have carried any mover part of the
+                // way and clamped the rest; the refresh below cannot know which
+                // ones, so this rare branch marks every possible mover.
+                for (auto &p : bodies_)
+                    if (p->type != BodyType::Static)
+                        mark_lightweight_moved(p->slot);
             } else {
                 for (auto &p : bodies_) {
                     if (p->is_dynamic() || p->type == BodyType::Kinematic) {
@@ -299,6 +340,7 @@
                         p->transform.position += p->velocity * window;
                         if (p->angular_velocity != 0)
                             p->rotate_by(p->angular_velocity * window);
+                        mark_lightweight_moved(p->slot);
                         if (!config_.track_direct_field_writes)
                             engine_mutations_.mark(p->slot);
                     }
@@ -306,6 +348,54 @@
                 CcdStatistics disc;
                 disc.advanced_time = window;
                 ccd_frame_totals_.accumulate(disc);
+            }
+            // The manifolds detected at the frame start are now behind the
+            // substep's integration: their anchors are local and stay valid,
+            // but the world normal, the manifold points and the restitution
+            // targets drift as the bodies settle, and a stack solved against
+            // day-old geometry both creeps and walks sideways. Re-detect the
+            // candidate pairs of everything this frame has moved -- the list
+            // is collected by the engine's own integration and position
+            // passes, so this costs no broad-phase scan per substep. The
+            // refresh rewrites constraints in place and declines when the
+            // contact *set* must change; that fallback is what the next
+            // frame's build answers.
+            // Keep the broad phase current for this frame's own movers, per
+            // substep. Two things ride on it:
+            //
+            // * A pair that comes into speculative range mid-frame has to be
+            //   discovered while it is still speculative; the frame-start
+            //   build only sees the pair set as of the previous refresh.
+            // * The next frame's build has to recognise the frame's own
+            //   motion as ordinary engine writes. A body left filed at the
+            //   frame-start pose reads as externally edited, forces a full
+            //   rebuild, and a rebuild re-matches warm-start impulses by
+            //   feature id and proximity: every mismatch resets an
+            //   accumulator, and a 50x crate on light boxes creeps and walks
+            //   sideways on exactly those resets. Refiling lets the build
+            //   take its retain path instead, which carries the accumulated
+            //   impulses across untouched.
+            //
+            // This is the scan-free half of what `sync_broadphase` does for
+            // the classic window: the movers are known, so there is no
+            // O(bodies) snapshot comparison to run.
+            for (std::size_t index : lightweight_moved_) {
+                if (index >= bodies_.size())
+                    continue;
+                refresh_body_proxies(index, fat_margin());
+                refresh_pairs(index, fat_margin());
+            }
+            // Offer the moved pairs an in-place manifold refresh so the
+            // retained constraints' normals and points follow the substep's
+            // geometry. The accumulators the sweeps have built must survive
+            // the rewrite, so the cache is brought up to date first -- the
+            // rewrite transfers impulses through it. Only a frame that
+            // rebuilt its contacts has a stale cache; a retained frame
+            // already holds the live accumulators in `points_` and its cache
+            // is not consulted.
+            if (contact_build_ran_) {
+                save_constraints(window);
+                refresh_pairs_in_place(lightweight_moved_, window, false);
             }
             if (config_.contact_hertz > 0) {
                 solve_velocities(window, false);
@@ -323,6 +413,12 @@
                             joint.solve_position(window);
                             guard_projection(*joint.a, ta, body_projection_radius(joint.a->slot));
                             guard_projection(*joint.b, tb, body_projection_radius(joint.b->slot));
+                            if (joint.a->transform.position != ta.position ||
+                                joint.a->transform.angle != ta.angle)
+                                mark_lightweight_moved(joint.a->slot);
+                            if (joint.b->transform.position != tb.position ||
+                                joint.b->transform.angle != tb.angle)
+                                mark_lightweight_moved(joint.b->slot);
                             if (!config_.track_direct_field_writes) {
                                 if (joint.a->is_dynamic())
                                     engine_mutations_.mark(joint.a->slot);
@@ -504,6 +600,25 @@
     std::vector<std::uint32_t> ccd_moved_stamp_;
     std::uint32_t ccd_moved_epoch_{0};
     bool ccd_all_moved_{true};
+    // Bodies moved by the lightweight substep's own integration and position
+    // passes, collected per frame: each slot appears at most once per frame.
+    // Two consumers, both per substep: the proxies and candidate pairs of the
+    // movers are re-filed (so a pair coming into speculative range mid-frame is
+    // discovered, and the next frame's build recognises the frame's own motion
+    // as ordinary engine writes), and the pairs that moved are offered an
+    // in-place manifold refresh.
+    std::vector<std::size_t> lightweight_moved_;
+    std::vector<std::uint32_t> lightweight_moved_stamp_;
+    std::uint32_t lightweight_moved_epoch_{0};
+    bool lightweight_frame_{false};
+    void mark_lightweight_moved(std::size_t slot) {
+        if (slot >= lightweight_moved_stamp_.size())
+            return;
+        if (lightweight_moved_stamp_[slot] == lightweight_moved_epoch_)
+            return;
+        lightweight_moved_stamp_[slot] = lightweight_moved_epoch_;
+        lightweight_moved_.push_back(slot);
+    }
     void step_continuous(float dt) {
         auto &motions = ccd_motions_;
         auto &legacy = ccd_legacy_;

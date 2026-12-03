@@ -410,9 +410,40 @@ static void lightweight_substeps_quality() {
     }
 }
 
+// A thin rod spinning about a nearly stationary centre: its origin barely
+// moves, so a linear-only fast-mover test never hands it to the continuous
+// pass, and its tips sweep straight through a wall the discrete phase has
+// not seen yet. The swept-extent test has to include the arc the outline
+// covers, or this exact shape tunnels.
+static void lightweight_angular_sweep_gate() {
+    World::Config cfg;
+    cfg.solver_iterations = 4;
+    cfg.substeps = 4;
+    cfg.lightweight_substeps = true;
+    World world(cfg);
+    // A 1 cm thin wall the rod's tip must not pass through undiscovered.
+    world.create_body().static_body().at(0, 1.5f).box(0.5f, 0.01f).build();
+    auto &rod = world.create_body()
+                    .at(0, 0)
+                    .box(2.0f, 0.02f)
+                    .mass(1.0f)
+                    .angular_velocity(60.0f) // tip sweep ~0.5 m per substep
+                    .friction(0)
+                    .restitution(0)
+                    .build();
+    rod.linear_damping = rod.angular_damping = 0;
+    for (int frame = 0; frame < 30; ++frame) {
+        rod.wake();
+        world.step();
+    }
+    check(world.ccd_statistics().impacts > 0,
+          "lightweight fast-mover gate missed a spinning rod sweeping a thin wall");
+}
+
 int main() try {
     queries(); filters(); solver_paths(); swept_envelopes(); soft_contacts(); simd_contacts(); translated_contacts();
     strict_controlled_writes(); graph_colored_simd_stacks(); lightweight_substeps_quality();
+    lightweight_angular_sweep_gate();
     std::cout << "runtime optimization regressions passed\n";
     return 0;
 } catch (const std::exception &e) {

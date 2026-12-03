@@ -72,8 +72,13 @@ Scene scene(const std::string &name, int count) {
         }
     } else if (name == "fast") {
         s.bodies.push_back({0, 0, .05f, float(count) * 2, 0, 0, 0, true});
+        // Spawn far enough that at 100 m/s the first wall impact lands around
+        // frame 90: past the 60-frame warmup, so the measured window contains
+        // the impact and its settling instead of an empty flight. The old -5 m
+        // spawn impacted at frame 3, inside the warmup, and the measurement
+        // never saw the collision it was named for.
         for (int i = 0; i < count; ++i)
-            s.bodies.push_back({-5, float(i) * 2, .1f, .1f, 1, 100, 0, false, true});
+            s.bodies.push_back({-150.5f, float(i) * 2, .1f, .1f, 1, 100, 0, false, true});
     } else if (name == "circles") {
         for (int i = 0; i < count; ++i) {
             BodyDef d; d.x = (float(i) - count * .5f) * 1.5f; d.y = .5f; d.circle = true;
