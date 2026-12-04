@@ -229,6 +229,7 @@
     struct SolverIsland {
         std::size_t constraint_begin{}, constraint_end{};
         std::size_t joint_begin{}, joint_end{};
+        std::size_t body_begin{}, body_end{};
     };
     // Negative roots store component sizes. The solver and sleep passes use
     // this scratch at different times; neither retains a parent after grouping.
@@ -851,6 +852,16 @@
                 solve_island(i);
         if (adaptive)
             for (auto saved : saved_island_visits_) step_statistics_.velocity_constraint_visits_saved += saved;
+        const std::size_t total_saved_this_pass = [&]() -> std::size_t {
+            if (!adaptive) return 0;
+            std::size_t s = 0;
+            for (auto v : saved_island_visits_) s += v;
+            return s;
+        }();
+        const std::size_t planned_visits = order.size() * std::size_t(iters);
+        step_statistics_.contact_visits +=
+            planned_visits > total_saved_this_pass ? planned_visits - total_saved_this_pass : 0;
+        step_statistics_.iteration_count += std::size_t(iters);
         // Later contacts in a rigid substep may push a previously solved
         // support back into a wall. Restore just those closing velocities
         // before CCD advances the next window on the same manifolds.
@@ -870,6 +881,167 @@
         }
         end_velocity_buffer();
         step_statistics_.velocity_ms += milliseconds(start);
+    }
+    void solve_velocities_subset(const std::vector<std::size_t> &island_indices, float dt,
+                                 bool use_bias = true, bool post_integration = false,
+                                 int iteration_override = 0) {
+        if (island_indices.empty()) return;
+        auto start = detail_clock();
+        const int iters = iteration_override > 0 ? iteration_override : config_.solver_iterations;
+        soft_bias_ = use_bias && config_.contact_hertz > 0;
+        softness_ = soft_bias_ ? ContactSoftness::make(config_.contact_hertz, config_.contact_damping_ratio, dt)
+                               : ContactSoftness{};
+        static_softness_ = soft_bias_
+                               ? ContactSoftness::make(2.0f * config_.contact_hertz,
+                                                       config_.contact_damping_ratio, dt)
+                               : ContactSoftness{};
+        build_velocity_geometry_subset(island_indices, dt);
+        if (config_.interleave_joints && !joints_.empty())
+            prepare_hinge_velocities();
+        const float inv_dt = dt > 0.0f ? 1.0f / dt : 0.0f;
+        begin_velocity_buffer();
+        const auto &order = velocity_order();
+        const bool adaptive_tol = config_.velocity_tolerance > 0 && config_.contact_hertz <= 0 &&
+                                  config_.contact_stiffness <= 0 && iters > 1;
+        if (adaptive_tol) saved_island_visits_.assign(solver_islands_.size(), 0);
+        auto check_residual = [&](int iteration) {
+            return adaptive_tol && iteration % 2 == 0 && iteration + 1 < iters;
+        };
+        std::size_t subset_constraints = 0;
+        for (std::size_t idx : island_indices)
+            subset_constraints +=
+                solver_islands_[idx].constraint_end - solver_islands_[idx].constraint_begin;
+        auto solve_one = [&](std::size_t pos) {
+            const std::size_t index = island_indices[pos];
+            const auto &island = solver_islands_[index];
+            for (int iteration = 0; iteration < iters; ++iteration) {
+                for (std::size_t k = island.constraint_begin; k < island.constraint_end; ++k)
+                    solve_velocity(order[k]);
+                if (check_residual(iteration) && island.joint_begin == island.joint_end &&
+                    contacts_converged(order.data() + island.constraint_begin,
+                                       island.constraint_end - island.constraint_begin)) {
+                    saved_island_visits_[index] =
+                        (island.constraint_end - island.constraint_begin) *
+                        std::size_t(iters - iteration - 1);
+                    break;
+                }
+                if (!config_.interleave_joints)
+                    continue;
+                for (std::size_t k = island.joint_begin; k < island.joint_end; ++k) {
+                    const std::size_t ji = island_joints_[k];
+                    auto &joint = *joints_[ji];
+                    if (joint.kind == JointKind::Hinge)
+                        solve_hinge_direct(prepared_hinges_[ji], dt, inv_dt);
+                    else if (joint.spring_stiffness <= 0 || iteration == 0)
+                        joint.solve(dt);
+                }
+            }
+        };
+        if (config_.parallel_for && velocity_buffer_active_ && island_indices.size() > 1)
+            config_.parallel_for(island_indices.size(), solve_one);
+        else
+            for (std::size_t pos = 0; pos < island_indices.size(); ++pos)
+                solve_one(pos);
+        std::size_t saved_this_pass = 0;
+        if (adaptive_tol) {
+            for (std::size_t idx : island_indices)
+                saved_this_pass += saved_island_visits_[idx];
+            step_statistics_.velocity_constraint_visits_saved += saved_this_pass;
+        }
+        const std::size_t planned = subset_constraints * std::size_t(iters);
+        step_statistics_.contact_visits +=
+            planned > saved_this_pass ? planned - saved_this_pass : 0;
+        step_statistics_.iteration_count += std::size_t(iters);
+        if (use_bias && config_.single_detect && config_.ccd.enabled && config_.contact_hertz <= 0) {
+            for (std::size_t idx : island_indices) {
+                const auto &island = solver_islands_[idx];
+                for (std::size_t k = island.constraint_begin; k < island.constraint_end; ++k) {
+                    const auto ci = order[k];
+                    const auto &c = constraints_[ci];
+                    if (!c.event_contact ||
+                        (c.a->type != BodyType::Static && c.b->type != BodyType::Static))
+                        continue;
+                    const auto &g = velocity_geometry_[ci];
+                    for (int p = 0; p < c.count; ++p) {
+                        if (relative_speed(g, p, c.normal) + g.bias[p] >= 0) continue;
+                        solve_velocity(ci);
+                        break;
+                    }
+                }
+            }
+        }
+        end_velocity_buffer();
+        step_statistics_.velocity_ms += milliseconds(start);
+        (void)post_integration;
+    }
+    void build_velocity_geometry_for(std::size_t index, float dt, float gamma) {
+        auto &c = constraints_[index];
+        auto &g = velocity_geometry_[index];
+        float ma = inv_mass(*c.a), mb = inv_mass(*c.b), ia = inv_inertia(*c.a),
+              ib = inv_inertia(*c.b);
+        g.movable = ma + mb > 0;
+        g.tangent = {-c.normal.y, c.normal.x};
+        g.normal = c.normal;
+        g.a = c.a;
+        g.b = c.b;
+        g.slot_a = c.a->slot;
+        g.slot_b = c.b->slot;
+        g.inv_mass_a = ma;
+        g.inv_inertia_a = ia;
+        g.inv_mass_b = mb;
+        g.inv_inertia_b = ib;
+        g.friction = c.friction;
+        g.point_begin = c.point_begin;
+        g.count = c.count;
+        const Rot rot_a = contact_rotation(*c.a), rot_b = contact_rotation(*c.b);
+        for (int k = 0; k < c.count; ++k) {
+            const auto point = points_.at(std::size_t(c.point_begin + k));
+            g.ra[k] = rotate(point.local_a, rot_a);
+            g.rb[k] = rotate(point.local_b, rot_b);
+            g.bias[k] = 0;
+            if (soft_bias_ || config_.lightweight_substeps || config_.single_detect ||
+                config_.adaptive.enabled) {
+                const float separation = (c.b->center_of_mass(rot_b) + g.rb[k] -
+                                          c.a->center_of_mass(rot_a) - g.ra[k]).dot(c.normal);
+                if (separation > 0) {
+                    g.bias[k] = separation / dt;
+                } else if (soft_bias_) {
+                    const auto &soft = (ma == 0 || mb == 0) ? static_softness_ : softness_;
+                    g.bias[k] = std::max(-config_.max_position_correction / dt,
+                                         soft.bias_rate * std::min(0.0f, separation + .001f));
+                }
+            }
+            float na = g.ra[k].cross(c.normal), nb = g.rb[k].cross(c.normal),
+                  sa = g.ra[k].cross(g.tangent), sb = g.rb[k].cross(g.tangent);
+            g.normal_mass[k] = ma + mb + ia * na * na + ib * nb * nb + gamma;
+            const float tangent_mass = ma + mb + ia * sa * sa + ib * sb * sb + gamma;
+            g.normal_inv[k] = g.normal_mass[k] > 0 ? 1.0f / g.normal_mass[k] : 0.0f;
+            g.tangent_inv[k] = tangent_mass > 0 ? 1.0f / tangent_mass : 0.0f;
+        }
+        if (c.count == 2) {
+            float a0 = g.ra[0].cross(c.normal), a1 = g.ra[1].cross(c.normal),
+                  b0 = g.rb[0].cross(c.normal), b1 = g.rb[1].cross(c.normal);
+            g.k01 = ma + mb + ia * a0 * a1 + ib * b0 * b1;
+            g.determinant = g.normal_mass[0] * g.normal_mass[1] - g.k01 * g.k01;
+            g.inv_determinant = g.determinant > 1e-8f ? 1.0f / g.determinant : 0.0f;
+        }
+    }
+    void build_velocity_geometry_subset(const std::vector<std::size_t> &island_indices, float dt) {
+        const float gamma =
+            config_.contact_stiffness > 0 && config_.contact_hertz <= 0 && dt > 0
+                ? 1.0f / (dt * dt * config_.contact_stiffness)
+                : 0.0f;
+        if (active_constraints_.empty()) {
+            velocity_geometry_.clear();
+            return;
+        }
+        if (velocity_geometry_.size() < constraints_.size())
+            velocity_geometry_.resize(constraints_.size());
+        for (std::size_t idx : island_indices) {
+            const auto &island = solver_islands_[idx];
+            for (std::size_t k = island.constraint_begin; k < island.constraint_end; ++k)
+                build_velocity_geometry_for(island_constraints_[k], dt, gamma);
+        }
     }
     void build_velocity_geometry(float dt) {
         // Transforms and mass properties are constant throughout this velocity pass.

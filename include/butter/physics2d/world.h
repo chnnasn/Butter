@@ -78,6 +78,13 @@ class World {
         std::size_t color_builds{}, color_edges_reused{}, colored_contact_visits{}, mixed_packets{};
         std::size_t toi_refresh_windows{}, detection_passes{};
         double color_build_ms{}, packet_prepare_ms{}; // detailed_profiling only
+        // P0/Adaptive observability counters (never read by solver decisions).
+        std::size_t contact_visits{}, iteration_count{};
+        std::size_t fast_islands{}, slow_islands{}, promoted_islands{}, demoted_islands{};
+        std::size_t analytic_islands{}, analytic_fallbacks{};
+        std::size_t gated_narrow_skips{}, gated_ccd_skips{};
+        float max_island_residual{}, max_island_activity{};
+        double activity_ms{}, bucket_switch_ms{};
     };
     struct ContactDiagnostic {
         Body *a{}, *b{};
@@ -89,6 +96,17 @@ class World {
     // Optional first-error trace at post-integration detection and position updates.
     std::function<void(const ContactDiagnostic &)> on_contact_diagnostic;
     const StepStatistics &step_statistics() const { return step_statistics_; }
+    // Read-only sum of active normal impulses currently stored in contact points
+    // (always in `fast_window` units after step() when adaptive is enabled).
+    double total_active_normal_impulse() const {
+        double sum = 0.0;
+        for (auto ci : active_constraints_) {
+            const auto &c = constraints_[ci];
+            for (int k = 0; k < c.count; ++k)
+                sum += double(points_.hot[std::size_t(c.point_begin + k)].normal_impulse);
+        }
+        return sum;
+    }
     double simulation_time() const { return simulation_time_; }
 
     struct Config {
@@ -199,6 +217,32 @@ class World {
         // Detect once per frame, refreshing before projection on a new TOI pair
         // or CCD limit. Disable for full pre/post detection in standard windows.
         bool single_detect{true};
+        // Island-level dual-bucket adaptive substeps, cold-start support load
+        // warm-start seeding, and conservative motion-gated detection.
+        // Disabled by default: when `enabled == false`, the engine executes
+        // the exact pre-existing solver path bit-for-bit.
+        // Note: when `enabled == true`, `fast_substeps` overrides `Config::substeps`.
+        struct AdaptiveSolverConfig {
+            bool enabled{false};
+            int fast_substeps{4}; // Overrides Config::substeps when enabled == true.
+            int slow_substeps{1};
+            float promote_score{0.25f};
+            float demote_score{0.05f};
+            int demote_quiet_frames{12};
+            int min_island_contacts{1};
+            float impulse_residual_tolerance{0.02f};
+            bool analytic_load_warmstart{false};
+            int analytic_min_island_size{4};
+            int analytic_max_island_size{64};
+            float analytic_fallback_residual{0.35f};
+            bool motion_gated_detection{false};
+            int motion_gate_max_skip_frames{2}; // Hard upper bound on consecutive gated skips.
+        };
+        AdaptiveSolverConfig adaptive{};
+        // Opt-in previous-step transform capture for `sample_transform(body, alpha)`.
+        // Automatically active when `adaptive.enabled == true`; off by default so
+        // callers who do not use rendering interpolation pay zero per-step copy cost.
+        bool render_interpolation{false};
     };
     World() : World(Config{}) {}
     explicit World(const Config &config) : config_(config) {}
@@ -455,6 +499,7 @@ class World {
         move_slot(dirty_stamp_, index, last);
         move_slot(neighbors_, index, last);
         move_slot(fat_neighbors_, index, last);
+        move_adaptive_slot(index, last);
         // The views only exist once the broad phase has been synced. Writing the
         // moved body's partner list into a view that was never built is what a
         // body destroyed out of a freshly built scene would do.
@@ -515,6 +560,8 @@ class World {
         // New step, new hash epoch: every shape is hashed at most once from here
         // until the next step, however many contacts reference it.
         ++hash_epoch_;
+        if (config_.adaptive.enabled || config_.render_interpolation)
+            capture_prev_transforms();
         refresh_joint_filter();
         auto cache_start = detail_clock();
         invalidate_edited_contacts();
@@ -529,7 +576,9 @@ class World {
         // they carry between frames, so every window warm starts from the
         // equilibrium its predecessor reached. `Config::substeps` defaults to
         // 1, matching an explicit single-window step bit for bit.
-        const int substeps = std::clamp(config_.substeps, 1, kMaxSubsteps);
+        const int substeps = config_.adaptive.enabled
+                                 ? std::clamp(config_.adaptive.fast_substeps, 1, kMaxSubsteps)
+                                 : std::clamp(config_.substeps, 1, kMaxSubsteps);
         const float window = dt / float(substeps);
         if (all_sleeping_ && joints_.empty() && !joint_filter_changed_ && !contact_filter &&
             !broadphase_dirty_ && !contacts_stale_ && dirty_bodies_.empty() &&
@@ -568,7 +617,9 @@ class World {
                 return;
             }
         }
-        if ((config_.lightweight_substeps || config_.single_detect) && substeps > 1) {
+        if (config_.adaptive.enabled) {
+            advance_adaptive(dt);
+        } else if ((config_.lightweight_substeps || config_.single_detect) && substeps > 1) {
             advance_lightweight(dt, substeps);
         } else {
             for (int s = 0; s < substeps; ++s)
@@ -634,6 +685,23 @@ class World {
             float distance = std::numeric_limits<float>::max()) const {
         return raycast_impl(origin, direction, distance, true);
     }
+    // P4: Read-only rendering interpolation between previous and current step
+    // poses (shortest-arc rotation). Physics code never calls this method;
+    // `Body::transform` remains the sole physical ground truth.
+    Transform sample_transform(const Body &body, float alpha) const {
+        const float t = std::clamp(alpha, 0.0f, 1.0f);
+        if (body.slot >= prev_transforms_.size())
+            return body.transform;
+        const Transform &a = prev_transforms_[body.slot];
+        const Transform &b = body.transform;
+        constexpr float kPi = 3.14159265358979323846f;
+        constexpr float kTwoPi = 2.0f * kPi;
+        float diff = std::fmod(b.angle - a.angle, kTwoPi);
+        if (diff > kPi) diff -= kTwoPi;
+        if (diff < -kPi) diff += kTwoPi;
+        return Transform{a.position + (b.position - a.position) * t, a.angle + diff * t};
+    }
+
     std::function<void(Body &, Body &, bool)> on_trigger;
 
   private:
@@ -642,6 +710,8 @@ class World {
 #include "butter/physics2d/detail/world_contacts.h"
 #include "butter/physics2d/detail/world_solver.h"
 #include "butter/physics2d/detail/world_broadphase.h"
+#include "butter/physics2d/detail/world_adaptive.h"
+#include "butter/physics2d/detail/support_load.h"
 #undef BUTTER_PHYSICS2D_WORLD_IMPL
 };
 

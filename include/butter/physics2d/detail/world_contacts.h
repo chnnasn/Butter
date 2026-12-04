@@ -1121,11 +1121,16 @@
         moved_list.clear();
         for (std::size_t list = 0; list < 2; ++list) {
             const auto &indices = list ? dirty_bodies_ : edited_bodies_;
-            for (std::size_t index : indices)
+            for (std::size_t index : indices) {
+                if (list == 1 && try_motion_gate_slow_body(index)) {
+                    ++step_statistics_.gated_narrow_skips;
+                    continue;
+                }
                 if (index < refresh_stamp_.size() && refresh_stamp_[index] != stamp) {
                     refresh_stamp_[index] = stamp;
                     moved_list.push_back(index);
                 }
+            }
         }
         if (moved_list.empty())
             return false;
@@ -1307,11 +1312,15 @@
                     return p.generation != cache_generation_;
                 });
             constraints_.resize(persistent_count_);
+            if (config_.adaptive.enabled && config_.adaptive.motion_gated_detection)
+                capture_detect_transforms_all();
             finish_contact_build(start, cache_before, dt, warm);
             return;
         }
         if (!full_refresh && refresh_moved_contacts(dt, warm)) {
             ++step_statistics_.refreshed_contact_steps;
+            if (config_.adaptive.enabled && config_.adaptive.motion_gated_detection)
+                capture_detect_transforms_for(moved_bodies_);
             finish_contact_build(start, cache_before, dt, warm);
             return;
         }
@@ -1328,6 +1337,8 @@
         });
         step_statistics_.pairs_ms += milliseconds(t_pairs);
         points_live_ = points_.size();
+        if (config_.adaptive.enabled && config_.adaptive.motion_gated_detection)
+            capture_detect_transforms_all();
         finish_contact_build(start, cache_before, dt, warm);
     }
     // Re-apply the impulses accumulated by the previous solve to the velocities.

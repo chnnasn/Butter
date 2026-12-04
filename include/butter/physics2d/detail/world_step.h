@@ -178,6 +178,73 @@
         step_statistics_.position_ms += milliseconds(position_start);
         return joint_moved || initial_corrections != step_statistics_.position_corrections;
     }
+    bool solve_positions_subset(const std::vector<std::size_t> &island_indices, float dt,
+                                bool lightweight) {
+        if (island_indices.empty()) return false;
+        bool joint_moved = false;
+        const auto initial_corrections = step_statistics_.position_corrections;
+        auto position_start = detail_clock();
+        const bool guard_joints = config_.ccd.enabled && obstacle_tree_.size() > 0;
+        for (std::size_t idx : island_indices) {
+            const SolverIsland &island = solver_islands_[idx];
+            const bool jointed = island.joint_begin != island.joint_end;
+            int sweeps = config_.position_iterations;
+            if (sweeps <= 0) {
+                sweeps = lightweight ? std::min(config_.solver_iterations, 3)
+                                     : (sweeps < 0 && !jointed ? std::min(config_.solver_iterations, 4)
+                                                               : config_.solver_iterations);
+            }
+            const bool buffered = (lightweight || config_.substeps <= 1) && !jointed &&
+                                  config_.contact_hertz <= 0 &&
+                                  island.constraint_end - island.constraint_begin > 1;
+            if (buffered) {
+                prepare_position_bodies(island);
+                buffered_relaxation_ = config_.position_relaxation;
+                if (config_.position_iterations < 0 && sweeps < config_.solver_iterations)
+                    buffered_relaxation_ *= float(config_.solver_iterations) / float(sweeps);
+            }
+            for (int iteration = 0; iteration < sweeps; ++iteration) {
+                const auto corrections_before = step_statistics_.position_corrections;
+                for (std::size_t k = island.joint_begin; k < island.joint_end; ++k) {
+                    auto &joint = *joints_[island_joints_[k]];
+                    if (joint.spring_stiffness > 0)
+                        continue;
+                    auto ta = joint.a->transform, tb = joint.b->transform;
+                    if (joint.kind == JointKind::Hinge)
+                        static_cast<HingeJoint &>(joint).solve_position_fast();
+                    else
+                        joint.solve_position(dt);
+                    if (guard_joints) {
+                        if (joint.a->is_dynamic())
+                            guard_projection(*joint.a, ta, body_projection_radius(joint.a->slot));
+                        if (joint.b->is_dynamic())
+                            guard_projection(*joint.b, tb, body_projection_radius(joint.b->slot));
+                    }
+                    if (lightweight && (!same_transform(ta, joint.a->transform) ||
+                                        !same_transform(tb, joint.b->transform)))
+                        joint_moved = true;
+                    if (!config_.track_direct_field_writes) {
+                        if (joint.a->is_dynamic())
+                            engine_mutations_.mark(joint.a->slot);
+                        if (joint.b->is_dynamic())
+                            engine_mutations_.mark(joint.b->slot);
+                    }
+                }
+                if (buffered) {
+                    for (std::size_t k = island.constraint_begin; k < island.constraint_end; ++k)
+                        solve_position<true>(constraints_[island_constraints_[k]],
+                                             lightweight || iteration + 1 == sweeps);
+                } else if (config_.contact_hertz <= 0)
+                    for (std::size_t k = island.constraint_begin; k < island.constraint_end; ++k)
+                        solve_position(constraints_[island_constraints_[k]]);
+                if (!jointed && step_statistics_.position_corrections == corrections_before)
+                    break;
+            }
+            if (buffered) finish_position_bodies();
+        }
+        step_statistics_.position_ms += milliseconds(position_start);
+        return joint_moved || initial_corrections != step_statistics_.position_corrections;
+    }
     // Lightweight sub-stepping builds contact manifolds and solver islands
     // once per frame. Moving obstacles are refiled at their new poses. Each
     // substep performs force integration, velocity solve, position advance and
