@@ -2,7 +2,7 @@
 
 #include <span>
 
-#include "butter/core/material.h"
+#include "butter/material.h"
 #include "butter/physics3d/broadphase.h"
 #include "butter/physics3d/ccd.h"
 #include "butter/physics3d/detail/body.h"

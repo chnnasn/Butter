@@ -20,12 +20,10 @@ optimization and [benchmark results](#2d-benchmark-report-2026-09-21) concern 2D
 #include <butter/butter.h>
 #include <iostream>
 
-using namespace butter;
-using namespace butter::math;
+using namespace butter::physics3d;
 
 int main() {
     World world;
-    world.gravity = {0, -9.81f, 0};
 
     world.create_body()
         .static_body()
@@ -43,7 +41,7 @@ int main() {
 
     for (int i = 0; i < 120; ++i) {
         world.step(1.0f / 60.0f);
-        std::cout << ball.position.y << "\n";
+        std::cout << ball.transform.position.y << "\n";
     }
 }
 ```
@@ -67,14 +65,14 @@ Tests use lightweight assertions and do not depend on third-party frameworks.
 | `test_collision` | Sphere-sphere, sphere-box, box-box, separation |
 | `test_world` | Gravity, raycast, resting ball |
 | `test_features` | Impulse-at-point, collision filtering, damping |
-| `test_pbd` | PBD gravity, contact projection, friction and stacks |
+| `test_position_solver` | Gravity, contact projection, friction and stacks |
 | `test_triggers` | Trigger enter/exit, direction and destruction cleanup |
 | `test_shapes` | Capsule, convex and indexed-triangle narrow phase |
-| `test_broadphase` | Spatial-hash broadphase, AABB query and large proxies |
+| `test_broadphase` | Dynamic-tree broadphase, AABB query and large proxies |
 | `test_2d` | 2D bodies, collisions, queries and constraints |
 | `test_2d_ccd` | Thin walls, angular/offset sweeps, compound position corrections, 4–64 vertex polygons and failure isolation |
 | `test_2d_engine` | Explicit fixtures, engine integration and contact lifecycle |
-| `test_3d_namespace` | Explicit 3D namespace compatibility |
+| `test_3d_namespace` | Standalone public 3D header |
 | `test_2d_stability` | Large landings, long resting stacks and connected wake/sleep |
 | `test_2d_tomcat_stack` | Original TomCat box parameters, time advancement and floor checks |
 | `test_2d_tomcat_circles` | 1,000-circle TomCat regression (runs `test_2d_tomcat_stack 1000 circles`) |
@@ -98,95 +96,20 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-## Modules
+## 3D API
 
-- `butter/math` - Vectors, matrices, quaternions, transforms, AABB
-- `butter/core` - World, body, builder, material, events
-- `butter/shapes` - Sphere, box, capsule, convex, indexed mesh, collision detection
-- `butter/physics2d` - 2D circle, box, polygon, gravity and impulse contacts
-- `butter/physics3d` - Explicit 3D facade over the existing Butter API
-- `butter/constraints` - Distance, spring, hinge joints
-- `butter/query` - Raycast and overlap queries
+Use `butter::physics3d::World` with either `<butter/physics3d/butter3d.h>` or the umbrella header `<butter/butter.h>`. Both expose the same engine. Link the header-only CMake target `butter::physics3d`. The legacy `butter::World` and its collider hierarchy have been removed.
 
-## Broadphase, PBD, triggers and collision shapes
-
-World enables a dynamic spatial-hash broadphase by default. Aggregate body
-AABBs are inserted into cells, then exact AABB and narrow-phase tests remove
-false positives. Very large ground-like proxies automatically use a bounded
-large-proxy fallback. Tune it per scene:
+Use `body.transform.position` and `body.transform.rotation` for the pose. Inspect the default shape through `body.shape` or attach multiple shapes using `World::create_empty_body` and `World::add_fixture`. Configure gravity and the fixed time step through `World::Config`. Collision impulses are reported through `on_post_solve`, and `on_trigger` reports overlap transitions. The broadphase uses a dynamic AABB tree. Triangle meshes have a local BVH.
 
 ```cpp
-World::Config config;
-config.enable_broadphase = true;
-config.broadphase_cell_size = 2.0f;
-config.broadphase_fat_margin = 0.05f;
-World world(config);
-
-auto& hull = world.create_body().dynamic()
-    .convex({{-1, 0, -1}, {1, 0, -1}, {0, 1, 0}, {0, 0, 1}})
-    .build();
-
-std::vector<Vec3> vertices{{-10, 0, -10}, {10, 0, -10},
-                           {10, 0, 10}, {-10, 0, 10}};
-std::vector<MeshCollider::Triangle> triangles{{0, 1, 2}, {0, 2, 3}};
-world.create_body().static_body().mesh(std::move(vertices), std::move(triangles)).build();
+using namespace butter::physics3d;
+World world(World::Config::game_default());
+world.on_trigger = [](Body& a, Body& b, bool entering) { /* handle transition */ };
+world.create_body().static_body().sphere(3.0f).trigger().build();
 ```
 
-`ConvexCollider` treats its point set as a convex hull through support mapping
-(GJK/EPA). `MeshCollider` uses indexed triangle narrow phase for sphere, capsule,
-box, convex and mesh pairs. Trigger callbacks are transition-based:
-`event.is_enter` is emitted on entry and `event.is_exit` on exit; persistent
-overlaps do not generate a callback every frame.
-
-`broadphase_candidate_count()` reports the number of body pairs emitted by
-the latest broadphase pass. `broadphase_max_cells_per_body` bounds how many
-grid cells one body may occupy, so a large floor cannot flood the hash table.
-
-PBD and trigger lifecycle can be configured explicitly:
-
-```cpp
-World::Config config;
-config.solver_mode = World::SolverMode::PBD;
-config.position_iterations = 8;
-World world(config);
-
-world.on_trigger = [](const TriggerEvent& event) {
-    if (event.is_enter) std::cout << "enter\n";
-    if (event.is_exit)  std::cout << "exit\n";
-};
-
-world.create_body().static_body().at(0, 1, 0)
-    .sphere(3.0f).trigger().build();
-```
-
-Capsule tests use a finite segment plus radius (including capsule-box and
-capsule-mesh cases). Convex data is solved with GJK/EPA. Mesh collision uses
-indexed triangles with closest-point, SAT and GJK tests; invalid or degenerate
-triangles are ignored. Collider offsets and rotated OBB AABBs are evaluated in
-body-local transforms. Persistent trigger overlaps remain quiet after enter.
-
-The spatial hash is currently a body-level broadphase. A mesh's narrow phase
-walks its indexed triangles; an internal mesh BVH is a planned optimization
-for very large meshes.
-
-## Verification
-
-```bash
-cmake --build build --config Release
-ctest --test-dir build -C Release --output-on-failure
-```
-
-The suite is 28 CTest cases (27 binaries) and passes in both Release and Debug.
-These are repository regressions, separate from the external benchmark below. On
-Windows, inspect the PBD crate stack and explosion demo with:
-
-```powershell
-cmake --build build --config Release --target exploding_crates
-.\build\examples\Release\exploding_crates.exe
-```
-
-The demo settles a gravity-driven stack before an automatic blast. Press
-`Space` to repeat the blast, `R` to reset, and `P` to pause.
+The 3D CTest targets cover stability, CCD, meshes, joints, lifetime, runtime, geometry and solver behavior.
 
 ## 2D module
 
@@ -546,7 +469,7 @@ dependency and is never vendored into Butter.
 - Impulse solver, friction, position correction
 - Contact angular velocity so spinning bodies are slowed by friction
 - Collision filtering, linear/angular damping, sleeping
-- PBD solver mode, dynamic spatial-hash broadphase, trigger enter/exit state
+- Dynamic AABB-tree broadphase, trigger enter/exit state
 - Capsule, convex (GJK/EPA) and indexed triangle mesh narrow-phase collision
 - Explosion + dynamic fracture demo
 - 2D convex CCD, persistent contact manifolds, warm starting and connected sleeping
@@ -568,7 +491,7 @@ dependency and is never vendored into Butter.
 
 ### Near-term
 
-- Extend CCD to 3D, and to 2D meshes
+- Extend CCD coverage for 2D meshes
 - Better stacking stability and contact quality
 - Reduce dense-contact detection and cache overhead with matched-activity benchmarks
 - Preserve thin-wall CCD and long-term stability while optimizing serial work

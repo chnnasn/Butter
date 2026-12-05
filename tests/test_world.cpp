@@ -3,8 +3,7 @@
 #include <cmath>
 #include <iostream>
 
-using namespace butter;
-using namespace butter::math;
+using namespace butter::physics3d;
 
 static int failures = 0;
 
@@ -18,12 +17,12 @@ static void check(bool condition, const char* message) {
 int main() {
     {
         World world;
-        world.gravity = {0, -10, 0};
+        world.mutable_config().gravity = {0, -10, 0};
 
         auto& body = world.create_body()
             .dynamic()
             .at(0, 0, 0)
-            .mass(1.0f)
+            .damping(0, 0).mass(1.0f)
             .build();
 
         world.step(1.0f);
@@ -40,7 +39,7 @@ int main() {
             .build();
 
         auto hit = world.raycast({0, 5, 0}, {0, -1, 0}, 10.0f);
-        check(hit.has_value() && hit->hit, "raycast hits box");
+        check(hit.has_value(), "raycast hits box");
         if (hit) {
             check(std::abs(hit->point.y - 1.0f) < 1.0e-4f, "raycast hit point");
             check(std::abs(hit->normal.y - 1.0f) < 1.0e-4f, "raycast hit normal");
@@ -55,7 +54,7 @@ int main() {
         World world;
         world.create_body()
             .static_body()
-            .capsule(0.5f, 4.0f)
+            .capsule(0.5f, 2.0f)
             .build();
 
         const auto empty_corner = world.raycast({1.2f, 0.0f, -5.0f},
@@ -64,7 +63,7 @@ int main() {
               "raycast rejects the empty corner of a long capsule");
         const auto barrel = world.raycast({0.0f, 0.0f, -5.0f},
                                           {0, 0, 1}, 10.0f);
-        check(barrel.has_value() && barrel->hit,
+        check(barrel.has_value(),
               "raycast hits the finite capsule barrel");
         if (barrel) {
             check(std::abs(barrel->distance - 4.5f) < 1.0e-3f,
@@ -88,7 +87,7 @@ int main() {
         for (int i = 0; i < 240; ++i) {
             world.step(1.0f / 60.0f);
         }
-        check(ball.position.y > 0.0f && ball.position.y < 2.0f,
+        check(ball.transform.position.y > 0.0f && ball.transform.position.y < 2.0f,
               "ball rests near the ground after simulation");
     }
 

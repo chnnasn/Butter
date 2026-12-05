@@ -2,8 +2,7 @@
 
 #include <iostream>
 
-using namespace butter;
-using namespace butter::math;
+using namespace butter::physics3d;
 
 static int failures = 0;
 
@@ -25,12 +24,12 @@ int main() {
         .friction(0.4f)
         .build();
 
-    check(body.position == Vec3{1, 2, 3}, "builder sets position");
-    check(std::abs(body.mass() - 5.0f) < 1.0e-6f, "builder sets mass");
+    check(body.transform.position == Vec3{1, 2, 3}, "builder sets position");
+    check(std::abs(body.mass - 5.0f) < 1.0e-6f, "builder sets mass");
     check(body.is_dynamic(), "builder creates dynamic body");
-    check(body.colliders().size() == 1, "builder adds one collider");
-    check(body.colliders()[0]->type() == Collider::Type::Box, "builder adds box collider");
-    check(std::abs(body.colliders()[0]->material.friction - 0.4f) < 1.0e-6f,
+    check(body.use_default_shape && body.fixtures.empty(), "builder adds one collider");
+    check(std::holds_alternative<Box>(body.shape), "builder adds box collider");
+    check(std::abs(body.material.friction - 0.4f) < 1.0e-6f,
           "builder sets material friction");
 
     body.apply_impulse({0, 10, 0});
@@ -42,7 +41,7 @@ int main() {
         .box(10, 0.5f, 10)
         .build();
     check(static_body.is_static(), "builder creates static body");
-    check(static_body.inverse_mass() == 0.0f, "static body has zero inverse mass");
+    check(static_body.inverse_mass == 0.0f, "static body has zero inverse mass");
 
     if (failures == 0) {
         std::cout << "test_body: OK\n";

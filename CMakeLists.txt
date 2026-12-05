@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(butter VERSION 0.1.0 LANGUAGES CXX)
+project(butter VERSION 0.1.0 DESCRIPTION "Butter physics2d and physics3d engines" LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -7,6 +7,11 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_library(butter INTERFACE)
 add_library(butter::butter ALIAS butter)
+
+add_library(butter_physics3d INTERFACE)
+set_target_properties(butter_physics3d PROPERTIES EXPORT_NAME physics3d)
+target_link_libraries(butter_physics3d INTERFACE butter)
+add_library(butter::physics3d ALIAS butter_physics3d)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -21,7 +26,7 @@ if(MSVC)
     target_compile_options(butter INTERFACE /utf-8)
 endif()
 
-option(BUTTER_ENABLE_AVX2_PACKETS "Build for CPUs supporting AVX2, with eight-lane 2D contact packets" OFF)
+option(BUTTER_ENABLE_AVX2_PACKETS "Build for CPUs supporting AVX2, with eight-lane 2D and 3D contact packets" OFF)
 if(BUTTER_ENABLE_AVX2_PACKETS)
     target_compile_definitions(butter INTERFACE BUTTER_ENABLE_AVX2_PACKETS)
     if(MSVC)
@@ -37,7 +42,7 @@ option(BUTTER_BUILD_BENCHMARKS "Build benchmarks" OFF)
 option(BUTTER_INSTALL "Generate install target and CMake package config" ${PROJECT_IS_TOP_LEVEL})
 
 if(BUTTER_INSTALL)
-    install(TARGETS butter EXPORT ButterTargets)
+    install(TARGETS butter butter_physics3d EXPORT ButterTargets)
     install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
     install(EXPORT ButterTargets
         FILE ButterTargets.cmake

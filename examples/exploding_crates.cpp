@@ -1,6 +1,6 @@
 #include <GLFW/glfw3.h>
 
-#include <butter/butter.h>
+#include <butter/physics3d/butter3d.h>
 
 #include <algorithm>
 #include <chrono>
@@ -13,8 +13,7 @@
 #include <string>
 #include <vector>
 
-using namespace butter;
-using namespace butter::math;
+using namespace butter::physics3d;
 
 namespace {
 
@@ -55,14 +54,17 @@ public:
 
     float maximum_speed() {
         float maximum = 0.0f;
-        for (auto& body : world_.bodies()) {
-            maximum = std::max(maximum, body.velocity.length());
-        }
+        for (const auto& crate : crates_) maximum = std::max(maximum, crate.body->velocity.length());
+        for (const auto& piece : debris_) maximum = std::max(maximum, piece.body->velocity.length());
         return maximum;
     }
 
     void reset() {
-        world_ = World{};
+        auto cfg = World::Config::game_default();
+        cfg.fixed_timestep = 1.0f / 120.0f;
+        cfg.position_iterations = 4;
+        cfg.solver_mode = SolverMode::PBD;
+        world_ = World(cfg);
         crates_.clear();
         debris_.clear();
         flashes_.clear();
@@ -70,8 +72,19 @@ public:
         shake_ = 0.0f;
         blast_time_ = 0.0f;
         elapsed_ = 0.0f;
+        accumulator_ = 0.0f;
         auto_detonate_time_ = 3.0f;
         build();
+    }
+
+    void advance(float dt) {
+        accumulator_ += dt;
+        constexpr float step = 1.0f / 120.0f;
+        while (accumulator_ >= step) {
+            apply_blast_force(step);
+            world_.step(step);
+            accumulator_ -= step;
+        }
     }
 
     void tick(float dt) {
@@ -132,17 +145,12 @@ public:
 
         for (auto it = crates_.begin(); it != crates_.end();) {
             Body& body = *it->body;
-            if (body.is_destroyed()) {
-                it = crates_.erase(it);
-                continue;
-            }
-
-            const Vec3 impulse = explosion_impulse(body.position);
+            const Vec3 impulse = explosion_impulse(body.transform.position);
             if (impulse.length() > fracture_threshold) {
                 fracture_crate(*it, impulse);
                 it = crates_.erase(it);
             } else {
-                body.apply_impulse_at_point(impulse, body.position);
+                body.apply_impulse_at_point(impulse, body.transform.position);
                 ++it;
             }
         }
@@ -159,7 +167,7 @@ public:
         constexpr float radius = 9.0f;
 
         auto push = [&](Body& body) {
-            Vec3 delta = body.position - blast_center_;
+            Vec3 delta = body.transform.position - blast_center_;
             const float distance = std::max(0.3f, delta.length());
             if (distance > radius) return;
 
@@ -169,32 +177,20 @@ public:
             // Pressure is radial and deterministic. Torque should come from
             // the body's contact geometry, not a new random direction every
             // frame, so the result remains reproducible and explainable.
-            const Vec3 force = (radial * falloff + Vec3{0, falloff * 0.12f, 0}) * body.mass();
+            const Vec3 force = (radial * falloff + Vec3{0, falloff * 0.12f, 0}) * body.mass;
             body.apply_force(force);
         };
 
         for (auto& crate : crates_) {
-            if (crate.body && !crate.body->is_destroyed()) push(*crate.body);
+            if (crate.body) push(*crate.body);
         }
         for (auto& piece : debris_) {
-            if (piece.body && !piece.body->is_destroyed()) push(*piece.body);
+            if (piece.body) push(*piece.body);
         }
     }
 
 private:
     void build() {
-        world_.gravity = {0, -9.81f, 0};
-        world_.config.enable_sleeping = true;
-        world_.config.sleep_threshold = 0.15f;
-
-        // A 120 Hz fixed step with four PBD passes is a good interactive
-        // compromise for this 48-body demonstration. The world remains
-        // deterministic while avoiding the 240 Hz * 8-pass CPU cliff.
-        world_.config.fixed_timestep = 1.0f / 120.0f;
-        world_.config.velocity_iterations = 4;
-        world_.config.position_iterations = 4;
-        world_.config.solver_mode = World::SolverMode::PBD;
-
         ground_ = &world_.create_body()
             .static_body()
             .at(0, 0, 0)
@@ -240,7 +236,7 @@ private:
                     // comes from real contact/friction impulses; injecting a
                     // large initial tilt into a position-only stack solver
                     // creates artificial energy before the demo begins.
-                    body.rotation = Quat::identity();
+                    body.transform.rotation = Quat::identity();
                     crates_.push_back({&body, half});
                 }
             }
@@ -249,13 +245,13 @@ private:
 
     void fracture_crate(const Crate& crate, const Vec3& impulse) {
         Body& original = *crate.body;
-        const Vec3 position = original.position;
+        const Vec3 position = original.transform.position;
         const Vec3 velocity = original.velocity;
         const Vec3 angular_velocity = original.angular_velocity;
-        const Quat rotation = original.rotation;
-        const float mass = original.mass();
+        const Quat rotation = original.transform.rotation;
+        const float mass = original.mass;
 
-        world_.destroy(original);
+        world_.destroy_body(original);
 
         std::uniform_real_distribution<float> unit(0.0f, 1.0f);
         const int fragment_count = std::clamp(static_cast<int>(impulse.length() / 20.0f), 6, 10);
@@ -265,7 +261,7 @@ private:
             // Place fragments on a deterministic compact ring. Their spread
             // comes from the fracture geometry and subsequent contacts, not
             // from an unrelated random velocity kick.
-            const float angle = (2.0f * pi * static_cast<float>(i)) /
+            const float angle = (2.0f * kPi * static_cast<float>(i)) /
                                 static_cast<float>(fragment_count);
             const float ring = 0.34f + 0.05f * static_cast<float>(i % 3);
             const Vec3 offset{std::cos(angle) * ring,
@@ -285,7 +281,7 @@ private:
                 .build();
             fragment.linear_damping = 0.3f;
             fragment.angular_damping = 0.9f;
-            fragment.rotation = rotation *
+            fragment.transform.rotation = rotation *
                 Quat::from_euler(std::sin(angle) * 0.25f,
                                  std::cos(angle) * 0.25f,
                                  std::sin(angle * 0.5f) * 0.18f);
@@ -315,6 +311,7 @@ private:
     float blast_time_ = 0.0f;
     Vec3 blast_center_{0.0f, 2.0f, 0.0f};
     float elapsed_ = 0.0f;
+    float accumulator_ = 0.0f;
     float auto_detonate_time_ = 0.0f;
 };
 
@@ -346,7 +343,7 @@ void update_window_title(App& app, float dt) {
     }
     title << " | t=" << std::fixed << std::setprecision(1)
           << app.scene.elapsed() << "s"
-          << " | dynamic=" << app.scene.world().dynamic_body_count()
+          << " | dynamic=" << (app.scene.crates().size() + app.scene.debris().size())
           << " | vmax=" << std::setprecision(2) << app.scene.maximum_speed();
     glfwSetWindowTitle(app.window, title.str().c_str());
 }
@@ -486,7 +483,7 @@ void render(const ExplosionScene& scene, const Camera& camera) {
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
     const float aspect = static_cast<float>(width) / static_cast<float>(height);
-    const float fov = 45.0f * (pi / 180.0f);
+    const float fov = 45.0f * (kPi / 180.0f);
     const float near_plane = 0.1f;
     const float top = near_plane * std::tan(fov * 0.5f);
     glFrustum(-top * aspect, top * aspect, -top, top, near_plane, 500.0);
@@ -494,8 +491,8 @@ void render(const ExplosionScene& scene, const Camera& camera) {
     glMatrixMode(GL_MODELVIEW);
     glLoadIdentity();
     glTranslatef(0.0f, 0.0f, -camera.dist);
-    glRotatef(camera.pitch * (180.0f / pi), 1.0f, 0.0f, 0.0f);
-    glRotatef(camera.yaw * (180.0f / pi), 0.0f, 1.0f, 0.0f);
+    glRotatef(camera.pitch * (180.0f / kPi), 1.0f, 0.0f, 0.0f);
+    glRotatef(camera.yaw * (180.0f / kPi), 0.0f, 1.0f, 0.0f);
 
     // Camera shake from the blast.
     const float shake = scene.shake();
@@ -510,7 +507,7 @@ void render(const ExplosionScene& scene, const Camera& camera) {
     glDisable(GL_BLEND);
 
     // Ground.
-    const Vec3 ground_pos = scene.ground_body()->position;
+    const Vec3 ground_pos = scene.ground_body()->transform.position;
     glPushMatrix();
     glTranslatef(ground_pos.x, ground_pos.y, ground_pos.z);
     draw_cube({20.0f, 0.5f, 20.0f}, {0.28f, 0.28f, 0.32f});
@@ -519,20 +516,20 @@ void render(const ExplosionScene& scene, const Camera& camera) {
 
     // Crates.
     for (const auto& crate : scene.crates()) {
-        if (!crate.body || crate.body->is_destroyed()) continue;
+        if (!crate.body) continue;
         const float speed = crate.body->velocity.length();
         const Vec3 color = speed > 3.0f ? Vec3{1.0f, 0.45f, 0.10f}
                                         : Vec3{0.78f, 0.42f, 0.12f};
-        set_model_transform(crate.body->position, crate.body->rotation);
+        set_model_transform(crate.body->transform.position, crate.body->transform.rotation);
         draw_cube(crate.half, color);
         glPopMatrix();
     }
 
     // Debris fragments.
     for (const auto& piece : scene.debris()) {
-        if (!piece.body || piece.body->is_destroyed()) continue;
+        if (!piece.body) continue;
         const Vec3 color{0.95f, 0.55f, 0.15f};
-        set_model_transform(piece.body->position, piece.body->rotation);
+        set_model_transform(piece.body->transform.position, piece.body->transform.rotation);
         draw_cube(piece.half, color);
         glPopMatrix();
     }
@@ -558,7 +555,7 @@ void render(const ExplosionScene& scene, const Camera& camera) {
         glColor4f(1.0f, 0.85f, 0.55f, fade * 0.8f);
         glBegin(GL_LINE_LOOP);
         for (int i = 0; i < 140; ++i) {
-            const float a = static_cast<float>(i) / 140.0f * 2.0f * pi;
+            const float a = static_cast<float>(i) / 140.0f * 2.0f * kPi;
             glVertex3f(flash.position.x + std::cos(a) * radius,
                        flash.position.y,
                        flash.position.z + std::sin(a) * radius);
@@ -569,7 +566,7 @@ void render(const ExplosionScene& scene, const Camera& camera) {
         glColor4f(1.0f, 1.0f, 0.9f, fade * 0.5f);
         glBegin(GL_LINE_LOOP);
         for (int i = 0; i < 140; ++i) {
-            const float a = static_cast<float>(i) / 140.0f * 2.0f * pi;
+            const float a = static_cast<float>(i) / 140.0f * 2.0f * kPi;
             glVertex3f(flash.position.x + std::cos(a) * radius * 0.82f,
                        flash.position.y + 0.1f,
                        flash.position.z + std::sin(a) * radius * 0.82f);
@@ -623,8 +620,7 @@ int main() {
         frame_dt = std::clamp(frame_dt, 0.0f, 0.05f);
 
         if (!app.paused) {
-            app.scene.apply_blast_force(frame_dt);
-            app.scene.world().step(frame_dt * app.time_scale);
+            app.scene.advance(frame_dt * app.time_scale);
         }
         app.scene.tick(app.paused ? 0.0f : frame_dt);
         update_window_title(app, frame_dt);

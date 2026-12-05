@@ -1,13 +1,11 @@
-#include <butter/butter.h>
+#include <butter/physics3d/butter3d.h>
 
 #include <iostream>
 
-using namespace butter;
-using namespace butter::math;
+using namespace butter::physics3d;
 
 int main() {
     World world;
-    world.gravity = {0, -9.81f, 0};
 
     world.create_body()
         .static_body()
@@ -22,11 +20,7 @@ int main() {
         .bounciness(0.5f)
         .build();
 
-    auto hit = world.raycast()
-        .from(0, 10, 0)
-        .toward(0, -1, 0)
-        .max_distance(20)
-        .first();
+    auto hit = world.raycast({0, 10, 0}, {0, -1, 0}, 20);
 
     if (hit) {
         std::cout << "射线命中: " << hit->point.y << "\n";
@@ -36,6 +30,6 @@ int main() {
         world.step(1.0f / 60.0f);
     }
 
-    std::cout << "球最终高度: " << ball.position.y << "\n";
+    std::cout << "球最终高度: " << ball.transform.position.y << "\n";
     return 0;
 }

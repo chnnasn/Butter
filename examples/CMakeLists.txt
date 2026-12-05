@@ -1,7 +1,9 @@
-foreach(example_name hello_butter falling_boxes chain playground physics2d_playground)
+foreach(example_name hello_butter falling_boxes chain playground)
     add_executable(${example_name} ${example_name}.cpp)
-    target_link_libraries(${example_name} PRIVATE butter)
+    target_link_libraries(${example_name} PRIVATE butter::physics3d)
 endforeach()
+add_executable(physics2d_playground physics2d_playground.cpp)
+target_link_libraries(physics2d_playground PRIVATE butter)
 
 # Optional GLFW example. GLFW is treated as an external dependency and is never
 # vendored into Butter. Point BUTTER_GLFW_DIR at a GLFW source tree (for example
@@ -23,7 +25,7 @@ if(BUTTER_GLFW_DIR AND EXISTS "${BUTTER_GLFW_DIR}/CMakeLists.txt")
 
     find_package(OpenGL REQUIRED)
     add_executable(exploding_crates exploding_crates.cpp)
-    target_link_libraries(exploding_crates PRIVATE butter glfw OpenGL::GL)
+    target_link_libraries(exploding_crates PRIVATE butter::physics3d glfw OpenGL::GL)
     target_compile_definitions(exploding_crates PRIVATE BUTTER_EXPLOSION_USE_GLFW=1)
 else()
     message(STATUS "GLFW not found - skipping exploding_crates (set BUTTER_GLFW_DIR)")

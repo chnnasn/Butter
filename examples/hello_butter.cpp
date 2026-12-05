@@ -1,13 +1,11 @@
-#include <butter/butter.h>
+#include <butter/physics3d/butter3d.h>
 
 #include <iostream>
 
-using namespace butter;
-using namespace butter::math;
+using namespace butter::physics3d;
 
 int main() {
     World world;
-    world.gravity = {0, -9.81f, 0};
 
     world.create_body()
         .static_body()
@@ -23,13 +21,13 @@ int main() {
         .bounciness(0.7f)
         .build();
 
-    world.on_collision = [](const CollisionEvent& e) {
-        std::cout << "碰撞！冲量: " << e.impulse << "\n";
+    world.on_post_solve = [](const World::PostSolveContact& e) {
+        std::cout << "碰撞！冲量: " << e.normal_impulse << "\n";
     };
 
     for (int i = 0; i < 120; ++i) {
         world.step(1.0f / 60.0f);
-        std::cout << "球的位置: " << ball.position.y << "\n";
+        std::cout << "球的位置: " << ball.transform.position.y << "\n";
     }
 
     return 0;

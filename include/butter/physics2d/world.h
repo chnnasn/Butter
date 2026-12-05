@@ -1,6 +1,6 @@
 #pragma once
 
-#include "butter/core/material.h"
+#include "butter/material.h"
 #include "butter/physics2d/broadphase.h"
 #include "butter/physics2d/ccd.h"
 #include "butter/physics2d/detail/body.h"

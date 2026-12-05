@@ -1,13 +1,11 @@
-#include <butter/butter.h>
+#include <butter/physics3d/butter3d.h>
 
 #include <iostream>
 
-using namespace butter;
-using namespace butter::math;
+using namespace butter::physics3d;
 
 int main() {
     World world;
-    world.gravity = {0, -9.81f, 0};
 
     world.create_body()
         .static_body()
@@ -30,7 +28,7 @@ int main() {
         world.step(1.0f / 60.0f);
         if (step % 30 == 0) {
             std::cout << "step " << step << ", dynamic bodies: "
-                      << world.dynamic_body_count() << "\n";
+                      << (world.body_count() - 1) << "\n";
         }
     }
 

@@ -1,15 +1,13 @@
-#include <butter/butter.h>
+#include <butter/physics3d/butter3d.h>
 
 #include <chrono>
 #include <iostream>
 
-using namespace butter;
-using namespace butter::math;
+using namespace butter::physics3d;
 using Clock = std::chrono::steady_clock;
 
 int main() {
     World world;
-    world.gravity = {0, -9.81f, 0};
     world.create_body()
         .static_body()
         .at(0, 0, 0)
@@ -35,7 +33,7 @@ int main() {
     const auto end = Clock::now();
 
     const double seconds = std::chrono::duration<double>(end - start).count();
-    std::cout << steps << " steps for " << world.dynamic_body_count()
+    std::cout << steps << " steps for " << (world.body_count() - 1)
               << " bodies in " << seconds << " s\n";
     return 0;
 }

@@ -3,8 +3,7 @@
 #include <cmath>
 #include <iostream>
 
-using namespace butter;
-using namespace butter::math;
+using namespace butter::physics3d;
 
 static int failures = 0;
 
@@ -18,7 +17,7 @@ static void check(bool condition, const char* message) {
 int main() {
     {
         World world;
-        world.gravity = {0, 0, 0};
+        world.mutable_config().gravity = {0, 0, 0};
 
         auto& body = world.create_body()
             .dynamic()
@@ -35,9 +34,9 @@ int main() {
 
     {
         World world;
-        world.gravity = {0, 0, 0};
+        world.mutable_config().gravity = {0, 0, 0};
         bool collided = false;
-        world.on_collision = [&](const CollisionEvent&) { collided = true; };
+        world.on_pre_solve = [&](const World::PreSolveContact&) { collided = true; };
 
         auto& a = world.create_body().dynamic().at(0, 0, 0).sphere(0.5f).build();
         auto& b = world.create_body().dynamic().at(0, 0.5f, 0).sphere(0.5f).build();
@@ -59,7 +58,7 @@ int main() {
 
     {
         World world;
-        world.gravity = {0, 0, 0};
+        world.mutable_config().gravity = {0, 0, 0};
 
         auto& body = world.create_body().dynamic().at(0, 0, 0).mass(1.0f).build();
         body.velocity = {10, 0, 0};
@@ -74,18 +73,18 @@ int main() {
         // a slim X-aligned rod rotated 90 deg around Z becomes Y-aligned,
         // so its smallest inertia (largest inverse inertia) moves from X to Y.
         World world;
-        world.gravity = {0, 0, 0};
+        world.mutable_config().gravity = {0, 0, 0};
         auto& rod = world.create_body()
             .dynamic()
             .at(0, 0, 0)
             .mass(3.0f)
             .box(2.0f, 0.25f, 0.25f)
             .build();
-        const Mat3 local_inv = rod.inverse_inertia_tensor();
+        const Mat3 local_inv = rod.inverse_inertia;
         check(local_inv.m[0][0] > local_inv.m[1][1] * 10.0f,
               "local inverse inertia is largest along long rod axis X");
 
-        rod.rotation = Quat::from_axis_angle({0, 0, 1}, pi * 0.5f);
+        rod.transform.rotation = Quat::from_axis_angle({0, 0, 1}, kPi * 0.5f);
         const Mat3 world_inv = rod.world_inverse_inertia_tensor();
         check(std::abs(world_inv.m[1][1] - local_inv.m[0][0]) < 1.0e-4f,
               "rotated rod moves largest inverse inertia to world Y");
