@@ -34,6 +34,10 @@ struct CcdSettings {
     int max_iterations{64};
     float tolerance{0.0001f};
     bool tight_fixture_bounds{true};
+    // Box2D-style opt-in mode: when true, run continuous TOI sweeping only when
+    // at least one dynamic body is marked `bullet = true`. Non-bullet bodies
+    // integrate discretely (`p += v * dt`), matching Box2D 2.4.1's default cost.
+    bool bullets_only{false};
 };
 enum class CcdFailure { ImpactBudget, NonConvergence, ZeroTimeRepeat };
 struct CcdDiagnostic {
@@ -440,6 +444,72 @@ inline std::optional<SweepHit> sweep_shapes(const Shape &a, const ShapeSweep &sa
     using namespace ccd_detail;
     if (!std::isfinite(settings.tolerance) || settings.tolerance <= 0)
         throw std::invalid_argument("CCD tolerance must be finite and positive");
+    // BVH-accelerated continuous sweep against Mesh / Chain terrain.
+    if (std::holds_alternative<Mesh>(b) && supported(a)) {
+        const auto &mesh = std::get<Mesh>(b);
+        const AABB world_box = swept_bounds(a, sa);
+        const Transform tb0 = sb.at(0.0f);
+        const Rot inv_r = inverse(Rot(tb0.angle));
+        const Vec2 corners[4] = {
+            rotate(Vec2{world_box.min.x, world_box.min.y} - tb0.position, inv_r),
+            rotate(Vec2{world_box.max.x, world_box.min.y} - tb0.position, inv_r),
+            rotate(Vec2{world_box.max.x, world_box.max.y} - tb0.position, inv_r),
+            rotate(Vec2{world_box.min.x, world_box.max.y} - tb0.position, inv_r),
+        };
+        AABB local_box{corners[0], corners[0]};
+        for (int k = 1; k < 4; ++k) {
+            local_box.min.x = std::min(local_box.min.x, corners[k].x);
+            local_box.min.y = std::min(local_box.min.y, corners[k].y);
+            local_box.max.x = std::max(local_box.max.x, corners[k].x);
+            local_box.max.y = std::max(local_box.max.y, corners[k].y);
+        }
+        // Account for any mesh motion if sb is non-stationary
+        const Vec2 mesh_disp = sb.end.position - sb.start.position;
+        local_box.min.x -= std::abs(mesh_disp.x);
+        local_box.min.y -= std::abs(mesh_disp.y);
+        local_box.max.x += std::abs(mesh_disp.x);
+        local_box.max.y += std::abs(mesh_disp.y);
+        std::optional<SweepHit> best;
+        const auto &accel = mesh.acceleration();
+        const Rot rot_b = Rot(tb0.angle);
+        const Vec2 lin_rel =
+            (sa.end.position - sa.start.position) - (sb.end.position - sb.start.position);
+        mesh.visit(local_box, [&](std::uint32_t tri_idx) {
+            if (tri_idx >= accel.triangle_edges.size() ||
+                accel.triangle_edges[tri_idx] == 0xffffffffu)
+                return; // Interior-only triangle has no exposed boundary.
+            const Shape tri_shape{mesh.triangles[tri_idx]};
+            if (auto hit = sweep_shapes(a, sa, tri_shape, sb, settings)) {
+                // Ignore zero-time grazing hits when sliding parallel to a coplanar
+                // terrain triangle (real impacts have positive closing linear motion).
+                if (hit->fraction <= 1e-6f && lin_rel.dot(hit->normal) <= 1e-4f)
+                    return;
+                // Filter out hits against internal shared seams between adjacent
+                // triangles: the hit normal (pointing a -> b, so -hit->normal is
+                // mesh outward) must agree with an exposed boundary edge's outward normal.
+                const Vec2 outward_world = -hit->normal;
+                bool matches_boundary = false;
+                for (std::uint32_t ei = accel.triangle_edges[tri_idx]; ei != 0xffffffffu;
+                     ei = accel.boundary[ei].next_in_triangle) {
+                    const Vec2 edge_out = rotate(accel.boundary[ei].outward, rot_b);
+                    if (outward_world.dot(edge_out) > 0.5f) {
+                        matches_boundary = true;
+                        break;
+                    }
+                }
+                if (!matches_boundary)
+                    return;
+                if (!best || hit->fraction < best->fraction)
+                    best = hit;
+            }
+        });
+        return best;
+    }
+    if (std::holds_alternative<Mesh>(a) && supported(b)) {
+        auto hit = sweep_shapes(b, sb, a, sa, settings);
+        if (hit) hit->normal = -hit->normal;
+        return hit;
+    }
     if (!supported(a) || !supported(b) || !swept_bounds(a, sa).overlaps(swept_bounds(b, sb)))
         return {};
     const float tolerance = std::max(settings.tolerance, 1.0e-6f);
@@ -539,6 +609,8 @@ struct CcdWorkspace {
     struct Hit {
         std::size_t i, j, fi, fj;
         SweepHit hit;
+        float friction{-1.0f};
+        float restitution{-1.0f};
     };
     struct Bounds {
         std::size_t i;
@@ -941,6 +1013,19 @@ inline CcdStatistics advance_continuous_group_impl(std::vector<CcdMotion> &bodie
                             }
                             if (!hit)
                                 continue;
+                            float hit_friction = std::sqrt(std::max(0.0f, fx.friction * fy.friction));
+                            float hit_restitution = std::max(fx.restitution, fy.restitution);
+                            if constexpr (std::is_invocable_r_v<bool, Filter, const CcdCollider &,
+                                                                const CcdCollider &,
+                                                                const SweepHit &, float &, float &>) {
+                                if (!filter(fx, fy, *hit, hit_friction, hit_restitution))
+                                    continue;
+                            } else if constexpr (std::is_invocable_r_v<bool, Filter, const CcdCollider &,
+                                                                       const CcdCollider &,
+                                                                       const SweepHit &>) {
+                                if (!filter(fx, fy, *hit))
+                                    continue;
+                            }
                             auto start_separation = ccd_detail::separation(
                                 *fx.shape, x.sweep(0, fx).at(0), *fy.shape, y.sweep(0, fy).at(0));
                             const float contact_depth =
@@ -998,7 +1083,7 @@ inline CcdStatistics advance_continuous_group_impl(std::vector<CcdMotion> &bodie
                                 }
                             }
                             earliest = std::min(earliest, hit->fraction);
-                            hits.push_back({i, j, fi, fj, *hit});
+                            hits.push_back({i, j, fi, fj, *hit, hit_friction, hit_restitution});
                         }
             };
             // Two movers. The list is ordered on the axis with the wider spread, so
@@ -1149,12 +1234,18 @@ inline CcdStatistics advance_continuous_group_impl(std::vector<CcdMotion> &bodie
                             mb = b->blocked ? 0 : b->inverse_mass;
                 const float ia = a->blocked ? 0 : a->inverse_inertia,
                             ib = b->blocked ? 0 : b->inverse_inertia;
+                const float eff_restitution =
+                    entry.restitution >= 0.0f ? entry.restitution
+                                              : std::max(fa->restitution, fb->restitution);
+                const float eff_friction =
+                    entry.friction >= 0.0f ? entry.friction
+                                           : std::sqrt(std::max(0.0f, fa->friction * fb->friction));
                 for (int k = 0; k < manifold.count; ++k) {
                     Vec2 ra = manifold.points[k].point - a->transform->position,
                          rb = manifold.points[k].point - b->transform->position;
                     float speed = relative(ra, rb).dot(first->normal);
                     target[k] = -speed > std::min(fa->restitution_threshold, fb->restitution_threshold)
-                                    ? -std::max(fa->restitution, fb->restitution) * speed
+                                    ? -eff_restitution * speed
                                     : 0;
                 }
                 for (int iteration = 0; iteration < 12; ++iteration) {
@@ -1196,8 +1287,7 @@ inline CcdStatistics advance_continuous_group_impl(std::vector<CcdMotion> &bodie
                         Vec2 tangent{-first->normal.y, first->normal.x};
                         ca = ra.cross(tangent);
                         cb = rb.cross(tangent);
-                        float limit =
-                            accumulated[k] * std::sqrt(std::max(0.0f, fa->friction * fb->friction));
+                        float limit = accumulated[k] * eff_friction;
                         previous = friction_sum[k];
                         friction_sum[k] =
                             std::clamp(previous - relative(ra, rb).dot(tangent) /

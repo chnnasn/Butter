@@ -140,6 +140,80 @@ struct Mesh {
     }
     void invalidate_acceleration() const { accel_valid = false; }
     void rebuild_acceleration() const;
+
+    // Build a ghost-vertex-safe, BVH-accelerated 2D chain terrain mesh from a
+    // polyline. Adjacent segments share exact top-surface vertices so
+    // `rebuild_acceleration()` computes smoothed boundary normals across every
+    // seam, preventing boxes and circles from snagging on internal edges.
+    static Mesh from_chain(const std::vector<Vec2>& points, bool loop = false,
+                           float thickness = 0.08f) {
+        Mesh mesh;
+        const std::size_t n = points.size();
+        if (n < 2)
+            return mesh;
+        const float thick = std::max(0.01f, thickness);
+        const std::size_t seg_count = loop ? n : n - 1;
+        // Compute per-segment right-hand inward offset normals (for a left-to-right
+        // floor polyline, left normal is +Y upward and right normal is -Y downward).
+        std::vector<Vec2> seg_down(seg_count);
+        for (std::size_t i = 0; i < seg_count; ++i) {
+            const Vec2 e = points[(i + 1) % n] - points[i];
+            const float len = e.length();
+            if (len > 1e-6f) {
+                // Upward normal for +X edge is (-e.y, e.x); inward thickness goes (e.y, -e.x)
+                seg_down[i] = Vec2{e.y / len, -e.x / len};
+            } else {
+                seg_down[i] = Vec2{0.0f, -1.0f};
+            }
+        }
+        // Average adjacent inward normals at each vertex so adjacent quads share
+        // exact vertices both on the top surface and along the backing edge.
+        std::vector<Vec2> back(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            Vec2 d{};
+            if (loop) {
+                d = seg_down[(i + n - 1) % n] + seg_down[i];
+            } else if (i == 0) {
+                d = seg_down[0];
+            } else if (i + 1 == n) {
+                d = seg_down[seg_count - 1];
+            } else {
+                d = seg_down[i - 1] + seg_down[i];
+            }
+            const float dlen = d.length();
+            if (dlen > 1e-6f) {
+                d = d * (1.0f / dlen);
+                // Miter scale clamped to avoid spikes at sharp bends
+                const Vec2 ref = (i < seg_count) ? seg_down[i] : seg_down[seg_count - 1];
+                const float cos_half = std::max(0.5f, d.dot(ref));
+                back[i] = points[i] + d * (thick / cos_half);
+            } else {
+                back[i] = points[i] + Vec2{0.0f, -thick};
+            }
+        }
+        mesh.triangles.reserve(seg_count * 2);
+        for (std::size_t i = 0; i < seg_count; ++i) {
+            const std::size_t j = (i + 1) % n;
+            const Vec2 a = points[i], b = points[j];
+            if ((b - a).length_squared() <= 1e-10f)
+                continue;
+            const Vec2 ba = back[i], bb = back[j];
+            // Two CCW triangles forming the thin backing quad under segment (a -> b):
+            // Top surface edge is (b -> a) in CCW order so outward normal points +Y!
+            auto add_tri = [&](Vec2 v0, Vec2 v1, Vec2 v2) {
+                const float area2 = (v1 - v0).cross(v2 - v0);
+                if (std::abs(area2) <= 1e-8f)
+                    return;
+                if (area2 > 0.0f)
+                    mesh.triangles.push_back(Polygon{{v0, v1, v2}});
+                else
+                    mesh.triangles.push_back(Polygon{{v0, v2, v1}});
+            };
+            add_tri(a, ba, bb);
+            add_tri(a, bb, b);
+        }
+        return mesh;
+    }
 };
 
 using Convex = Polygon;

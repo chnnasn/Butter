@@ -13,17 +13,29 @@
     // pair or a limited sweep refreshes them before the position solve.
     void advance(float dt, bool first, bool last) {
         bool has_event_bodies = false;
+        bool any_moving_kinematic = false;
+        bool any_bullet_active = false;
         for (auto &p : bodies_) {
+            if (p->type == BodyType::Static) {
+                has_event_bodies |= !p->use_default_shape || p->trigger;
+                continue;
+            }
             sync_ccd_properties(*p);
             has_event_bodies |= !p->use_default_shape || p->trigger;
+            if (p->type == BodyType::Kinematic) {
+                any_moving_kinematic |=
+                    (p->velocity.x != 0.0f || p->velocity.y != 0.0f || p->angular_velocity != 0.0f);
+                continue;
+            }
             if (first) {
-                if (p->sleeping && p->type == BodyType::Dynamic &&
+                if (p->sleeping &&
                     (p->force.length_squared() > 0 || p->torque != 0 ||
                      p->velocity.length_squared() > 0 || p->angular_velocity != 0))
                     p->wake();
             }
             if (p->is_dynamic()) {
                 any_dynamic_awake_this_step_ = true;
+                any_bullet_active |= p->bullet;
                 p->velocity += (config_.gravity + p->force * p->inverse_mass) * dt;
                 p->angular_velocity += p->torque * p->inverse_inertia * dt;
             }
@@ -59,11 +71,14 @@
         // The first detection still validates public edits and filtering every
         // step. With no awake dynamics or moving kinematics, no geometry can
         // change during integration: retain its constraints and event candidates.
-        bool stationary = std::all_of(bodies_.begin(), bodies_.end(), [](const auto &b) {
-            return (b->type != BodyType::Dynamic || b->sleeping) &&
-                   (b->type != BodyType::Kinematic ||
-                    (b->velocity.length_squared() == 0 && b->angular_velocity == 0));
-        });
+        bool stationary = false;
+        if (!any_dynamic_awake_this_step_ && !any_moving_kinematic) {
+            stationary = std::all_of(bodies_.begin(), bodies_.end(), [](const auto &b) {
+                return (b->type != BodyType::Dynamic || b->sleeping) &&
+                       (b->type != BodyType::Kinematic ||
+                        (b->velocity.length_squared() == 0 && b->angular_velocity == 0));
+            });
+        }
         // `step_continuous` publishes its own counters, so a frame with several
         // windows needs to fold them together rather than let the last window
         // overwrite the rest. With one window this is an identity.
@@ -78,6 +93,34 @@
             ccd_frame_totals_.accumulate(idle);
             ccd_statistics_ = ccd_frame_totals_;
             ++step_statistics_.stationary_steps;
+        } else if (!config_.ccd.enabled || (config_.ccd.bullets_only && !any_bullet_active)) {
+            bool moved = false;
+            for (auto &p : bodies_) {
+                if (p->is_dynamic() || p->type == BodyType::Kinematic) {
+                    if (p->velocity.x == 0.0f && p->velocity.y == 0.0f &&
+                        p->angular_velocity == 0.0f)
+                        continue;
+                    p->transform.position += p->velocity * dt;
+                    if (p->angular_velocity != 0.0f)
+                        p->rotate_by(p->angular_velocity * dt);
+                    moved = true;
+                    if (!config_.track_direct_field_writes)
+                        engine_mutations_.mark(p->slot);
+                }
+            }
+            CcdStatistics disc;
+            disc.advanced_time = dt;
+            ccd_frame_totals_.accumulate(disc);
+            ccd_statistics_ = ccd_frame_totals_;
+            ++motion_epoch_;
+            if (!config_.single_detect) {
+                build_constraints(dt, false, false);
+                build_solver_islands();
+                solve_velocities(dt, false, true);
+            } else if (moved) {
+                integrated_without_detection = true;
+                contacts_stale_ = true;
+            }
         } else {
             auto ccd_start = detail_clock();
             const bool refresh = step_continuous(dt);
@@ -105,7 +148,7 @@
         // position solver will see. Static obstacles are re-filed once and then
         // never touched again.
         auto obstacle_start = detail_clock();
-        sync_obstacles();
+        sync_obstacles(true);
         step_statistics_.cache_ms += milliseconds(obstacle_start);
         solve_positions(dt, false);
     }
@@ -113,7 +156,8 @@
         bool joint_moved = false;
         const auto initial_corrections = step_statistics_.position_corrections;
         auto position_start = detail_clock();
-        const bool guard_joints = config_.ccd.enabled && obstacle_tree_.size() > 0;
+        const bool guard_joints =
+            config_.ccd.enabled && !config_.ccd.bullets_only && obstacle_tree_.size() > 0;
         for (const SolverIsland &island : solver_islands_) {
             const bool jointed = island.joint_begin != island.joint_end;
             int sweeps = config_.position_iterations;
@@ -149,9 +193,9 @@
                     else
                         joint.solve_position(dt);
                     if (guard_joints) {
-                        if (joint.a->is_dynamic())
+                        if (joint.a->is_dynamic() && !same_transform(ta, joint.a->transform))
                             guard_projection(*joint.a, ta, body_projection_radius(joint.a->slot));
-                        if (joint.b->is_dynamic())
+                        if (joint.b->is_dynamic() && !same_transform(tb, joint.b->transform))
                             guard_projection(*joint.b, tb, body_projection_radius(joint.b->slot));
                     }
                     if (lightweight && (!same_transform(ta, joint.a->transform) ||
@@ -184,7 +228,8 @@
         bool joint_moved = false;
         const auto initial_corrections = step_statistics_.position_corrections;
         auto position_start = detail_clock();
-        const bool guard_joints = config_.ccd.enabled && obstacle_tree_.size() > 0;
+        const bool guard_joints =
+            config_.ccd.enabled && !config_.ccd.bullets_only && obstacle_tree_.size() > 0;
         for (std::size_t idx : island_indices) {
             const SolverIsland &island = solver_islands_[idx];
             const bool jointed = island.joint_begin != island.joint_end;
@@ -215,9 +260,9 @@
                     else
                         joint.solve_position(dt);
                     if (guard_joints) {
-                        if (joint.a->is_dynamic())
+                        if (joint.a->is_dynamic() && !same_transform(ta, joint.a->transform))
                             guard_projection(*joint.a, ta, body_projection_radius(joint.a->slot));
-                        if (joint.b->is_dynamic())
+                        if (joint.b->is_dynamic() && !same_transform(tb, joint.b->transform))
                             guard_projection(*joint.b, tb, body_projection_radius(joint.b->slot));
                     }
                     if (lightweight && (!same_transform(ta, joint.a->transform) ||
@@ -458,11 +503,24 @@
         step_statistics_.detection_ms += elapsed;
     }
 
-    std::vector<Body *> query_aabb_impl(const AABB &area, bool synchronize) const {
+    std::vector<Body *> query_aabb_impl(const AABB &area, bool synchronize,
+                                        const QueryFilter &filter = {}) const {
         std::vector<Body *> result;
+        auto matches_body = [&](const Body &b) -> bool {
+            if (b.use_default_shape) {
+                return compute_aabb(b.shape, b.transform).overlaps(area) &&
+                       (!filter || filter(b, nullptr));
+            }
+            for (const auto &f : b.fixtures) {
+                if (compute_aabb(f->shape, fixture_transform(*f)).overlaps(area) &&
+                    (!filter || filter(b, f.get())))
+                    return true;
+            }
+            return false;
+        };
         if (!config_.enable_broadphase) {
             for (const auto &body : bodies_)
-                if (body_aabb(*body).overlaps(area))
+                if (matches_body(*body))
                     result.push_back(body.get());
             return result;
         }
@@ -476,23 +534,40 @@
         ++query_stamp_value_;
         const std::uint32_t stamp = std::uint32_t(query_stamp_value_);
         tree_.query(area, 0.0f, [&](std::uint32_t payload) {
-            // One body can own several proxies, so a hit has to be reported once.
-            const std::size_t index = proxies_[payload].body;
+            // One body can own several proxies; test filter + overlap on the
+            // same fixture before stamping the body as reported.
+            const auto &proxy = proxies_[payload];
+            const std::size_t index = proxy.body;
             if (index >= bodies_.size() || query_stamp_[index] == stamp)
                 return;
-            query_stamp_[index] = stamp;
-            if (body_aabb(*bodies_[index]).overlaps(area))
+            const Body &b = *bodies_[index];
+            bool hit = false;
+            if (proxy.fixture == kNoFixture) {
+                hit = compute_aabb(b.shape, b.transform).overlaps(area) &&
+                      (!filter || filter(b, nullptr));
+            } else if (proxy.fixture < b.fixtures.size()) {
+                const Fixture &f = *b.fixtures[proxy.fixture];
+                hit = compute_aabb(f.shape, fixture_transform(f)).overlaps(area) &&
+                      (!filter || filter(b, &f));
+            }
+            if (hit) {
+                query_stamp_[index] = stamp;
                 result.push_back(bodies_[index].get());
+            }
         });
         return result;
     }
     std::optional<RaycastHit>
-    raycast_impl(Vec2 origin, Vec2 direction, float max_distance, bool synchronize) const {
+    raycast_impl(Vec2 origin, Vec2 direction, float max_distance, bool synchronize,
+                 const QueryFilter &filter = {}) const {
         direction = direction.normalized();
         if (direction.length_squared() == 0 || max_distance < 0)
             return std::nullopt;
         std::optional<RaycastHit> best;
-        auto consider = [&](std::size_t index, const Shape &shape, const Transform &t) {
+        auto consider = [&](std::size_t index, const Shape &shape, const Transform &t,
+                            const Fixture *fixture) {
+            if (filter && !filter(*bodies_[index], fixture))
+                return;
             const float limit = best ? best->distance : max_distance;
             if (auto hit = ray_shape_unit(origin, direction, limit, shape, t, index))
                 if (!best || hit->distance < best->distance)
@@ -502,10 +577,10 @@
             for (std::size_t i = 0; i < bodies_.size(); ++i) {
                 const auto &body = *bodies_[i];
                 if (body.use_default_shape)
-                    consider(i, body.shape, body.transform);
+                    consider(i, body.shape, body.transform, nullptr);
                 else
                     for (const auto &fixture : body.fixtures)
-                        consider(i, fixture->shape, fixture_transform(*fixture));
+                        consider(i, fixture->shape, fixture_transform(*fixture), fixture.get());
             }
             return best;
         }
@@ -523,12 +598,133 @@
             if (index >= bodies_.size())
                 return max_distance;
             if (proxy.fixture == kNoFixture)
-                consider(index, bodies_[index]->shape, bodies_[index]->transform);
+                consider(index, bodies_[index]->shape, bodies_[index]->transform, nullptr);
             else {
                 const Fixture &fixture = *bodies_[index]->fixtures[proxy.fixture];
-                consider(index, fixture.shape, fixture_transform(fixture));
+                consider(index, fixture.shape, fixture_transform(fixture), &fixture);
             }
             return best ? best->distance : max_distance;
+        });
+        return best;
+    }
+    void dispatch_post_solve() {
+        for (auto ci : active_constraints_) {
+            const auto &c = constraints_[ci];
+            float n_sum = 0.0f, t_sum = 0.0f;
+            for (int k = 0; k < c.count; ++k) {
+                const auto &hot = points_.hot[std::size_t(c.point_begin + k)];
+                n_sum += hot.normal_impulse;
+                t_sum += hot.tangent_impulse;
+            }
+            Fixture *fa = c.default_a ? nullptr : reinterpret_cast<Fixture *>(c.key[2]);
+            Fixture *fb = c.default_b ? nullptr : reinterpret_cast<Fixture *>(c.key[3]);
+            on_post_solve(PostSolveContact{c.a, c.b, fa, fb, c.normal, n_sum, t_sum});
+        }
+    }
+    std::optional<ShapeCastHit>
+    shape_cast_impl(const Shape &shape, Transform start, Vec2 translation, float max_fraction,
+                    const Body *ignore, bool synchronize, const QueryFilter &filter = {}) const {
+        const float max_f = std::clamp(max_fraction, 0.0f, 1.0f);
+        if (max_f < 0.0f)
+            return std::nullopt;
+        const Transform end{start.position + translation * max_f, start.angle};
+        const AABB a0 = compute_aabb(shape, start);
+        const AABB a1 = compute_aabb(shape, end);
+        const AABB swept{{std::min(a0.min.x, a1.min.x), std::min(a0.min.y, a1.min.y)},
+                         {std::max(a0.max.x, a1.max.x), std::max(a0.max.y, a1.max.y)}};
+        std::optional<ShapeCastHit> best;
+        auto consider = [&](std::size_t index, const Shape &target, const Transform &t,
+                            const Fixture *fixture) {
+            if (ignore && bodies_[index].get() == ignore)
+                return;
+            if (filter && !filter(*bodies_[index], fixture))
+                return;
+            Contact initial_contact{};
+            if (test(shape, start, target, t, initial_contact)) {
+                if (!best || 0.0f < best->fraction)
+                    best = ShapeCastHit{index, initial_contact.point, -initial_contact.normal, 0.0f};
+                return;
+            }
+            if (translation.length_squared() <= 1e-12f || max_f <= 0.0f)
+                return;
+            const auto hit = sweep_shapes(shape, {start, end, {}}, target, {t, t, {}}, config_.ccd);
+            if (hit) {
+                const float f = hit->fraction * max_f;
+                if (!best || f < best->fraction)
+                    best = ShapeCastHit{index, hit->point, -hit->normal, f};
+            }
+        };
+        if (!config_.enable_broadphase) {
+            for (std::size_t i = 0; i < bodies_.size(); ++i) {
+                const auto &body = *bodies_[i];
+                if (body.use_default_shape)
+                    consider(i, body.shape, body.transform, nullptr);
+                else
+                    for (const auto &fixture : body.fixtures)
+                        consider(i, fixture->shape, fixture_transform(*fixture), fixture.get());
+            }
+            return best;
+        }
+        if (synchronize)
+            sync_broadphase(true);
+        tree_.query(swept, 0.0f, [&](std::uint32_t payload) {
+            const Proxy &proxy = proxies_[payload];
+            const std::size_t index = proxy.body;
+            if (index >= bodies_.size())
+                return;
+            if (proxy.fixture == kNoFixture)
+                consider(index, bodies_[index]->shape, bodies_[index]->transform, nullptr);
+            else {
+                const Fixture &fixture = *bodies_[index]->fixtures[proxy.fixture];
+                consider(index, fixture.shape, fixture_transform(fixture), &fixture);
+            }
+        });
+        return best;
+    }
+    std::optional<ClosestPointHit>
+    closest_point_impl(Vec2 point, float max_distance, const Body *ignore, bool synchronize,
+                       const QueryFilter &filter = {}) const {
+        if (max_distance < 0.0f)
+            return std::nullopt;
+        std::optional<ClosestPointHit> best;
+        auto consider = [&](std::size_t index, const Shape &target, const Transform &t,
+                            const Fixture *fixture) {
+            if (ignore && bodies_[index].get() == ignore)
+                return;
+            if (filter && !filter(*bodies_[index], fixture))
+                return;
+            const auto hit = closest_point_on_shape(point, target, t, index);
+            const float limit = best ? best->distance : max_distance;
+            if (hit.distance <= limit && (!best || hit.distance < best->distance))
+                best = hit;
+        };
+        const bool bounded = std::isfinite(max_distance) && max_distance < 1e9f;
+        if (!config_.enable_broadphase || !bounded) {
+            for (std::size_t i = 0; i < bodies_.size(); ++i) {
+                const auto &body = *bodies_[i];
+                if (body.use_default_shape)
+                    consider(i, body.shape, body.transform, nullptr);
+                else
+                    for (const auto &fixture : body.fixtures)
+                        consider(i, fixture->shape, fixture_transform(*fixture), fixture.get());
+            }
+            return best;
+        }
+        if (synchronize)
+            sync_broadphase(true);
+        const AABB area{{point.x - max_distance, point.y - max_distance},
+                        {point.x + max_distance, point.y + max_distance}};
+        tree_.query(area, 0.0f, [&](std::uint32_t payload) {
+            const Proxy &proxy = proxies_[payload];
+            const std::size_t index = proxy.body;
+            if (index >= bodies_.size())
+                return;
+            if (proxy.fixture == kNoFixture)
+                consider(index, bodies_[index]->shape, bodies_[index]->transform, nullptr);
+            else {
+                const Fixture &fixture = *bodies_[index]->fixtures[proxy.fixture];
+                consider(index, fixture.shape, fixture_transform(fixture), &fixture);
+            }
         });
         return best;
     }
@@ -668,11 +864,31 @@
                     stationary_changed = true;
                     break;
                 }
+        struct CcdPreSolveFilter {
+            World &world;
+            bool operator()(const CcdCollider &a, const CcdCollider &b) const {
+                return world.allowed(*static_cast<Fixture *>(a.tag),
+                                     *static_cast<Fixture *>(b.tag));
+            }
+            bool operator()(const CcdCollider &a, const CcdCollider &b, const SweepHit &hit,
+                            float &friction, float &restitution) const {
+                if (!world.on_pre_solve)
+                    return true;
+                const auto &fa = *static_cast<Fixture *>(a.tag);
+                const auto &fb = *static_cast<Fixture *>(b.tag);
+                PreSolveContact info{
+                    fa.body, fb.body,
+                    fa.body->use_default_shape ? nullptr : const_cast<Fixture *>(&fa),
+                    fb.body->use_default_shape ? nullptr : const_cast<Fixture *>(&fb),
+                    hit.normal, hit.point, 0.0f, friction, restitution, true};
+                world.on_pre_solve(info);
+                friction = std::max(0.0f, info.friction);
+                restitution = std::clamp(info.restitution, 0.0f, 1.0f);
+                return info.enabled;
+            }
+        } ccd_filter{*this};
         ccd_statistics_ = advance_continuous_impl(
-            motions, dt, config_.ccd,
-            [&](const CcdCollider &a, const CcdCollider &b) {
-                return allowed(*static_cast<Fixture *>(a.tag), *static_cast<Fixture *>(b.tag));
-            },
+            motions, dt, config_.ccd, ccd_filter,
             [&](const CcdCollider &a, const CcdCollider &b, const SweepHit &) {
                 auto *fa = static_cast<Fixture *>(a.tag);
                 auto *fb = static_cast<Fixture *>(b.tag);

@@ -68,6 +68,10 @@ class BodyBuilder {
         shape_ = Mesh{std::move(triangles)};
         return *this;
     }
+    BodyBuilder &chain(std::vector<Vec2> points, bool loop = false, float thickness = 0.08f) {
+        shape_ = Mesh::from_chain(points, loop, thickness);
+        return *this;
+    }
     BodyBuilder &velocity(float x, float y) {
         velocity_ = {x, y};
         return *this;

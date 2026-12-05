@@ -17,8 +17,35 @@
     std::vector<std::unique_ptr<DistanceJoint>> joints_;
     std::vector<std::uint64_t> excluded_joint_pairs_;
     std::vector<std::uint64_t> previous_excluded_joint_pairs_;
+    std::vector<std::uint8_t> cached_joint_collide_;
+    bool joint_filter_dirty_{true};
     bool joint_filter_changed_{false};
+    mutable bool dynamic_bodies_dirty_{true};
+    std::vector<Body *> cached_dynamic_bodies_;
     void refresh_joint_filter() {
+        if (joints_.empty() && excluded_joint_pairs_.empty() &&
+            previous_excluded_joint_pairs_.empty()) {
+            joint_filter_changed_ = false;
+            joint_filter_dirty_ = false;
+            return;
+        }
+        if (!joint_filter_dirty_ && joints_.size() == cached_joint_collide_.size()) {
+            bool unchanged = true;
+            for (std::size_t i = 0; i < joints_.size(); ++i) {
+                if (cached_joint_collide_[i] != std::uint8_t(joints_[i]->collide_connected)) {
+                    unchanged = false;
+                    break;
+                }
+            }
+            if (unchanged) {
+                joint_filter_changed_ = false;
+                return;
+            }
+        }
+        joint_filter_dirty_ = false;
+        cached_joint_collide_.resize(joints_.size());
+        for (std::size_t i = 0; i < joints_.size(); ++i)
+            cached_joint_collide_[i] = std::uint8_t(joints_[i]->collide_connected);
         previous_excluded_joint_pairs_.swap(excluded_joint_pairs_);
         excluded_joint_pairs_.clear();
         for (const auto &joint : joints_)
@@ -655,9 +682,10 @@
             edited_refile_.push_back(char(flags.refile()));
             edited_type_changed_.push_back(char(flags.type_changed));
             sync_sleeping_[i] = char(bodies_[i]->sleeping);
-            if (flags.type_changed)
+            if (flags.type_changed) {
                 obstacles_dirty_ = true;
-            else if (bodies_[i]->type != BodyType::Dynamic)
+                dynamic_bodies_dirty_ = true;
+            } else if (bodies_[i]->type != BodyType::Dynamic)
                 obstacle_dirty_slots_.push_back(i);
         };
         if (!config_.track_direct_field_writes) {
@@ -738,6 +766,7 @@
     mutable std::size_t obstacle_stamp_value_{0};
     mutable bool obstacles_dirty_{true};
     mutable std::vector<std::size_t> obstacle_dirty_slots_;
+    mutable std::vector<std::size_t> obstacle_kinematic_slots_;
     // Obstacle bounds depend only on the outline, its local offset and the body
     // transform, so the broad phase's already-memoised geometry snapshots are
     // enough to tell whether an obstacle has to be re-filed.
@@ -756,6 +785,7 @@
     void rebuild_obstacles() const {
         obstacle_tree_.reset();
         obstacle_proxies_.clear();
+        obstacle_kinematic_slots_.clear();
         const std::size_t count = bodies_.size();
         obstacle_first_proxy_.assign(count, kNoFixture);
         obstacle_transform_.resize(count);
@@ -769,6 +799,8 @@
             obstacle_first_proxy_[i] = kNoFixture;
             if (body.type == BodyType::Dynamic)
                 continue;
+            if (body.type == BodyType::Kinematic)
+                obstacle_kinematic_slots_.push_back(i);
             auto make = [&](const Shape &shape, const Transform &t) {
                 ObstacleProxy proxy;
                 proxy.tight = compute_aabb(shape, t);
@@ -816,7 +848,7 @@
     // Bring the obstacle index up to the current transforms. Runs once per step,
     // after integration and before position solving, so a kinematic platform is
     // filed at the pose the position solver actually sees.
-    void sync_obstacles() const {
+    void sync_obstacles(bool post_integration = false) const {
         const std::size_t count = bodies_.size();
         if (obstacles_dirty_ || obstacle_types_.size() != count) {
             rebuild_obstacles();
@@ -824,9 +856,7 @@
             obstacle_dirty_slots_.clear();
             return;
         }
-        if (synced_motion_ == motion_epoch_) {
-            if (obstacle_dirty_slots_.empty())
-                return;
+        if (post_integration || synced_motion_ == motion_epoch_) {
             for (std::size_t i : obstacle_dirty_slots_) {
                 if (i >= count)
                     continue;
@@ -844,6 +874,15 @@
                 refresh_obstacle_body(i);
             }
             obstacle_dirty_slots_.clear();
+            if (post_integration) {
+                for (std::size_t i : obstacle_kinematic_slots_) {
+                    if (i >= count) continue;
+                    if (same_transform(bodies_[i]->transform, obstacle_transform_[i]) &&
+                        !obstacle_state_changed(i))
+                        continue;
+                    refresh_obstacle_body(i);
+                }
+            }
             return;
         }
         bool structural = false;
@@ -904,6 +943,7 @@
             external_mutations_ = std::make_unique<MutationLog>();
         ref.mutation_log_ = external_mutations_.get();
         bodies_.push_back(std::move(body));
+        dynamic_bodies_dirty_ = true;
         if (!world_identity_)
             world_identity_ = std::make_unique<std::uint64_t>(next_world_identity_.fetch_add(1));
         if (free_identities_.empty()) {

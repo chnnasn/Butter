@@ -13,6 +13,125 @@ struct RaycastHit {
     float distance{0};
 };
 
+struct ShapeCastHit {
+    std::size_t body_index{0};
+    Vec2 point{};
+    Vec2 normal{};
+    float fraction{0};
+};
+
+struct ClosestPointHit {
+    std::size_t body_index{0};
+    Vec2 point{};
+    Vec2 normal{};
+    float distance{0};
+    bool inside{false};
+};
+
+inline Vec2 closest_point_on_segment(Vec2 p, Vec2 a, Vec2 b) {
+    const Vec2 ab = b - a;
+    const float len_sq = ab.length_squared();
+    if (len_sq <= 1e-12f)
+        return a;
+    const float t = std::clamp((p - a).dot(ab) / len_sq, 0.0f, 1.0f);
+    return a + ab * t;
+}
+
+inline ClosestPointHit closest_point_on_shape(Vec2 query, const Shape &shape,
+                                              const Transform &transform,
+                                              std::size_t index = 0) {
+    const Rot rot(transform.angle);
+    const Rot inv = inverse(rot);
+    const Vec2 local_q = rotate(query - transform.position, inv);
+
+    if (const auto *circle = std::get_if<Circle>(&shape)) {
+        const float dist = local_q.length();
+        if (dist <= circle->radius) {
+            const Vec2 n = dist > 1e-6f ? rotate(local_q / dist, rot) : Vec2{0, 1};
+            return ClosestPointHit{index, query, n, 0.0f, true};
+        }
+        const Vec2 n_local = local_q / dist;
+        const Vec2 world_n = rotate(n_local, rot);
+        return ClosestPointHit{index, transform.position + world_n * circle->radius, world_n,
+                               dist - circle->radius, false};
+    }
+    if (const auto *box = std::get_if<Box>(&shape)) {
+        const float hx = box->half_extents.x, hy = box->half_extents.y;
+        const Vec2 clamped{std::clamp(local_q.x, -hx, hx), std::clamp(local_q.y, -hy, hy)};
+        const Vec2 diff = local_q - clamped;
+        const float d = diff.length();
+        if (d > 1e-7f) {
+            const Vec2 world_pt = transform.position + rotate(clamped, rot);
+            const Vec2 world_n = rotate(diff / d, rot);
+            return ClosestPointHit{index, world_pt, world_n, d, false};
+        }
+        // Inside box: report distance 0, inside = true, normal along nearest face.
+        const float dx = hx - std::abs(local_q.x);
+        const float dy = hy - std::abs(local_q.y);
+        const Vec2 n_local = dx < dy ? Vec2{local_q.x >= 0 ? 1.0f : -1.0f, 0.0f}
+                                     : Vec2{0.0f, local_q.y >= 0 ? 1.0f : -1.0f};
+        return ClosestPointHit{index, query, rotate(n_local, rot), 0.0f, true};
+    }
+    if (const auto *cap = std::get_if<Capsule>(&shape)) {
+        const Vec2 seg_pt{0.0f, std::clamp(local_q.y, -cap->half_length, cap->half_length)};
+        const Vec2 diff = local_q - seg_pt;
+        const float dist = diff.length();
+        if (dist <= cap->radius) {
+            const Vec2 n = dist > 1e-6f ? rotate(diff / dist, rot) : Vec2{1, 0};
+            return ClosestPointHit{index, query, n, 0.0f, true};
+        }
+        const Vec2 n_local = diff / dist;
+        const Vec2 world_n = rotate(n_local, rot);
+        const Vec2 world_pt = transform.position + rotate(seg_pt + n_local * cap->radius, rot);
+        return ClosestPointHit{index, world_pt, world_n, dist - cap->radius, false};
+    }
+    auto closest_convex = [&](const std::vector<Vec2> &verts) -> ClosestPointHit {
+        if (verts.empty())
+            return ClosestPointHit{index, transform.position, {0, 1}, local_q.length(), false};
+        bool inside = verts.size() >= 3;
+        float best_sq = std::numeric_limits<float>::max();
+        Vec2 best_local = verts[0];
+        Vec2 best_edge_n{0, 1};
+        for (std::size_t i = 0; i < verts.size(); ++i) {
+            const Vec2 a = verts[i];
+            const Vec2 b = verts[(i + 1) % verts.size()];
+            const Vec2 e = b - a;
+            // Outward normal for CCW polygon
+            const Vec2 out_n = Vec2{e.y, -e.x}.normalized();
+            if ((local_q - a).dot(out_n) > 0.0f)
+                inside = false;
+            const Vec2 cp = closest_point_on_segment(local_q, a, b);
+            const float dsq = (local_q - cp).length_squared();
+            if (dsq < best_sq) {
+                best_sq = dsq;
+                best_local = cp;
+                best_edge_n = out_n;
+            }
+        }
+        if (inside)
+            return ClosestPointHit{index, query, rotate(best_edge_n, rot), 0.0f, true};
+        const float d = std::sqrt(best_sq);
+        const Vec2 n_local = d > 1e-6f ? (local_q - best_local) / d : best_edge_n;
+        return ClosestPointHit{index, transform.position + rotate(best_local, rot),
+                               rotate(n_local, rot), d, false};
+    };
+    if (const auto *poly = std::get_if<Polygon>(&shape))
+        return closest_convex(poly->vertices);
+    if (const auto *mesh = std::get_if<Mesh>(&shape)) {
+        ClosestPointHit best{index, transform.position, {0, 1},
+                             std::numeric_limits<float>::max(), false};
+        for (const auto &tri : mesh->triangles) {
+            const auto hit = closest_convex(tri.vertices);
+            if (hit.inside)
+                return hit;
+            if (hit.distance < best.distance)
+                best = hit;
+        }
+        return best;
+    }
+    return ClosestPointHit{index, transform.position, {0, 1}, local_q.length(), false};
+}
+
 inline std::optional<RaycastHit> ray_aabb(Vec2 origin, Vec2 direction, float max_distance,
                                           const AABB &box, std::size_t index) {
     float tmin = 0, tmax = max_distance;

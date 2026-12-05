@@ -93,8 +93,36 @@ class World {
         Transform before_a{}, before_b{}, after_a{}, after_b{};
         bool after_integration{}; // false denotes a position-solver correction.
     };
+    // Pre-solve callback payload: invoked after manifold assembly and before
+    // warm-start/velocity solve. Set `enabled = false` to disable the contact
+    // for this step (e.g. one-way platforms), or override friction/restitution.
+    struct PreSolveContact {
+        Body *body_a{};
+        Body *body_b{};
+        Fixture *fixture_a{};
+        Fixture *fixture_b{};
+        Vec2 normal{};
+        Vec2 point{};
+        float separation{0};
+        float friction{0};
+        float restitution{0};
+        bool enabled{true};
+    };
+    // Post-solve callback payload: invoked once per step after velocity solving
+    // with the solved normal and tangential impulse sums for each active contact.
+    struct PostSolveContact {
+        Body *body_a{};
+        Body *body_b{};
+        Fixture *fixture_a{};
+        Fixture *fixture_b{};
+        Vec2 normal{};
+        float normal_impulse{0};
+        float tangent_impulse{0};
+    };
     // Optional first-error trace at post-integration detection and position updates.
     std::function<void(const ContactDiagnostic &)> on_contact_diagnostic;
+    std::function<void(PreSolveContact &)> on_pre_solve;
+    std::function<void(const PostSolveContact &)> on_post_solve;
     const StepStatistics &step_statistics() const { return step_statistics_; }
     // Read-only sum of active normal impulses currently stored in contact points
     // (always in `fast_window` units after step() when adaptive is enabled).
@@ -243,6 +271,41 @@ class World {
         // Automatically active when `adaptive.enabled == true`; off by default so
         // callers who do not use rendering interpolation pay zero per-step copy cost.
         bool render_interpolation{false};
+
+        // Recommended configuration presets (hides 20+ low-level research knobs).
+        // 1. Balanced real-time 2D game preset (Box2D 2.4.1 semantics & speed).
+        static Config game_default() {
+            Config c;
+            c.ccd.bullets_only = true;
+            c.position_iterations = 3;
+            c.track_direct_field_writes = false;
+            c.render_interpolation = true;
+            c.single_detect = true;
+            return c;
+        }
+        // 2. High-stability stacking, heavy mass ratios, and multi-island scenes.
+        static Config high_stability() {
+            Config c;
+            c.substeps = 4;
+            c.solver_iterations = 8;
+            c.lightweight_substeps = true;
+            c.track_direct_field_writes = false;
+            c.render_interpolation = true;
+            c.adaptive.enabled = true;
+            c.adaptive.fast_substeps = 4;
+            c.adaptive.slow_substeps = 1;
+            c.adaptive.analytic_load_warmstart = true;
+            c.adaptive.motion_gated_detection = true;
+            return c;
+        }
+        // 3. High-throughput large-scale dynamic worlds with SIMD contact packets.
+        static Config high_throughput() {
+            Config c = game_default();
+            c.simd_contacts = true;
+            c.graph_colored_simd = true;
+            c.velocity_tolerance = 0.001f;
+            return c;
+        }
     };
     World() : World(Config{}) {}
     explicit World(const Config &config) : config_(config) {}
@@ -254,6 +317,7 @@ class World {
         joint->b = &b;
         joint->length = length;
         joints_.push_back(std::move(joint));
+        joint_filter_dirty_ = true;
         return *joints_.back();
     }
     SpringJoint &add_spring_joint(Body &a, Body &b, float length, float stiffness = 0.5f) {
@@ -265,6 +329,7 @@ class World {
         joint->spring_stiffness = stiffness;
         SpringJoint &ref = *joint;
         joints_.push_back(std::move(joint));
+        joint_filter_dirty_ = true;
         return ref;
     }
     // Hinge with per-body local anchors (offsets from each body origin).
@@ -280,12 +345,73 @@ class World {
         joint->reference_angle = b.transform.angle - a.transform.angle;
         HingeJoint &ref = *joint;
         joints_.push_back(std::move(joint));
+        joint_filter_dirty_ = true;
         return ref;
     }
     // Hinge pinned at one shared world point: the local anchors are derived so
     // both bodies rotate about that exact point.
     HingeJoint &add_hinge_joint_at(Body &a, Body &b, Vec2 world_point) {
         return add_hinge_joint(a, b, to_local(a, world_point), to_local(b, world_point));
+    }
+    PrismaticJoint &add_prismatic_joint(Body &a, Body &b, Vec2 local_axis_a = {1, 0},
+                                        Vec2 anchor_a = {}, Vec2 anchor_b = {}) {
+        require_unlocked();
+        auto joint = std::make_unique<PrismaticJoint>();
+        joint->a = &a;
+        joint->b = &b;
+        joint->anchor_a = anchor_a;
+        joint->anchor_b = anchor_b;
+        const float len = local_axis_a.length();
+        joint->local_axis_a = len > 1e-6f ? local_axis_a / len : Vec2{1, 0};
+        joint->reference_angle = b.transform.angle - a.transform.angle;
+        joint->collide_connected = false;
+        PrismaticJoint &ref = *joint;
+        joints_.push_back(std::move(joint));
+        joint_filter_dirty_ = true;
+        return ref;
+    }
+    PrismaticJoint &add_prismatic_joint_at(Body &a, Body &b, Vec2 world_point, Vec2 world_axis) {
+        const Vec2 local_ax = rotate(world_axis, inverse(Rot(a.transform.angle)));
+        return add_prismatic_joint(a, b, local_ax, to_local(a, world_point),
+                                   to_local(b, world_point));
+    }
+    WeldJoint &add_weld_joint(Body &a, Body &b, Vec2 anchor_a = {}, Vec2 anchor_b = {}) {
+        require_unlocked();
+        auto joint = std::make_unique<WeldJoint>();
+        joint->a = &a;
+        joint->b = &b;
+        joint->anchor_a = anchor_a;
+        joint->anchor_b = anchor_b;
+        joint->reference_angle = b.transform.angle - a.transform.angle;
+        joint->collide_connected = false;
+        WeldJoint &ref = *joint;
+        joints_.push_back(std::move(joint));
+        joint_filter_dirty_ = true;
+        return ref;
+    }
+    WeldJoint &add_weld_joint_at(Body &a, Body &b, Vec2 world_point) {
+        return add_weld_joint(a, b, to_local(a, world_point), to_local(b, world_point));
+    }
+    WheelJoint &add_wheel_joint(Body &a, Body &b, Vec2 local_axis_a = {0, 1},
+                                Vec2 anchor_a = {}, Vec2 anchor_b = {}) {
+        require_unlocked();
+        auto joint = std::make_unique<WheelJoint>();
+        joint->a = &a;
+        joint->b = &b;
+        joint->anchor_a = anchor_a;
+        joint->anchor_b = anchor_b;
+        const float len = local_axis_a.length();
+        joint->local_axis_a = len > 1e-6f ? local_axis_a / len : Vec2{0, 1};
+        joint->collide_connected = false;
+        WheelJoint &ref = *joint;
+        joints_.push_back(std::move(joint));
+        joint_filter_dirty_ = true;
+        return ref;
+    }
+    WheelJoint &add_wheel_joint_at(Body &a, Body &b, Vec2 world_point, Vec2 world_axis) {
+        const Vec2 local_ax = rotate(world_axis, inverse(Rot(a.transform.angle)));
+        return add_wheel_joint(a, b, local_ax, to_local(a, world_point),
+                               to_local(b, world_point));
     }
     // Engine integration uses stable heap-owned bodies and fixtures. Mutations
     // are rejected while callbacks/solving are active.
@@ -386,6 +512,7 @@ class World {
         wake_neighbors(*joint.a);
         wake_neighbors(*joint.b);
         std::erase_if(joints_, [&](const auto &p) { return p.get() == &joint; });
+        joint_filter_dirty_ = true;
         all_sleeping_ = false;
     }
     void destroy_body(Body &body) {
@@ -410,6 +537,8 @@ class World {
                    key[1] == reinterpret_cast<std::uintptr_t>(dead);
         });
         std::erase_if(joints_, [&](const auto &p) { return p->a == dead || p->b == dead; });
+        joint_filter_dirty_ = true;
+        dynamic_bodies_dirty_ = true;
         for (auto &fixture : body.fixtures)
             forget_contacts(fixture.get());
         // 2. Triggers, whose keys are slots: the pairs this body was in are over,
@@ -625,6 +754,8 @@ class World {
             for (int s = 0; s < substeps; ++s)
                 advance(window, s == 0, s + 1 == substeps);
         }
+        if (on_post_solve)
+            dispatch_post_solve();
         auto sleep_start = detail_clock();
         update_sleep();
         step_statistics_.sleeping_ms += milliseconds(sleep_start);
@@ -652,18 +783,34 @@ class World {
     std::size_t joint_count() const { return joints_.size(); }
     std::size_t broadphase_candidate_count() const { return broadphase_candidate_count_; }    // Broad phase accelerated queries. Both refresh the tree first, so they see
     // public transform edits without requiring a step.
+    // Optional query filter predicate: return true to include `(body, fixture)`
+    // (`fixture` is nullptr for default-shape bodies).
+    using QueryFilter = std::function<bool(const Body &, const Fixture *)>;
+
     // Run read-only queries against one synchronized pose. Do not write public
     // body/fixture fields from the callback; structural mutations are locked.
     class QueryBatch {
       public:
         QueryBatch(const QueryBatch &) = delete;
         QueryBatch &operator=(const QueryBatch &) = delete;
-        std::vector<Body *> query_aabb(const AABB &area) const {
-            return world_.query_aabb_impl(area, false);
+        std::vector<Body *> query_aabb(const AABB &area, const QueryFilter &filter = {}) const {
+            return world_.query_aabb_impl(area, false, filter);
         }
         std::optional<RaycastHit> raycast(Vec2 origin, Vec2 direction,
-                float distance = std::numeric_limits<float>::max()) const {
-            return world_.raycast_impl(origin, direction, distance, false);
+                float distance = std::numeric_limits<float>::max(),
+                const QueryFilter &filter = {}) const {
+            return world_.raycast_impl(origin, direction, distance, false, filter);
+        }
+        std::optional<ShapeCastHit> shape_cast(const Shape &shape, Transform start,
+                Vec2 translation, float max_fraction = 1.0f, const Body *ignore = nullptr,
+                const QueryFilter &filter = {}) const {
+            return world_.shape_cast_impl(shape, start, translation, max_fraction, ignore, false,
+                                          filter);
+        }
+        std::optional<ClosestPointHit> closest_point(Vec2 point,
+                float max_distance = std::numeric_limits<float>::max(),
+                const Body *ignore = nullptr, const QueryFilter &filter = {}) const {
+            return world_.closest_point_impl(point, max_distance, ignore, false, filter);
         }
       private:
         friend class World;
@@ -678,12 +825,23 @@ class World {
         const QueryBatch batch(*this);
         callback(batch);
     }
-    std::vector<Body *> query_aabb(const AABB &area) const {
-        return query_aabb_impl(area, true);
+    std::vector<Body *> query_aabb(const AABB &area, const QueryFilter &filter = {}) const {
+        return query_aabb_impl(area, true, filter);
     }
     std::optional<RaycastHit> raycast(Vec2 origin, Vec2 direction,
-            float distance = std::numeric_limits<float>::max()) const {
-        return raycast_impl(origin, direction, distance, true);
+            float distance = std::numeric_limits<float>::max(),
+            const QueryFilter &filter = {}) const {
+        return raycast_impl(origin, direction, distance, true, filter);
+    }
+    std::optional<ShapeCastHit> shape_cast(const Shape &shape, Transform start,
+            Vec2 translation, float max_fraction = 1.0f, const Body *ignore = nullptr,
+            const QueryFilter &filter = {}) const {
+        return shape_cast_impl(shape, start, translation, max_fraction, ignore, true, filter);
+    }
+    std::optional<ClosestPointHit> closest_point(Vec2 point,
+            float max_distance = std::numeric_limits<float>::max(),
+            const Body *ignore = nullptr, const QueryFilter &filter = {}) const {
+        return closest_point_impl(point, max_distance, ignore, true, filter);
     }
     // P4: Read-only rendering interpolation between previous and current step
     // poses (shortest-arc rotation). Physics code never calls this method;

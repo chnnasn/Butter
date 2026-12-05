@@ -160,6 +160,7 @@ struct Butter {
             }
         }
         else if (mode == "strict") c.track_direct_field_writes = false;
+        else if (mode == "bullets_only") { c.ccd.bullets_only = true; c.position_iterations = 3; c.track_direct_field_writes = false; }
         else if (mode == "pos3") c.position_iterations = 3;
         else if (mode == "lightweight") { c.lightweight_substeps = true; c.track_direct_field_writes = false; }
         else if (mode == "tgs") { c.lightweight_substeps = true; c.track_direct_field_writes = false; c.contact_hertz = 30; }
@@ -416,7 +417,7 @@ int main(int argc,char **argv) try {
     if(frames<1||frames>20000||count<1||count>10000||iterations<1||substeps<1||substeps>16 ||
        (mode!="optimized"&&mode!="baseline"&&mode!="soft"&&mode!="simd"&&mode!="parallel"&&mode!="anchors"&&
         mode!="colored"&&mode!="double_detect"&&mode!="adaptive"&&mode!="priority"&&mode!="compact"&&
-        mode!="scheduled"&&mode!="strict"&&mode!="pos3"&&mode!="lightweight"&&mode!="tgs"&&mode!="tgs60"))
+        mode!="scheduled"&&mode!="strict"&&mode!="bullets_only"&&mode!="pos3"&&mode!="lightweight"&&mode!="tgs"&&mode!="tgs60"))
         throw std::invalid_argument("invalid arguments");
     std::fprintf(stderr,"compiler=%s config=%s box2d=2.4.1 source_sha256=%s butter_sha256=%s dt=1/60 warmup=60\n",
         BUTTER_COMPILER,BUTTER_BUILD_CONFIG,BUTTER_BOX2D_HASH,BUTTER_SOURCE_HASH);

@@ -1066,6 +1066,31 @@
             refresh_conflict_ |= in_place != nullptr;
             return false;
         }
+        if (on_pre_solve) {
+            const float default_rest = std::max(fa.material.restitution, fb.material.restitution);
+            PreSolveContact info{c.a, c.b, fa.fixture, fb.fixture, c.normal,
+                                 m.points[0].point, m.points[0].separation,
+                                 c.friction, default_rest, true};
+            on_pre_solve(info);
+            if (!info.enabled) {
+                step_statistics_.assemble_ms += milliseconds(t_build2);
+                refresh_conflict_ |= in_place != nullptr;
+                return false;
+            }
+            c.friction = std::max(0.0f, info.friction);
+            if (info.restitution != default_rest) {
+                const float r_clamped = std::max(0.0f, info.restitution);
+                const float thresh = std::max(1.0f, std::min(fa.restitution_threshold,
+                                                             fb.restitution_threshold));
+                for (int k = 0; k < m.count; ++k) {
+                    const Vec2 ra = rotate(built[k].local_a, rot_a);
+                    const Vec2 rb = rotate(built[k].local_b, rot_b);
+                    const float speed =
+                        (point_velocity(*c.b, rb) - point_velocity(*c.a, ra)).dot(c.normal);
+                    built[k].target = -speed > thresh ? -r_clamped * speed : 0.0f;
+                }
+            }
+        }
         remember(c, built, m.count);
         step_statistics_.assemble_ms += milliseconds(t_build2);
         return true;
@@ -1247,7 +1272,7 @@
         ++step_statistics_.detection_passes;
         auto start = detail_clock();
         double cache_before = step_statistics_.cache_ms;
-        if (!force_refresh && contacts_unchanged(dt)) {
+        if (!force_refresh && !on_pre_solve && contacts_unchanged(dt)) {
             contacts_stale_ = false;
             note_build(dt);
             ++step_statistics_.unchanged_contact_steps;

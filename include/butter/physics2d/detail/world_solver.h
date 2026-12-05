@@ -1916,12 +1916,16 @@
     std::vector<std::size_t> sleep_cursor_;
     std::vector<std::span<Body *>> island_groups_;
     const std::vector<std::span<Body *>> &islands() {
-        island_bodies_.clear();
         island_edges_.clear();
         const std::size_t slots = bodies_.size();
-        for (auto &b : bodies_)
-            if (b->type == BodyType::Dynamic)
-                island_bodies_.push_back(b.get());
+        if (dynamic_bodies_dirty_) {
+            cached_dynamic_bodies_.clear();
+            for (auto &b : bodies_)
+                if (b->type == BodyType::Dynamic)
+                    cached_dynamic_bodies_.push_back(b.get());
+            dynamic_bodies_dirty_ = false;
+        }
+        island_bodies_ = cached_dynamic_bodies_;
         auto edge = [&](Body *a, Body *b) {
             if (a && b && a->type == BodyType::Dynamic && b->type == BodyType::Dynamic)
                 island_edges_.emplace_back(a, b);

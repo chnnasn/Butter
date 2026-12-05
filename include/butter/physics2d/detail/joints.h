@@ -70,7 +70,13 @@ struct JointGeometryKey {
     }
 };
 
-enum class JointKind : std::uint8_t { Distance = 0, Hinge = 1 };
+enum class JointKind : std::uint8_t {
+    Distance = 0,
+    Hinge = 1,
+    Prismatic = 2,
+    Weld = 3,
+    Wheel = 4
+};
 
 struct DistanceJoint {
     Body *a{};
@@ -505,6 +511,646 @@ struct HingeJoint : DistanceJoint {
         if (body.type == BodyType::Static || body.sleeping)
             return {};
         return body.velocity + Vec2{-body.angular_velocity * r.y, body.angular_velocity * r.x};
+    }
+};
+
+// Prismatic (slider) joint: constrains body B to translate along `local_axis_a`
+// in body A's frame while locking relative rotation. Supports translation limits
+// and a linear motor.
+struct PrismaticJoint : DistanceJoint {
+    PrismaticJoint() { kind = JointKind::Prismatic; }
+    Vec2 local_axis_a{1, 0};
+    float reference_angle{0};
+    bool enable_limit{false};
+    float lower_translation{0}, upper_translation{0};
+    bool enable_motor{false};
+    float motor_speed{0}, max_motor_force{0};
+    float max_position_correction{0.2f};
+    float perp_impulse{0}, rot_impulse{0}, motor_impulse{0};
+    float lower_impulse{0}, upper_impulse{0};
+
+    PrismaticJoint &axis(Vec2 local_axis) {
+        const float len = local_axis.length();
+        local_axis_a = len > 1e-6f ? local_axis / len : Vec2{1, 0};
+        wake_bodies();
+        return *this;
+    }
+    PrismaticJoint &limit(float lower, float upper) {
+        enable_limit = true;
+        lower_translation = lower < upper ? lower : upper;
+        upper_translation = lower < upper ? upper : lower;
+        wake_bodies();
+        return *this;
+    }
+    PrismaticJoint &no_limit() {
+        enable_limit = false;
+        lower_impulse = upper_impulse = 0;
+        wake_bodies();
+        return *this;
+    }
+    PrismaticJoint &motor(float speed, float max_force) {
+        enable_motor = true;
+        motor_speed = speed;
+        max_motor_force = max_force < 0 ? -max_force : max_force;
+        wake_bodies();
+        return *this;
+    }
+    PrismaticJoint &no_motor() {
+        enable_motor = false;
+        motor_impulse = 0;
+        wake_bodies();
+        return *this;
+    }
+    float translation() const {
+        if (!a || !b) return 0.0f;
+        const Rot ra(a->transform.angle), rb(b->transform.angle);
+        const Vec2 pa = a->transform.position + rotate(anchor_a, ra);
+        const Vec2 pb = b->transform.position + rotate(anchor_b, rb);
+        const Vec2 ax = rotate(local_axis_a, ra);
+        return (pb - pa).dot(ax);
+    }
+
+    void warm_start() override {
+        if (!a || !b) return;
+        const Rot rot_a(a->transform.angle), rot_b(b->transform.angle);
+        const Vec2 pa = a->transform.position + rotate(anchor_a, rot_a);
+        const Vec2 pb = b->transform.position + rotate(anchor_b, rot_b);
+        const Vec2 ra = pa - a->center_of_mass(rot_a);
+        const Vec2 rb = pb - b->center_of_mass(rot_b);
+        const Vec2 d = pb - pa;
+        const Vec2 ax = rotate(local_axis_a, rot_a);
+        const Vec2 perp{-ax.y, ax.x};
+        const float a1 = (d + ra).cross(ax), a2 = rb.cross(ax);
+        const float s1 = (d + ra).cross(perp), s2 = rb.cross(perp);
+        const float axial = motor_impulse + lower_impulse - upper_impulse;
+        const Vec2 P = ax * axial + perp * perp_impulse;
+        const float LA = axial * a1 + perp_impulse * s1 + rot_impulse;
+        const float LB = axial * a2 + perp_impulse * s2 + rot_impulse;
+        apply_impulses(P, LA, LB);
+    }
+
+    void solve(float dt) override {
+        if (!a || !b) return;
+        const float ma = mass_inv(*a), mb = mass_inv(*b);
+        const float ia = inertia_inv(*a), ib = inertia_inv(*b);
+        if (ma + mb + ia + ib <= 0.0f) return;
+
+        const Rot rot_a(a->transform.angle), rot_b(b->transform.angle);
+        const Vec2 pa = a->transform.position + rotate(anchor_a, rot_a);
+        const Vec2 pb = b->transform.position + rotate(anchor_b, rot_b);
+        const Vec2 ra = pa - a->center_of_mass(rot_a);
+        const Vec2 rb = pb - b->center_of_mass(rot_b);
+        const Vec2 d = pb - pa;
+        const Vec2 ax = rotate(local_axis_a, rot_a);
+        const Vec2 perp{-ax.y, ax.x};
+        const float a1 = (d + ra).cross(ax), a2 = rb.cross(ax);
+        const float s1 = (d + ra).cross(perp), s2 = rb.cross(perp);
+        const float axial_k = ma + mb + ia * a1 * a1 + ib * a2 * a2;
+        const float axial_mass = axial_k > 1e-12f ? 1.0f / axial_k : 0.0f;
+
+        // 1. Linear motor along axis
+        if (enable_motor && max_motor_force > 0.0f && axial_mass > 0.0f) {
+            const float cdot = ax.dot(b->velocity - a->velocity) + a2 * b->angular_velocity -
+                               a1 * a->angular_velocity;
+            float imp = axial_mass * (motor_speed - cdot);
+            const float old = motor_impulse;
+            const float max_imp = max_motor_force * dt;
+            motor_impulse = std::clamp(old + imp, -max_imp, max_imp);
+            imp = motor_impulse - old;
+            apply_impulses(ax * imp, imp * a1, imp * a2);
+        } else {
+            motor_impulse = 0.0f;
+        }
+
+        // 2. Translation limits along axis
+        if (enable_limit && axial_mass > 0.0f) {
+            const float cur_t = d.dot(ax);
+            if (cur_t <= lower_translation) {
+                const float cdot = ax.dot(b->velocity - a->velocity) + a2 * b->angular_velocity -
+                                   a1 * a->angular_velocity;
+                const float bias = dt > 0.0f ? 0.2f * (cur_t - lower_translation) / dt : 0.0f;
+                float imp = -axial_mass * (cdot + bias);
+                const float old = lower_impulse;
+                lower_impulse = std::max(old + imp, 0.0f);
+                imp = lower_impulse - old;
+                apply_impulses(ax * imp, imp * a1, imp * a2);
+            } else {
+                lower_impulse = 0.0f;
+            }
+            if (cur_t >= upper_translation) {
+                const float cdot = ax.dot(a->velocity - b->velocity) + a1 * a->angular_velocity -
+                                   a2 * b->angular_velocity;
+                const float bias = dt > 0.0f ? 0.2f * (upper_translation - cur_t) / dt : 0.0f;
+                float imp = -axial_mass * (cdot + bias);
+                const float old = upper_impulse;
+                upper_impulse = std::max(old + imp, 0.0f);
+                imp = upper_impulse - old;
+                apply_impulses(ax * (-imp), -imp * a1, -imp * a2);
+            } else {
+                upper_impulse = 0.0f;
+            }
+        } else {
+            lower_impulse = upper_impulse = 0.0f;
+        }
+
+        // 3. Coupled 2x2 perpendicular translation + angular lock
+        const float k11 = ma + mb + ia * s1 * s1 + ib * s2 * s2;
+        const float k12 = ia * s1 + ib * s2;
+        const float k22 = ia + ib;
+        const float cdot1 = perp.dot(b->velocity - a->velocity) + s2 * b->angular_velocity -
+                            s1 * a->angular_velocity;
+        const float cdot2 = b->angular_velocity - a->angular_velocity;
+        const float det = k11 * k22 - k12 * k12;
+        if (det > 1e-12f) {
+            const float inv = 1.0f / det;
+            const float df1 = -(k22 * cdot1 - k12 * cdot2) * inv;
+            const float df2 = -(-k12 * cdot1 + k11 * cdot2) * inv;
+            perp_impulse += df1;
+            rot_impulse += df2;
+            apply_impulses(perp * df1, df1 * s1 + df2, df1 * s2 + df2);
+        } else if (k11 > 1e-12f) {
+            const float df1 = -cdot1 / k11;
+            perp_impulse += df1;
+            apply_impulses(perp * df1, df1 * s1, df1 * s2);
+        }
+    }
+
+    void solve_position(float) override {
+        if (!a || !b) return;
+        const float ma = mass_inv(*a), mb = mass_inv(*b);
+        const float ia = inertia_inv(*a), ib = inertia_inv(*b);
+        if (ma + mb + ia + ib <= 0.0f) return;
+
+        const Rot rot_a(a->transform.angle), rot_b(b->transform.angle);
+        const Vec2 pa = a->transform.position + rotate(anchor_a, rot_a);
+        const Vec2 pb = b->transform.position + rotate(anchor_b, rot_b);
+        const Vec2 ra = pa - a->center_of_mass(rot_a);
+        const Vec2 rb = pb - b->center_of_mass(rot_b);
+        const Vec2 d = pb - pa;
+        const Vec2 ax = rotate(local_axis_a, rot_a);
+        const Vec2 perp{-ax.y, ax.x};
+        const float s1 = (d + ra).cross(perp), s2 = rb.cross(perp);
+        const float a1 = (d + ra).cross(ax), a2 = rb.cross(ax);
+
+        // Perpendicular + angular position correction
+        const float c1 = std::clamp(perp.dot(d), -max_position_correction, max_position_correction);
+        const float c2 = std::clamp(b->transform.angle - a->transform.angle - reference_angle,
+                                    -0.2f, 0.2f);
+        const float k11 = ma + mb + ia * s1 * s1 + ib * s2 * s2;
+        const float k12 = ia * s1 + ib * s2;
+        const float k22 = ia + ib;
+        const float det = k11 * k22 - k12 * k12;
+        if (det > 1e-12f) {
+            const float inv = 1.0f / det;
+            const float p1 = -(k22 * c1 - k12 * c2) * inv;
+            const float p2 = -(-k12 * c1 + k11 * c2) * inv;
+            apply_position(perp * p1, p1 * s1 + p2, p1 * s2 + p2);
+        } else if (k11 > 1e-12f) {
+            const float p1 = -c1 / k11;
+            apply_position(perp * p1, p1 * s1, p1 * s2);
+        }
+
+        // Limit position correction
+        if (enable_limit) {
+            const float cur_t = d.dot(ax);
+            float lim_err = 0.0f;
+            if (cur_t < lower_translation)
+                lim_err = std::clamp(cur_t - lower_translation, -max_position_correction, 0.0f);
+            else if (cur_t > upper_translation)
+                lim_err = std::clamp(cur_t - upper_translation, 0.0f, max_position_correction);
+            if (lim_err != 0.0f) {
+                const float ak = ma + mb + ia * a1 * a1 + ib * a2 * a2;
+                if (ak > 1e-12f) {
+                    const float imp = -lim_err / ak;
+                    apply_position(ax * imp, imp * a1, imp * a2);
+                }
+            }
+        }
+    }
+
+  private:
+    void wake_bodies() {
+        if (a && a->type == BodyType::Dynamic) a->wake();
+        if (b && b->type == BodyType::Dynamic) b->wake();
+    }
+    static float mass_inv(const Body &body) { return body.is_dynamic() ? body.inverse_mass : 0; }
+    static float inertia_inv(const Body &body) {
+        return body.is_dynamic() && !body.fixed_rotation ? body.inverse_inertia : 0;
+    }
+    void apply_impulses(Vec2 P, float LA, float LB) {
+        if (a->is_dynamic()) {
+            a->velocity -= P * a->inverse_mass;
+            if (!a->fixed_rotation) a->angular_velocity -= LA * a->inverse_inertia;
+        }
+        if (b->is_dynamic()) {
+            b->velocity += P * b->inverse_mass;
+            if (!b->fixed_rotation) b->angular_velocity += LB * b->inverse_inertia;
+        }
+    }
+    void apply_position(Vec2 P, float LA, float LB) {
+        if (a->is_dynamic()) {
+            a->transform.position -= P * a->inverse_mass;
+            if (!a->fixed_rotation) a->rotate_by(-LA * a->inverse_inertia);
+        }
+        if (b->is_dynamic()) {
+            b->transform.position += P * b->inverse_mass;
+            if (!b->fixed_rotation) b->rotate_by(LB * b->inverse_inertia);
+        }
+    }
+};
+
+// Weld joint: locks both 2D anchor coincidence and relative rotation between A
+// and B. Supports optional angular spring/damper softness (`stiffness_hz > 0`).
+struct WeldJoint : DistanceJoint {
+    WeldJoint() { kind = JointKind::Weld; }
+    float reference_angle{0};
+    float stiffness_hz{0};
+    float damping_ratio{0.7f};
+    float max_position_correction{0.2f};
+    Vec2 linear_impulse{};
+    float angular_impulse{0};
+
+    WeldJoint &softness(float hz, float damping = 0.7f) {
+        stiffness_hz = std::max(0.0f, hz);
+        damping_ratio = std::max(0.0f, damping);
+        if (a && a->type == BodyType::Dynamic) a->wake();
+        if (b && b->type == BodyType::Dynamic) b->wake();
+        return *this;
+    }
+
+    void warm_start() override {
+        if (!a || !b) return;
+        const Rot rot_a(a->transform.angle), rot_b(b->transform.angle);
+        const Vec2 pa = a->transform.position + rotate(anchor_a, rot_a);
+        const Vec2 pb = b->transform.position + rotate(anchor_b, rot_b);
+        const Vec2 mid = (pa + pb) * 0.5f;
+        const Vec2 ra = mid - a->center_of_mass(rot_a);
+        const Vec2 rb = mid - b->center_of_mass(rot_b);
+        if (a->is_dynamic()) {
+            a->velocity -= linear_impulse * a->inverse_mass;
+            if (!a->fixed_rotation)
+                a->angular_velocity -= (ra.cross(linear_impulse) + angular_impulse) * a->inverse_inertia;
+        }
+        if (b->is_dynamic()) {
+            b->velocity += linear_impulse * b->inverse_mass;
+            if (!b->fixed_rotation)
+                b->angular_velocity += (rb.cross(linear_impulse) + angular_impulse) * b->inverse_inertia;
+        }
+    }
+
+    void solve(float dt) override {
+        if (!a || !b) return;
+        const float ma = mass_inv(*a), mb = mass_inv(*b);
+        const float ia = inertia_inv(*a), ib = inertia_inv(*b);
+        if (ma + mb + ia + ib <= 0.0f) return;
+
+        const Rot rot_a(a->transform.angle), rot_b(b->transform.angle);
+        const Vec2 pa = a->transform.position + rotate(anchor_a, rot_a);
+        const Vec2 pb = b->transform.position + rotate(anchor_b, rot_b);
+        const Vec2 mid = (pa + pb) * 0.5f;
+        const Vec2 ra = mid - a->center_of_mass(rot_a);
+        const Vec2 rb = mid - b->center_of_mass(rot_b);
+
+        // 1. Angular lock (rigid or soft spring/damper)
+        const float inv_i = ia + ib;
+        if (inv_i > 1e-12f) {
+            const float cdot_w = b->angular_velocity - a->angular_velocity;
+            float dw = 0.0f;
+            if (stiffness_hz > 0.0f && dt > 0.0f) {
+                const float eff_i = 1.0f / inv_i;
+                const float omega = 2.0f * 3.14159265358979323846f * stiffness_hz;
+                const float d_coeff = 2.0f * eff_i * damping_ratio * omega;
+                const float k_coeff = eff_i * omega * omega;
+                const float h_k = dt * k_coeff;
+                const float gamma = 1.0f / (dt * (d_coeff + h_k));
+                const float ang_err = b->transform.angle - a->transform.angle - reference_angle;
+                const float bias = ang_err * h_k * gamma;
+                dw = -(cdot_w + bias + angular_impulse * gamma) / (inv_i + gamma);
+            } else {
+                dw = -cdot_w / inv_i;
+            }
+            angular_impulse += dw;
+            if (a->is_dynamic() && !a->fixed_rotation) a->angular_velocity -= dw * ia;
+            if (b->is_dynamic() && !b->fixed_rotation) b->angular_velocity += dw * ib;
+        }
+
+        // 2. 2x2 point-to-point linear lock
+        const float k11 = ma + mb + ia * ra.y * ra.y + ib * rb.y * rb.y;
+        const float k12 = -ia * ra.x * ra.y - ib * rb.x * rb.y;
+        const float k22 = ma + mb + ia * ra.x * ra.x + ib * rb.x * rb.x;
+        const float det = k11 * k22 - k12 * k12;
+        if (det > 1e-12f) {
+            const Vec2 va = a->velocity + Vec2{-a->angular_velocity * ra.y, a->angular_velocity * ra.x};
+            const Vec2 vb = b->velocity + Vec2{-b->angular_velocity * rb.y, b->angular_velocity * rb.x};
+            const Vec2 cdot = vb - va;
+            const float inv = 1.0f / det;
+            const Vec2 dp{-(k22 * cdot.x - k12 * cdot.y) * inv,
+                          -(-k12 * cdot.x + k11 * cdot.y) * inv};
+            linear_impulse += dp;
+            if (a->is_dynamic()) {
+                a->velocity -= dp * ma;
+                if (!a->fixed_rotation) a->angular_velocity -= ra.cross(dp) * ia;
+            }
+            if (b->is_dynamic()) {
+                b->velocity += dp * mb;
+                if (!b->fixed_rotation) b->angular_velocity += rb.cross(dp) * ib;
+            }
+        }
+    }
+
+    void solve_position(float) override {
+        if (!a || !b) return;
+        const float ma = mass_inv(*a), mb = mass_inv(*b);
+        const float ia = inertia_inv(*a), ib = inertia_inv(*b);
+        if (ma + mb + ia + ib <= 0.0f) return;
+
+        const Rot rot_a(a->transform.angle), rot_b(b->transform.angle);
+        const Vec2 pa = a->transform.position + rotate(anchor_a, rot_a);
+        const Vec2 pb = b->transform.position + rotate(anchor_b, rot_b);
+        const Vec2 ra = pa - a->center_of_mass(rot_a);
+        const Vec2 rb = pb - b->center_of_mass(rot_b);
+        Vec2 err = pb - pa;
+        const float err_len = err.length();
+        if (err_len > max_position_correction && err_len > 1e-6f)
+            err = err * (max_position_correction / err_len);
+
+        const float k11 = ma + mb + ia * ra.y * ra.y + ib * rb.y * rb.y;
+        const float k12 = -ia * ra.x * ra.y - ib * rb.x * rb.y;
+        const float k22 = ma + mb + ia * ra.x * ra.x + ib * rb.x * rb.x;
+        const float det = k11 * k22 - k12 * k12;
+        if (det > 1e-12f) {
+            const float inv = 1.0f / det;
+            const Vec2 dp{-(k22 * err.x - k12 * err.y) * inv,
+                          -(-k12 * err.x + k11 * err.y) * inv};
+            if (a->is_dynamic()) {
+                a->transform.position -= dp * ma;
+                if (!a->fixed_rotation) a->rotate_by(-ra.cross(dp) * ia);
+            }
+            if (b->is_dynamic()) {
+                b->transform.position += dp * mb;
+                if (!b->fixed_rotation) b->rotate_by(rb.cross(dp) * ib);
+            }
+        }
+
+        if (stiffness_hz <= 0.0f && (ia + ib) > 1e-12f) {
+            const float ang_err = std::clamp(
+                b->transform.angle - a->transform.angle - reference_angle, -0.2f, 0.2f);
+            const float dw = -ang_err / (ia + ib);
+            if (a->is_dynamic() && !a->fixed_rotation) a->rotate_by(-dw * ia);
+            if (b->is_dynamic() && !b->fixed_rotation) b->rotate_by(dw * ib);
+        }
+    }
+
+  private:
+    static float mass_inv(const Body &body) { return body.is_dynamic() ? body.inverse_mass : 0; }
+    static float inertia_inv(const Body &body) {
+        return body.is_dynamic() && !body.fixed_rotation ? body.inverse_inertia : 0;
+    }
+};
+
+// Wheel (suspension) joint: locks perpendicular translation along `local_axis_a`,
+// provides spring/damper suspension along `local_axis_a`, optional travel limits,
+// and an optional rotational wheel motor.
+struct WheelJoint : DistanceJoint {
+    WheelJoint() { kind = JointKind::Wheel; }
+    Vec2 local_axis_a{0, 1};
+    float stiffness_hz{4.0f};
+    float damping_ratio{0.7f};
+    bool enable_limit{false};
+    float lower_translation{0}, upper_translation{0};
+    bool enable_motor{false};
+    float motor_speed{0}, max_motor_torque{0};
+    float max_position_correction{0.2f};
+    float perp_impulse{0}, spring_impulse{0}, motor_impulse{0};
+    float lower_impulse{0}, upper_impulse{0};
+
+    WheelJoint &axis(Vec2 local_axis) {
+        const float len = local_axis.length();
+        local_axis_a = len > 1e-6f ? local_axis / len : Vec2{0, 1};
+        wake_bodies();
+        return *this;
+    }
+    WheelJoint &suspension(float hz, float damping = 0.7f) {
+        stiffness_hz = std::max(0.0f, hz);
+        damping_ratio = std::max(0.0f, damping);
+        wake_bodies();
+        return *this;
+    }
+    WheelJoint &motor(float speed, float max_torque) {
+        enable_motor = true;
+        motor_speed = speed;
+        max_motor_torque = max_torque < 0 ? -max_torque : max_torque;
+        wake_bodies();
+        return *this;
+    }
+    WheelJoint &no_motor() {
+        enable_motor = false;
+        motor_impulse = 0;
+        wake_bodies();
+        return *this;
+    }
+    WheelJoint &limit(float lower, float upper) {
+        enable_limit = true;
+        lower_translation = lower < upper ? lower : upper;
+        upper_translation = lower < upper ? upper : lower;
+        wake_bodies();
+        return *this;
+    }
+    WheelJoint &no_limit() {
+        enable_limit = false;
+        lower_impulse = upper_impulse = 0;
+        wake_bodies();
+        return *this;
+    }
+    float translation() const {
+        if (!a || !b) return 0.0f;
+        const Rot ra(a->transform.angle), rb(b->transform.angle);
+        const Vec2 pa = a->transform.position + rotate(anchor_a, ra);
+        const Vec2 pb = b->transform.position + rotate(anchor_b, rb);
+        return (pb - pa).dot(rotate(local_axis_a, ra));
+    }
+
+    void warm_start() override {
+        if (!a || !b) return;
+        const Rot rot_a(a->transform.angle), rot_b(b->transform.angle);
+        const Vec2 pa = a->transform.position + rotate(anchor_a, rot_a);
+        const Vec2 pb = b->transform.position + rotate(anchor_b, rot_b);
+        const Vec2 ra = pa - a->center_of_mass(rot_a);
+        const Vec2 rb = pb - b->center_of_mass(rot_b);
+        const Vec2 d = pb - pa;
+        const Vec2 ax = rotate(local_axis_a, rot_a);
+        const Vec2 perp{-ax.y, ax.x};
+        const float a1 = (d + ra).cross(ax), a2 = rb.cross(ax);
+        const float s1 = (d + ra).cross(perp), s2 = rb.cross(perp);
+        const float axial = spring_impulse + lower_impulse - upper_impulse;
+        const Vec2 P = ax * axial + perp * perp_impulse;
+        const float LA = axial * a1 + perp_impulse * s1 + motor_impulse;
+        const float LB = axial * a2 + perp_impulse * s2 + motor_impulse;
+        apply_impulses(P, LA, LB);
+    }
+
+    void solve(float dt) override {
+        if (!a || !b) return;
+        const float ma = mass_inv(*a), mb = mass_inv(*b);
+        const float ia = inertia_inv(*a), ib = inertia_inv(*b);
+        if (ma + mb + ia + ib <= 0.0f) return;
+
+        const Rot rot_a(a->transform.angle), rot_b(b->transform.angle);
+        const Vec2 pa = a->transform.position + rotate(anchor_a, rot_a);
+        const Vec2 pb = b->transform.position + rotate(anchor_b, rot_b);
+        const Vec2 ra = pa - a->center_of_mass(rot_a);
+        const Vec2 rb = pb - b->center_of_mass(rot_b);
+        const Vec2 d = pb - pa;
+        const Vec2 ax = rotate(local_axis_a, rot_a);
+        const Vec2 perp{-ax.y, ax.x};
+        const float a1 = (d + ra).cross(ax), a2 = rb.cross(ax);
+        const float s1 = (d + ra).cross(perp), s2 = rb.cross(perp);
+        const float axial_k = ma + mb + ia * a1 * a1 + ib * a2 * a2;
+        const float axial_mass = axial_k > 1e-12f ? 1.0f / axial_k : 0.0f;
+
+        // 1. Suspension spring/damper along axis
+        if (stiffness_hz > 0.0f && axial_mass > 0.0f && dt > 0.0f) {
+            const float omega = 2.0f * 3.14159265358979323846f * stiffness_hz;
+            const float d_coeff = 2.0f * axial_mass * damping_ratio * omega;
+            const float k_coeff = axial_mass * omega * omega;
+            const float h_k = dt * k_coeff;
+            const float gamma = 1.0f / (dt * (d_coeff + h_k));
+            const float cur_t = d.dot(ax);
+            const float bias = cur_t * h_k * gamma;
+            const float cdot = ax.dot(b->velocity - a->velocity) + a2 * b->angular_velocity -
+                               a1 * a->angular_velocity;
+            const float imp = -(cdot + bias + spring_impulse * gamma) / (axial_k + gamma);
+            spring_impulse += imp;
+            apply_impulses(ax * imp, imp * a1, imp * a2);
+        } else {
+            spring_impulse = 0.0f;
+        }
+
+        // 2. Rotational motor
+        if (enable_motor && max_motor_torque > 0.0f && (ia + ib) > 1e-12f) {
+            const float cdot = b->angular_velocity - a->angular_velocity - motor_speed;
+            float imp = -cdot / (ia + ib);
+            const float old = motor_impulse;
+            const float max_imp = max_motor_torque * dt;
+            motor_impulse = std::clamp(old + imp, -max_imp, max_imp);
+            imp = motor_impulse - old;
+            if (a->is_dynamic() && !a->fixed_rotation) a->angular_velocity -= imp * ia;
+            if (b->is_dynamic() && !b->fixed_rotation) b->angular_velocity += imp * ib;
+        } else {
+            motor_impulse = 0.0f;
+        }
+
+        // 3. Suspension travel limits
+        if (enable_limit && axial_mass > 0.0f) {
+            const float cur_t = d.dot(ax);
+            if (cur_t <= lower_translation) {
+                const float cdot = ax.dot(b->velocity - a->velocity) + a2 * b->angular_velocity -
+                                   a1 * a->angular_velocity;
+                const float bias = dt > 0.0f ? 0.2f * (cur_t - lower_translation) / dt : 0.0f;
+                float imp = -axial_mass * (cdot + bias);
+                const float old = lower_impulse;
+                lower_impulse = std::max(old + imp, 0.0f);
+                imp = lower_impulse - old;
+                apply_impulses(ax * imp, imp * a1, imp * a2);
+            } else {
+                lower_impulse = 0.0f;
+            }
+            if (cur_t >= upper_translation) {
+                const float cdot = ax.dot(a->velocity - b->velocity) + a1 * a->angular_velocity -
+                                   a2 * b->angular_velocity;
+                const float bias = dt > 0.0f ? 0.2f * (upper_translation - cur_t) / dt : 0.0f;
+                float imp = -axial_mass * (cdot + bias);
+                const float old = upper_impulse;
+                upper_impulse = std::max(old + imp, 0.0f);
+                imp = upper_impulse - old;
+                apply_impulses(ax * (-imp), -imp * a1, -imp * a2);
+            } else {
+                upper_impulse = 0.0f;
+            }
+        } else {
+            lower_impulse = upper_impulse = 0.0f;
+        }
+
+        // 4. Rigid perpendicular guide constraint
+        const float pk = ma + mb + ia * s1 * s1 + ib * s2 * s2;
+        if (pk > 1e-12f) {
+            const float cdot = perp.dot(b->velocity - a->velocity) + s2 * b->angular_velocity -
+                               s1 * a->angular_velocity;
+            const float imp = -cdot / pk;
+            perp_impulse += imp;
+            apply_impulses(perp * imp, imp * s1, imp * s2);
+        }
+    }
+
+    void solve_position(float) override {
+        if (!a || !b) return;
+        const float ma = mass_inv(*a), mb = mass_inv(*b);
+        const float ia = inertia_inv(*a), ib = inertia_inv(*b);
+        if (ma + mb + ia + ib <= 0.0f) return;
+
+        const Rot rot_a(a->transform.angle), rot_b(b->transform.angle);
+        const Vec2 pa = a->transform.position + rotate(anchor_a, rot_a);
+        const Vec2 pb = b->transform.position + rotate(anchor_b, rot_b);
+        const Vec2 ra = pa - a->center_of_mass(rot_a);
+        const Vec2 rb = pb - b->center_of_mass(rot_b);
+        const Vec2 d = pb - pa;
+        const Vec2 ax = rotate(local_axis_a, rot_a);
+        const Vec2 perp{-ax.y, ax.x};
+        const float s1 = (d + ra).cross(perp), s2 = rb.cross(perp);
+        const float a1 = (d + ra).cross(ax), a2 = rb.cross(ax);
+
+        const float c_perp = std::clamp(perp.dot(d), -max_position_correction, max_position_correction);
+        const float pk = ma + mb + ia * s1 * s1 + ib * s2 * s2;
+        if (pk > 1e-12f) {
+            const float imp = -c_perp / pk;
+            apply_position(perp * imp, imp * s1, imp * s2);
+        }
+
+        if (enable_limit) {
+            const float cur_t = d.dot(ax);
+            float lim_err = 0.0f;
+            if (cur_t < lower_translation)
+                lim_err = std::clamp(cur_t - lower_translation, -max_position_correction, 0.0f);
+            else if (cur_t > upper_translation)
+                lim_err = std::clamp(cur_t - upper_translation, 0.0f, max_position_correction);
+            if (lim_err != 0.0f) {
+                const float ak = ma + mb + ia * a1 * a1 + ib * a2 * a2;
+                if (ak > 1e-12f) {
+                    const float imp = -lim_err / ak;
+                    apply_position(ax * imp, imp * a1, imp * a2);
+                }
+            }
+        }
+    }
+
+  private:
+    void wake_bodies() {
+        if (a && a->type == BodyType::Dynamic) a->wake();
+        if (b && b->type == BodyType::Dynamic) b->wake();
+    }
+    static float mass_inv(const Body &body) { return body.is_dynamic() ? body.inverse_mass : 0; }
+    static float inertia_inv(const Body &body) {
+        return body.is_dynamic() && !body.fixed_rotation ? body.inverse_inertia : 0;
+    }
+    void apply_impulses(Vec2 P, float LA, float LB) {
+        if (a->is_dynamic()) {
+            a->velocity -= P * a->inverse_mass;
+            if (!a->fixed_rotation) a->angular_velocity -= LA * a->inverse_inertia;
+        }
+        if (b->is_dynamic()) {
+            b->velocity += P * b->inverse_mass;
+            if (!b->fixed_rotation) b->angular_velocity += LB * b->inverse_inertia;
+        }
+    }
+    void apply_position(Vec2 P, float LA, float LB) {
+        if (a->is_dynamic()) {
+            a->transform.position -= P * a->inverse_mass;
+            if (!a->fixed_rotation) a->rotate_by(-LA * a->inverse_inertia);
+        }
+        if (b->is_dynamic()) {
+            b->transform.position += P * b->inverse_mass;
+            if (!b->fixed_rotation) b->rotate_by(LB * b->inverse_inertia);
+        }
     }
 };
 
