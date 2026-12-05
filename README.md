@@ -1,7 +1,5 @@
 # Butter
 
-2026-10-16: Fixed substep force integration and surviving body handles. Added batched queries, solver caching and reproducible Box2D comparisons. See the [validation report (Chinese)](docs/optimization-20261016.md) for implementation limits, unsuccessful experiments and raw measurements.
-
 > **Butter** - Make Physics Smooth Again!
 > A modern, fluent, intuitive C++20 header-only physics engine.
 
@@ -11,8 +9,7 @@
 
 Butter aims for a C#/TypeScript-like fluent API while keeping C++ performance and zero-overhead abstraction.
 
-Both 3D and 2D APIs are available. The quick start below uses 3D; the latest
-optimization and [benchmark results](#2d-benchmark-report-2026-09-21) concern 2D.
+The quick start uses `butter::physics3d`. A 2D project can include `butter::physics2d` independently. See the [2D and 3D benchmarks](#2d-and-3d-benchmarks) for measured performance and accuracy.
 
 ## Quick Start
 
@@ -46,12 +43,38 @@ int main() {
 }
 ```
 
+## 2D and 3D benchmarks
+
+Butter `f0c1469` was measured on 2026-12-05 on Windows x64 with an Intel Core i7-14650HX and MSVC 19.50 Release. Both benchmarks ran serially on logical processor 2. Values are the median of three P95s in microseconds, lower is faster. A query sample times the whole ray batch. Other samples time one physics step. The references are Box2D 2.4.1 for 2D and Jolt 5.0.0 for 3D.
+
+| Dimension | Workload | Butter P95 (µs) | Reference P95 (µs) |
+|---|---|---:|---:|
+| 2D | 100 identical rays through a row of boxes | 80.3 | 6,095.7 |
+| 2D | 100 rays across a grid, varying origins and angles | 73.6 | 48.2 |
+| 2D | 1,000 bullets at 100 m/s | 1,098.7 | 1,336.0 |
+| 3D | 256 closest-hit rays | 31.9 | 49.7 |
+| 3D | 32 spheres relaunched at 240 m/s each frame | 20.1 | 45.0 |
+
+### 2D · Box2D 2.4.1
+
+Both engines passed all 12 scene quality checks. Butter took less time on the repeated ray, while Box2D took less time on the multi-directional grid rays and the dense piles. In the 2D `fast` scene, the projectiles hit the wall once during the measured window, so the P95 includes approach and settling. The 3D scene relaunches them every frame. Bodies may sleep naturally. The 2D `sleep_stack` scene gets a longer, 300-step warmup.
+
+![P95 time across 12 2D workloads on a log scale, with values for Butter and Box2D](docs/benchmarks/2026-12-05/2d-p95.svg)
+
+### 3D · Jolt 5.0.0
+
+Butter passed all eight geometry checks. Its maximum bullet position error was 0.50 mm, and every ray hit the expected body with zero distance error. Jolt passed five checks. Asterisks mark `stack`, `mass_ratio` and `obstacles`, where its maximum centre displacement exceeded the 0.20 m limit.
+
+![P95 time across eight 3D workloads. Asterisks flag results exceeding the geometric error limit.](docs/benchmarks/2026-12-05/3d-p95.svg)
+
+[Summary CSV](docs/benchmarks/2026-12-05/summary.csv) · [Raw runs and build fingerprints](docs/benchmarks/2026-12-05) · [Reproduce the timings and charts](examples/README.md#reproduce-the-measurements-and-charts) · [Earlier 2D validation](docs/optimization-20261016.md) · [3D scene and error definitions](docs/bench-3d-jolt.md)
+
 ## Build
 
 ```bash
-cmake -S . -B build
-cmake --build build
-ctest --test-dir build
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
 ```
 
 ## Tests
@@ -88,13 +111,10 @@ Tests use lightweight assertions and do not depend on third-party frameworks.
 | `test_2d_lifetime` | Destroying a body disturbs only its own contacts, joints and slots |
 | `test_2d_runtime` | Batched queries, synchronization, CCD bounds and cache/SIMD/parallel equivalence |
 | `test_2d_mesh` | Mesh index cost, boundary-surface contacts, seam normals and two-point manifolds |
+| `test_2d_adaptive`, `test_2d_callbacks_queries`, `test_2d_extra_joints`, `test_2d_chain_and_presets` | Adaptive substeps, query callbacks, extra joints, chains and presets |
+| `test_3d_engine`, `test_3d_stability`, `test_3d_ccd`, `test_3d_mesh`, `test_3d_joints`, `test_3d_lifetime`, `test_3d_runtime`, `test_3d_solver`, `test_3d_geometry` | Engine integration, stability, CCD, meshes, joints, lifetime, runtime, solver and geometry |
 
-Run all tests:
-
-```bash
-cmake --build build
-ctest --test-dir build --output-on-failure
-```
+The full CTest suite passed **41/41 in Debug and 41/41 in Release** for this revision.
 
 ## 3D API
 
@@ -133,8 +153,7 @@ triggers, raycast/AABB queries, distance and revolute constraints and a
 `physics2d_playground` example. `bench_2d [count] [circles|boxes] [awake] [staggered]`
 checks landing correctness and reports active and sleeping costs separately; `awake`
 explicitly keeps bodies active for comparisons, and `staggered` drops each body from
-its own height so an independent CCD timeline per island is actually exercised. This
-internal landing benchmark differs from the TomCat stack benchmark below. The 2D
+its own height so an independent CCD timeline per island is actually exercised. The 2D
 module now includes conservative swept CCD for circles, boxes, capsules and convex
 polygons; meshes are still discrete, because conservative advancement needs a closed
 form support function that a non-convex triangle set does not have. The mesh itself
@@ -196,7 +215,7 @@ reports the count for the last step.
 A 2D `Mesh` carries its own BVH over its triangles, built from them and invalidated
 whenever the vertices change. A query descends the index instead of walking every
 triangle, so the triangle count stops appearing in the per-step cost: a mesh of 80
-triangles costs 22.16 triangle tests per step and one of 3,200 costs 24.03, a 40x
+triangles costs 22.24 triangle tests per step and one of 3,200 costs 24.03, a 40x
 triangle count for 1.08x work. The mesh's world bounds are read off the index
 rather than re-derived from every triangle, and `mesh_triangle_tests()` reports the
 running count so the property can be asserted rather than assumed.
@@ -260,9 +279,7 @@ whether one of them can actually change the other's path through an impulse, so 
 lone bullet or a moving platform no longer forces every unrelated mover onto one
 shared timeline. Each island is then advanced to its own end of step inside a
 single call, which keeps the stationary index built once instead of once per
-island. On 1,000 staggered circles this drops CCD work from 926,000 to 360,566
-bounds tests and CCD time from 60.7 ms to 33.0 ms per 360 frames, while the
-already-resting trajectories stay bit-identical. Bullets and kinematic bodies
+island. Bullets and kinematic bodies
 remain coupled to everything they can reach; the partition only stops coupling the
 things they cannot.
 
@@ -278,162 +295,6 @@ verify physical time, penetration, sleep, and matching activity first.
 impacts, moving kinematics, bullet pairs, angular/offset sweeps, multiple rebounds,
 filters, sleeping bodies, contact transitions, budget fallback, and a deterministic
 dense-time collision oracle. Its checks stay enabled in Release builds.
-
-## 2D benchmark report (2026-09-21)
-
-### Latest: `a8e4336` against `9baad05`
-
-The latest changes reduce CCD geometry allocations and reject distant obstacles
-before rebuilding position-correction bounds. Potential hits still run the full
-CCD guard. Earlier changes precompute velocity constraints, reuse contact geometry
-and skip redundant CCD/detection in fully sleeping worlds. Solver iterations,
-sleep thresholds and CCD budgets were not relaxed; the solver remains serial.
-
-Environment and adapter: [TomCat Engine — `dev_butter`](https://github.com/chnnasn/TomCat_Engine/tree/dev_butter).
-These local tests use an isolated copy of that adapter with Butter headers; they
-do not update the engine branch's pinned dependency. Release, single thread,
-1/60 s, 60 warm-up steps and 300 measured steps; six alternating old/new rounds,
-discard the first and take the median of five. Timings are milliseconds per step.
-
-| Scene | Bodies | `9baad05` | `a8e4336` |
-| --- | ---: | ---: | ---: |
-| Separated motion | 100 | 0.019314 | 0.018888 |
-| Separated motion | 500 | 0.099302 | 0.098543 |
-| Separated motion | 1,000 | 0.212034 | 0.210657 |
-| Falling circles | 100 | 0.026110 | 0.027397 |
-| Falling circles | 500 | 0.356339 | 0.338405 |
-| Falling circles | 1,000 | 1.139450 | 1.033050 |
-| Box stacks | 100 | 0.068556 | 0.059709 |
-| Box stacks | 500 | 5.405940 | 4.081260 |
-| Box stacks | 1,000 | 12.166300 | 9.203220 |
-
-500/1,000 boxes take about **25%/24% less time**, and 1,000 circles about **9% less**.
-Separated motion is comparable. The 100-circle scene is about 1.29 microseconds
-slower (5%); this is not a universal speedup. These are Butter-to-Butter results,
-not new Box2D ratios. A mean below 16.67 ms does not guarantee every step meets 60 Hz.
-
-All nine scenes match the old version's per-step state hashes and active-body-step
-counts. All timed runs advance five measured seconds with zero CCD limits, budget
-exhaustion, nonconvergence, zero-time repeats, nonfinite positions or detected
-below-ground centers. The stricter native 500/1,000-box tests check floor geometry
-throughout 60 seconds: all bodies first sleep at **9.57/12.17 seconds** and remain
-asleep. Their awake state at six seconds is not evidence of a permanent sleep failure.
-These results validate the supplied scenes, not arbitrary physics workloads.
-
-`world.step_statistics()` exposes CCD, detection, velocity, position, cache and
-sleeping times, activity counts, `stationary_steps` and `projection_fast_rejections`.
-In a separate 1,000-box diagnostic, position solving fell from about 4.03 to
-1.49 ms/step with unchanged correction/candidate counts. Contact detection remains
-a major cost; compare activity and trajectories before further performance claims.
-
-See [implementation, invalidation rules and validation](docs/serial-optimization.md)
-and [108 raw samples](docs/benchmarks/projection-followup-20260921.csv).
-The raw file's `baseline9` means `9baad05`; `retest` means the code committed as `a8e4336`.
-Reproduction commands are in the [examples and diagnostics guide](examples/README.md#2d-regressions-and-benchmarks).
-
-That report also carries the later follow-ups: contact/derivation/obstacle/lifetime
-structure, the measured solver-arrangement comparison (sub-steps, position relaxation,
-compliant contacts, interleaved joints), the mesh and capsule consistency work, and the
-per-island CCD scheduling described above with its work-counter tables.
-
-### External Box2D reference: `52f15a5`
-
-The supplied later TomCat report compared Butter `52f15a5` with Box2D 2.4.1 on an
-i7-14650HX using Release, one thread and the same warm-up/measurement schedule:
-
-| Scene (1,000 bodies) | Box2D | Butter `52f15a5` | Butter / Box2D |
-| --- | ---: | ---: | ---: |
-| Separated motion | 0.2118 ms | 0.2217 ms | 1.05× |
-| Falling circles | 0.5340 ms | 1.4868 ms | 2.78× |
-| Box stacks | 3.0651 ms | 13.6228 ms | 4.44× |
-
-Separated motion was effectively on par; dense contacts remained several times
-slower. The adapter used updated Butter in an isolated directory because the
-branch still pinned an older dependency at the time. Different engine trajectories
-and sleep schedules make these same-initial-scene costs, not equal-quality throughput.
-Do not divide the latest local timings by these older Box2D timings to claim a new ratio.
-
-<details>
-<summary>Historical report: ea8ef90 and the first serial optimization</summary>
-
-**Serial optimization follow-up:** a same-session rerun against `ea8ef90` measured
-1,000-box stepping at **55.152 → 13.968 ms**, circles at **6.888 → 1.470 ms**, and
-separated motion at **1.351 → 0.221 ms**. The 500/1,000-box scenes settle at about
-9.57/12.17 seconds and stay asleep through 60 seconds. See the
-[bilingual implementation and validation report](docs/serial-optimization.md)
-for cache rules, matched-activity allocation diagnostics, raw samples and limits.
-The report below preserves the earlier `ea8ef90` versus Box2D measurement.
-
-Test environment and integration: [TomCat Engine — `dev_butter`](https://github.com/chnnasn/TomCat_Engine/tree/dev_butter).
-This run tested **Butter `ea8ef90`** through that branch's physics adapter against
-**Box2D 2.4.1** from TomCat's `main` branch. **At the time, `dev_butter` pinned an older
-Butter revision**: these results used updated headers in an isolated test
-directory, not an updated dependency in the engine branch.
-
-Hardware and build: Intel Core i7-14650HX, Windows x64, MSVC 19.50.35724,
-C++20 Release (`/O2 /DNDEBUG`), single-threaded workloads. Each scene uses a
-1/60-second timestep, 60 warmup steps and 300 measured steps, with CCD and sleeping
-enabled. Box2D uses `Step(8,3)`; the Butter adapter maps this to 8 iterations.
-Six runs alternate library order; the first is discarded and the median of the
-remaining five is reported. No concurrent tests or compilation ran during timing;
-CPU affinity and power plans were not controlled. Timings exclude creation,
-rendering, scripts and engine synchronization.
-
-### Step time for 1,000 dynamic bodies
-
-| Scene | Box2D | Butter | Butter / Box2D time |
-| --- | ---: | ---: | ---: |
-| Separated motion, no collisions | 0.206 ms | 1.108 ms | 5.38× |
-| Falling circles | 0.537 ms | 5.867 ms | 10.92× |
-| Box stacks | 2.967 ms | 51.237 ms | 17.27× |
-
-The main observed improvement is in box stacking. Circle landings and separated
-motion remain in roughly the same relative performance range.
-
-| Box count | Previous run: Butter / Box2D time | This run: Butter / Box2D time |
-| --- | ---: | ---: |
-| 100 | 974.42× | 35.80× |
-| 500 | 134.74× | 28.43× |
-| 1,000 | 81.37× | 17.27× |
-
-These cross-session ratios are observations, not controlled version speedup
-factors. The engines follow different trajectories and sleep schedules, so the
-results compare actual costs from the same initial scenes, not equal-quality
-solver throughput.
-
-### Correctness and stability checks
-
-Separate diagnostics covered falling circles and box stacks at 100, 500 and
-1,000 bodies (six scenes):
-
-| Check | Result |
-| --- | --- |
-| Simulation time during 300 measured steps | Full 5 seconds in all six scenes |
-| CCD-limited steps | 0 |
-| Impact-budget exhaustion | 0 |
-| CCD nonconvergence | 0 |
-| Repeated zero-time collisions | 0 |
-| Detected ground crossings within the platform | 0 |
-| Nonfinite positions | 0 |
-
-All circle scenes and the 100-box stack slept. The 500- and 1,000-box stacks
-remained awake at the end. The ground check tests body centers within
-`abs(x) < 99`; it is not a full geometry-level penetration proof. The previously
-reproduced world stall, ground crossing and zero-time repeat failures did not
-recur in these cases. This limited validation does not replace comprehensive
-physics correctness testing.
-
-At about **51 ms per step**, this historical `ea8ef90` result exceeded the
-**16.67 ms** budget for 60 Hz. The newer measurements and sleep investigation
-above supersede that performance assessment.
-
-The supplied source, raw data and reproduction instructions are in the local
-TomCat checkout at `.scratch/comparison-20260921-r2/README.md` (not published by
-the branch link above). See also the repository's
-[CCD follow-up](docs/ccd-zero-time-followup.md) for implementation diagnostics
-and regression coverage; its local timing run is separate from this report.
-
-</details>
 
 ## Examples
 
@@ -495,11 +356,11 @@ dependency and is never vendored into Butter.
 - Better stacking stability and contact quality
 - Reduce dense-contact detection and cache overhead with matched-activity benchmarks
 - Preserve thin-wall CCD and long-term stability while optimizing serial work
-- More joints: slider, fixed, motor
+- Expand joint stability coverage at extreme mass ratios
 
 ### Mid-term
 
-- Multithreaded solver after serial correctness and profiling
+- Improve scaling of the parallel solver
 - Basic soft body, cloth, spring bones
 - Vehicle and character controllers
 

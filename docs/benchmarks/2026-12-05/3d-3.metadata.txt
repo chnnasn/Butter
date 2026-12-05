@@ -1,0 +1,1 @@
+Jolt f2d1175432f8225450dea252322ba2dbaa83a370, Butter 12d9b0087b625b22242ce5fe794fb1473c142c887400528a4ca5b4f3ae62a5d9, MSVC-19.50.35724.0 Release, dt=1/60, 15 warmup + 180 samples per trial

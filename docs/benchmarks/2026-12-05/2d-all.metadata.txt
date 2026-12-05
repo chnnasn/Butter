@@ -1,0 +1,4 @@
+compiler=MSVC-19.50.35724.0 config=Release box2d=2.4.1 source_sha256=8b100c936f5e87d6adcd440d3686a7a996845f1c6305d49d2d5150e50dcb1993 butter_sha256=c77d878eb75be140b37b13fdb053648ea04408ec6ad110713f6224b8e0a015de dt=1/60 warmup=60
+Butter position iterations depend on mode and joint budget; Box2D position iterations=3. Compare quality separately.
+cpp_new excludes aligned allocation, malloc and Box2D block allocator; CCD limits unavailable for Box2D.
+Box2D polygon skin is its default 0.01m; outline height error includes skin gaps. Quality gates: floor<=25mm, fast wall<=1mm, joint<=50mm, stack height error<=0.5m.

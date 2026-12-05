@@ -2,8 +2,7 @@
 
 [中文](README.zh-CN.md)
 
-Run the commands below from the repository root. Butter's 2D and 3D examples
-use separate APIs; the latest 2D optimizations do not change the 3D solver.
+Run these commands from the repository root. The 2D examples use `butter::physics2d` and the 3D examples use `butter::physics3d`.
 
 | Target | Purpose | Extra dependency |
 | --- | --- | --- |
@@ -74,21 +73,55 @@ build/examples/Release/exploding_crates.exe
 - Contact velocity includes angular velocity, so spinning fragments are slowed by friction.
 - Linear and angular damping let debris lose energy and settle.
 
-## 2D benchmark results
+## Reproduce the measurements and charts
 
-This crate demo uses the 3D API. The separate TomCat 2D adapter benchmark,
-including `a8e4336` results, historical Box2D references and correctness limits, is documented
-in the [main README](../README.md#2d-benchmark-report-2026-09-21).
-Its timing numbers do not describe this demo.
+The headless benchmarks time physics steps or entire ray batches. Each entry is the median of three P95s. The 2026-12-05 run used Butter `f0c1469`. The full CTest suite passed in both Debug (**41/41**) and Release (**41/41**).
 
-The latest local six-round comparison against `9baad05` measured 1,000 boxes at
-**12.166 → 9.203 ms/step** (about 24% less) and 1,000 circles at
-**1.139 → 1.033 ms/step** (about 9% less). The 100-circle scene increased by about
-1.29 microseconds. Per-step state hashes and activity counts match across nine
-scenes; these are not new Box2D ratios. Environment/adapter:
-[TomCat Engine `dev_butter`](https://github.com/chnnasn/TomCat_Engine/tree/dev_butter).
-Testing used isolated updated headers, not a dependency update to that branch.
-See [bilingual validation and raw data](../docs/serial-optimization.md).
+| Workload | Butter P95 (µs) | Reference P95 (µs) |
+|---|---:|---:|
+| 2D · 200-box pile | 894.8 | 235.7 (Box2D-2.4.1) |
+| 2D · 100 grid rays | 73.6 | 48.2 (Box2D-2.4.1) |
+| 3D · 256 closest-hit rays | 31.9 | 49.7 (Jolt) |
+| 3D · 32 high-speed spheres hitting a wall | 20.1 | 45.0 (Jolt) |
+
+[Charts for all 20 scenes](../README.md#2d-and-3d-benchmarks) · [Raw CSVs and build fingerprints](../docs/benchmarks/2026-12-05)
+
+The 2D `all` and `extended` suites cover eight and four scenes. Each engine runs three rounds per scene with natural sleep, eight velocity iterations and one substep. Each round warms up for 60 steps (300 for `sleep_stack`) and measures 300. The 3D driver runs Butter, Jolt, Jolt, Butter and pools the two trials per engine for each P95. Each trial warms up for 15 steps and measures 180. Launch the driver three times. A 3D geometry gate failure produces a complete CSV and exit code 1. These rows remain visible in the chart.
+
+These commands use PowerShell and Visual Studio on Windows. Plotting requires Python and Matplotlib. For offline builds supply `BUTTER_BOX2D_SOURCE_DIR` and `BUTTER_JOLT_SOURCE_DIR` to the corresponding configure commands. Single-configuration generators omit the executable path’s `Release/` component.
+
+~~~powershell
+cmake -S . -B build/readme-2d -DCMAKE_BUILD_TYPE=Release -DBUTTER_BUILD_BENCHMARKS=ON -DBUTTER_COMPARE_BOX2D=ON
+cmake -S . -B build/readme-3d -DCMAKE_BUILD_TYPE=Release -DBUTTER_BUILD_BENCHMARKS=ON -DBUTTER_COMPARE_JOLT=ON
+cmake --build build/readme-2d --config Release --target bench_2d_compare
+cmake --build build/readme-3d --config Release --target bench_3d_compare
+
+$out = New-Item -Force -ItemType Directory build/readme-results
+$proc = Get-Process -Id $PID
+$previous = $proc.ProcessorAffinity
+try {
+    $proc.ProcessorAffinity = [IntPtr]4
+    foreach ($set in 'all','extended') {
+        & ./build/readme-2d/benchmarks/Release/bench_2d_compare.exe $set 300 1000 8 1 natural optimized 2> "$out/2d-$set.metadata.txt" | Set-Content -Encoding ascii "$out/2d-$set.csv"
+        if ($LASTEXITCODE -ne 0) { throw "Incomplete 2D run" }
+    }
+    foreach ($i in 1..3) {
+        & ./build/readme-3d/benchmarks/Release/bench_3d_compare.exe 2> "$out/3d-$i.metadata.txt" | Set-Content -Encoding ascii "$out/3d-$i.csv"
+        $code = $LASTEXITCODE
+        $rows = Import-Csv "$out/3d-$i.csv"
+        if ($rows.Count -ne 16 -or $code -ne [int]($rows.result -contains 'FAIL')) { throw "Incomplete 3D run" }
+    }
+} finally {
+    $proc.ProcessorAffinity = $previous
+}
+python benchmarks/plot_readme_results.py build/readme-results
+~~~
+
+To regenerate both figures and the summary from the published CSVs:
+
+~~~sh
+python benchmarks/plot_readme_results.py docs/benchmarks/2026-12-05
+~~~
 
 ## 2D regressions and benchmarks
 
@@ -115,15 +148,8 @@ Visual Studio / Windows commands:
 For single-configuration builds, omit `Release/` and `.exe`. The stack executable
 takes body count, `circles`/`boxes`, then total steps (including the first 60 warm-up
 steps). The 3,600-step runs observe 60 seconds, checking floor geometry, time and
-CCD failures. At `a8e4336`, 500/1,000 boxes sleep at about 9.57/12.17 seconds and
-stay asleep through the end. Thin-wall tests also cover rotation, compound offsets
-and 4/16/17/64-vertex polygons. Release and Debug both pass all 17 CTest cases.
+CCD failures. Thin-wall tests also cover rotation, compound offsets and polygons with 4, 16, 17 and 64 vertices.
 
-`bench_2d` is a separate internal landing workload, not a reproduction of the
-TomCat adapter table. It reports active/sleeping phases, active-body steps, stage
-times and allocations. Its `awake` mode deliberately wakes bodies every step;
-compare that mode only with equivalent activity. The adapter tables exclude
-rendering and scene creation. Do not use visual smoothness or FPS as a replacement
-for physics time, floor checks, CCD diagnostics and sleeping validation.
+`bench_2d` reports active and sleeping costs, active-body steps and allocations. Its `awake` option wakes all bodies each step to isolate the effect of sleeping.
 
 Back to the main README: [../README.md](../README.md).

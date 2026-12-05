@@ -29,7 +29,11 @@ The gate uses the worst geometric error across both trials, including warmup. A 
 | free | 256 freely translating bodies. Distance from the exact constant-velocity trajectory | 0.001 |
 | spheres | Two layers of 64 spheres falling onto a plane. Maximum floor penetration and excess height above the resting layers after one second | 0.05 |
 
-## Recorded run
+## Current README measurements
+
+The 2026-12-05 README figures use three fresh runs at Butter `f0c1469`. The median run-level P95 for 256 closest-hit rays was 31.9 µs for Butter and 49.7 µs for Jolt. For 32 high-speed spheres it was 20.1 µs and 45.0 µs, respectively. [Chart](benchmarks/2026-12-05/3d-p95.svg) · [Raw runs and metadata](benchmarks/2026-12-05)
+
+## Earlier five-run optimization comparison
 
 Five paired runs used Windows x64, an Intel Core i7-14650HX and MSVC 19.50.35724.0 Release. Both executables were pinned to logical processor 2. Each pair ran the full benchmark before and after the optimization, alternating which executable went first. The Butter headers and benchmark driver had SHA-256 fingerprints `a7bb4dd7655d3c79ce34f6675033c8176d811c9c00becfbe5bb6b82d10999b3f` (before) and `12d9b0087b625b22242ce5fe794fb1473c142c887400528a4ca5b4f3ae62a5d9` (after). Both executables used the same Jolt revision and benchmark driver.
 
