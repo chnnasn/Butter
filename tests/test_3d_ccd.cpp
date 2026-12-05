@@ -446,7 +446,75 @@ static void test_projection_guard() {
     assert(bead.transform.position.x > -0.16f);
 }
 
+static void test_translating_sphere_box_features() {
+    const Shape sphere = Sphere{0.2f}, box = Box{{0.5f, 1, 1}};
+    const Quat rotation = Quat::from_axis_angle({0, 0, 1}, kPi / 2);
+    const ShapeSweep wall{&box, {{1, 2, 0}, rotation}, {{1, 3, 0}, rotation},
+                          2, {{0, 1, 0}, {}}};
+    const ShapeSweep ball{&sphere, {{-1, 0, 0}, {}}, {{-1, 4, 0}, {}}, 1, {{1, 0, 0}, {}}};
+    const auto hit = sweep_shapes(ball, wall), reverse = sweep_shapes(wall, ball);
+    assert(hit.hit && reverse.hit && std::abs(hit.fraction - 1.3f / 3) < 0.001f);
+    assert(hit.normal.y > 0.999f && reverse.normal.y < -0.999f);
+    assert(std::abs(hit.point.y - (1.5f + hit.fraction)) < 0.001f);
+    assert((hit.point - reverse.point).length() < 1e-5f);
+
+    const ShapeSweep fixed{&box, {}, {}, 2};
+    ShapeSweep corner{&sphere, {{-2, 1.15f, 1.15f}, {}}, {{2, 1.15f, 1.15f}, {}}, 0.2f};
+    assert(!sweep_shapes(corner, fixed).hit); // Crosses the expanded AABB but misses the rounded corner.
+    corner.start.position.z = corner.end.position.z = 0;
+    const auto edge = sweep_shapes(corner, fixed);
+    const float x = -0.5f - std::sqrt(0.2f * 0.2f - 0.15f * 0.15f);
+    assert(edge.hit && std::abs(edge.fraction - (x + 2) / 4) < 0.001f);
+    assert(edge.normal.x > 0.6f && edge.normal.y < -0.7f);
+}
+
+static void test_trigger_only_motion_and_static_scan() {
+    // Exercise the direct sparse static scan, the populated tree and the exhaustive reference.
+    for (bool broadphase : {false, true}) {
+        for (int obstacles : {1, 8}) {
+            World::Config cfg;
+            cfg.gravity = {};
+            cfg.enable_broadphase = broadphase;
+            World world(cfg);
+            for (int i = 0; i < obstacles; ++i)
+                world.create_body().static_body().at(2, 8.f*i, 0).box(.05f, 2, 2).build();
+            auto &trigger = world.create_body().at(0, 0, 0).sphere(.2f).trigger(true).bullet()
+                                .velocity(240,0,0).angular_velocity(0,0,1.e-8f).damping(0,0).build();
+            world.step(1.f/60);
+            assert(std::abs(trigger.transform.position.x - 4.f) < 1e-5f);
+            assert(same_quat(trigger.transform.rotation, Quat::identity()));
+            assert(world.ccd_statistics().toi_hits == 0);
+            auto &solid = world.create_body().sphere(.2f).bullet().velocity(240,0,0).damping(0,0).build();
+            world.step(1.f/60);
+            assert(std::abs(solid.transform.position.x - 1.75f) < .002f);
+            assert(std::abs(trigger.transform.position.x - 8.f) < 1e-5f);
+        }
+    }
+}
+
+// A projectile may reverse within the segment its proxy has just crossed.
+static void test_reversing_proxy_reuses_tree_leaf() {
+    DynamicTree tree;
+    const AABB start{{-.2f,-.2f,-.2f},{.2f,.2f,.2f}};
+    const Vec3 delta{1.75f,0,0};
+    const AABB end{start.min + delta, start.max + delta};
+    const auto leaf = tree.create_proxy(start, 17, .05f);
+    assert(tree.move_proxy(leaf, end, delta, .05f));
+    for (int i = 0; i < 8; ++i) {
+        assert(!tree.move_proxy(leaf, start, -delta, .05f));
+        assert(!tree.move_proxy(leaf, end, delta, .05f));
+    }
+    const AABB distant{start.min + 10 * delta, start.max + 10 * delta};
+    assert(tree.move_proxy(leaf, distant, 9 * delta, .05f));
+    bool found = false;
+    tree.query(distant, [&](auto id) { found |= id == 17; });
+    assert(found);
+}
+
 int main() {
+    test_reversing_proxy_reuses_tree_leaf();
+    test_trigger_only_motion_and_static_scan();
+    test_translating_sphere_box_features();
     test_iteration_failure_is_local();
     test_projection_guard();
     test_mesh_sweep_and_thin_wall_control();

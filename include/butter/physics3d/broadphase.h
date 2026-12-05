@@ -77,16 +77,20 @@ class DynamicTree {
     bool move_proxy(std::uint32_t id, const AABB &bounds, Vec3 displacement, float margin) {
         if (id >= nodes_.size() || !nodes_[id].leaf)
             return false;
-        const AABB fat = fatten(bounds, margin);
-        const AABB huge = fatten(fat, margin * 4.0f);
-        if (contains(nodes_[id].bounds, bounds) && contains(huge, nodes_[id].bounds))
+        AABB swept = fatten(bounds, margin);
+        // For a moving proxy retain the just-traversed region as well as a
+        // short prediction. Reversal or interpolation within that segment need
+        // not reinsert the leaf and rediscover all its neighbours.
+        for (int axis = 0; axis < 3; ++axis) {
+            const float width = bounds.max[axis] - bounds.min[axis] + 2 * margin;
+            const float past = std::clamp(-displacement[axis], -4 * width, 4 * width);
+            const float ahead = std::clamp(2 * displacement[axis], -margin, margin);
+            swept.min[axis] += std::min({0.0f, past, ahead});
+            swept.max[axis] += std::max({0.0f, past, ahead});
+        }
+        if (contains(nodes_[id].bounds, bounds) && contains(fatten(swept, margin * 4), nodes_[id].bounds))
             return false;
         remove_leaf(id);
-        AABB swept = fat;
-        const Vec3 predict = displacement * 2.0f;
-        if (predict.x < 0.0f) swept.min.x += predict.x; else swept.max.x += predict.x;
-        if (predict.y < 0.0f) swept.min.y += predict.y; else swept.max.y += predict.y;
-        if (predict.z < 0.0f) swept.min.z += predict.z; else swept.max.z += predict.z;
         nodes_[id].bounds = swept;
         insert_leaf(id);
         return true;

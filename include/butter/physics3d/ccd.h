@@ -46,6 +46,7 @@ struct CcdStatistics {
 };
 
 inline float quat_angle_between(const Quat &a, const Quat &b) {
+    if (same_quat(a, b)) return 0.0f;
     float dot = std::abs(a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z);
     dot = std::clamp(dot, 0.0f, 1.0f);
     return 2.0f * std::acos(dot);
@@ -83,12 +84,79 @@ struct SweepHit {
     float safe_fraction{1.0f}; // Earliest uncertified trajectory segment.
 };
 
+namespace detail {
+
+// A translating sphere can only reach a box after it crosses every separating
+// face plane. If the crossing lies on a finite face, that plane gives the TOI
+// directly. Rounded edges, corners and initial contacts use the distance solver.
+inline bool sweep_sphere_box_face(const Sphere &sphere, const ShapeSweep &shot,
+                                  const Box &box, const ShapeSweep &target, float tolerance,
+                                  SweepHit &result) {
+    Vec3 center = shot.start.position;
+    if (shot.local.position != Vec3{})
+        center += quat_rotate(shot.start.rotation.normalized(), shot.local.position);
+    const Vec3 travel = shot.end.position - shot.start.position;
+    Vec3 delta = travel - (target.end.position - target.start.position);
+    Vec3 local = center - target.start.position;
+    const bool aligned = same_quat(target.start.rotation, Quat{}) && same_quat(target.local.rotation, Quat{});
+    Quat box_rotation{};
+    if (aligned) {
+        local -= target.local.position;
+    } else {
+        const Quat body_rotation = target.start.rotation.normalized();
+        box_rotation = (body_rotation * target.local.rotation).normalized();
+        local = quat_inv_rotate(box_rotation, local - quat_rotate(body_rotation, target.local.position));
+        delta = quat_inv_rotate(box_rotation, delta);
+    }
+    const Vec3 half = box.half_extents;
+    const Vec3 gaps{std::abs(local.x) - half.x, std::abs(local.y) - half.y, std::abs(local.z) - half.z};
+    int axis = gaps.y > gaps.x ? 1 : 0;
+    if (gaps.z > gaps[axis]) axis = 2;
+    const float separation = gaps[axis] - sphere.radius;
+    if (separation <= tolerance) return false;
+
+    const float sign = local[axis] < 0.0f ? 1.0f : -1.0f;
+    const float closing = delta[axis] * sign;
+    if (closing <= 0.0f || closing < separation - tolerance) return true;
+
+    const float t = (separation - 0.5f * tolerance) / closing;
+    if (t > 1.0f) return false;
+    const Vec3 at = local + delta * t;
+    for (int tangent = 0; tangent < 3; ++tangent)
+        if (tangent != axis && std::abs(at[tangent]) > half[tangent]) return false;
+    Vec3 normal{};
+    normal[axis] = sign;
+    result.hit = true;
+    result.fraction = t;
+    result.normal = aligned ? normal : quat_rotate(box_rotation, normal);
+    result.point = center + travel * t + result.normal * (sphere.radius + 0.25f * tolerance);
+    return true;
+}
+
+} // namespace detail
+
 // 3D Conservative Advancement Time-of-Impact (TOI) between two swept shapes.
 inline SweepHit sweep_shapes(const ShapeSweep &a, const ShapeSweep &b,
                              const CcdSettings &settings = {}) {
     SweepHit result{};
     if (!a.shape || !b.shape)
         return result;
+
+    const float target_tol = std::max(settings.tolerance, 1.0e-4f);
+    if (settings.max_toi_iterations >= 2 && a.angular_travel == Vec3{} && b.angular_travel == Vec3{} &&
+        same_quat(a.start.rotation, a.end.rotation) && same_quat(b.start.rotation, b.end.rotation)) {
+        if (const auto *s = std::get_if<Sphere>(a.shape)) {
+            if (const auto *box = std::get_if<Box>(b.shape))
+                if (detail::sweep_sphere_box_face(*s, a, *box, b, target_tol, result)) return result;
+        } else if (const auto *s = std::get_if<Sphere>(b.shape)) {
+            if (const auto *box = std::get_if<Box>(a.shape)) {
+                if (detail::sweep_sphere_box_face(*s, b, *box, a, target_tol, result)) {
+                    if (result.hit) result.normal = -result.normal;
+                    return result;
+                }
+            }
+        }
+    }
 
     // Handle Mesh on either side by sweeping against overlapping BVH triangles.
     if (const auto *mesh_b = triangle_surface(*b.shape)) {
@@ -143,7 +211,6 @@ inline SweepHit sweep_shapes(const ShapeSweep &a, const ShapeSweep &b,
                             b.angle() * b.angular_radius;
 
     float t = 0.0f;
-    const float target_tol = std::max(settings.tolerance, 1.0e-4f);
     for (int iter = 0; iter < settings.max_toi_iterations; ++iter) {
         const Transform ta = a.evaluate(t);
         const Transform tb = b.evaluate(t);

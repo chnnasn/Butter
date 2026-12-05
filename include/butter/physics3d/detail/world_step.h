@@ -124,6 +124,9 @@ struct CcdWorkspace {
 
 std::vector<std::size_t> ccd_members_, ccd_visit_stamp_;
 std::size_t ccd_query_serial_{};
+// Sparse static environments are cheaper to scan than a tree containing many movers.
+std::array<std::pair<std::size_t, AABB>, 4> ccd_static_proxies_{};
+std::size_t ccd_static_count_{};
 std::vector<AABB> ccd_reach_;
 
 static float solid_radius(const Body &body) {
@@ -142,6 +145,21 @@ AABB body_swept_aabb(std::size_t idx, float step_dt) const {
     const bool moves = (b.type != BodyType::Static && !b.sleeping);
     const Vec3 disp = moves ? (b.velocity * step_dt) : Vec3{};
     const float w_len = moves ? b.angular_velocity.length() : 0.0f;
+    if (step_dt == 0 || b.fixed_rotation || w_len <= 1.0e-7f) {
+        AABB box = AABB::empty();
+        if (b.use_default_shape) {
+            if (!b.trigger) box = compute_aabb(b.shape, start);
+        } else {
+            for (const auto &f : b.fixtures)
+                if (f && !f->trigger)
+                    box.encapsulate(compute_aabb(f->shape, compose_transform(start, f->local)));
+        }
+        if (valid(box)) {
+            box.min += Vec3{}.component_min(disp);
+            box.max += Vec3{}.component_max(disp);
+        }
+        return box;
+    }
     const Quat end_rot =
         (moves && !b.fixed_rotation && w_len > 1.0e-7f)
             ? (Quat::from_axis_angle(b.angular_velocity / w_len, w_len * step_dt) * start.rotation).normalized()
@@ -183,8 +201,7 @@ bool advance_positions_with_ccd(float dt) {
         return false;
     }
 
-    if (config_.enable_broadphase)
-        sync_broadphase(false); // Static fixtures keep this index throughout the window.
+    ccd_static_count_ = 0;
     ccd_members_.clear();
     ccd_reach_.resize(n);
     AABB centers = AABB::empty();
@@ -192,16 +209,34 @@ bool advance_positions_with_ccd(float dt) {
     bool partition = config_.enable_broadphase && !on_pre_solve && !contact_filter;
     for (std::size_t i = 0; i < n; ++i) {
         const Body &body = *bodies_[i];
-        if (body.is_static()) continue;
+        if (body.is_static()) {
+            if (ccd_static_count_ < ccd_static_proxies_.size())
+                ccd_static_proxies_[ccd_static_count_].first = i;
+            ++ccd_static_count_;
+            continue;
+        }
         ccd_members_.push_back(i);
         centers.encapsulate(body.center_of_mass());
         // A moving prescribed body can inject energy without a finite mass bound.
         if (body.is_kinematic() || body.inverse_mass <= 0.0f) partition = false;
-        const Vec3 w = quat_inv_rotate(body.transform.rotation, body.angular_velocity);
-        energy2 += double(body.mass) * body.velocity.length_squared() + w.dot(body.inertia * w);
+        energy2 += double(body.mass) * body.velocity.length_squared();
+        if (body.angular_velocity != Vec3{}) {
+            const Vec3 w = quat_inv_rotate(body.transform.rotation, body.angular_velocity);
+            energy2 += w.dot(body.inertia * w);
+        }
         if (body.material.restitution > 1.0f) partition = false;
         for (const auto &f : body.fixtures)
             if (f && f->material.restitution > 1.0f) partition = false;
+    }
+    if (config_.enable_broadphase) {
+        if (ccd_static_count_ <= ccd_static_proxies_.size()) {
+            for (std::size_t k = 0; k < ccd_static_count_; ++k) {
+                auto &[slot, bounds] = ccd_static_proxies_[k];
+                bounds = body_swept_aabb(slot, 0).expanded(std::max(broadphase_margin(), config_.ccd.tolerance));
+            }
+        } else {
+            sync_broadphase(false);
+        }
     }
     const Vec3 spread = centers.extents();
     int axis = spread.y > spread.x ? 1 : 0;
@@ -277,14 +312,17 @@ bool advance_ccd_island(std::span<const std::size_t> members, float dt, float &l
             const Body &b = *bodies_[i];
             is_mover[i] = !held[i] && !b.sleeping &&
                           (b.velocity != Vec3{} || (!b.fixed_rotation && b.angular_velocity != Vec3{}));
+            any_motion |= is_mover[i] != 0;
+        }
+        if (!any_motion) break;
+        for (auto i : members) {
             const AABB sb = body_swept_aabb(i, is_mover[i] ? remaining : 0.0f);
             if (!valid(sb)) continue;
-            any_motion |= is_mover[i] != 0;
             swept_bounds[i] = sb;
             movers.push_back(i);
             mover_centers.encapsulate(sb.center());
         }
-        if (!any_motion) {
+        if (movers.empty()) {
             advance_unheld(remaining);
             break;
         }
@@ -295,7 +333,8 @@ bool advance_ccd_island(std::span<const std::size_t> members, float dt, float &l
         auto make_sweep = [&](const Body &b, const Shape &shape, Transform local) {
             // The integrator translates the mass centre and rotates the shape about it.
             const bool moving = !b.is_static() && is_mover[b.slot];
-            const Vec3 travel = moving && !b.fixed_rotation ? b.angular_velocity * remaining : Vec3{};
+            const Vec3 travel = moving && !b.fixed_rotation && b.angular_velocity.length_squared() > 1.0e-14f
+                                  ? b.angular_velocity * remaining : Vec3{};
             const Transform start{b.center_of_mass(), b.transform.rotation};
             const Transform end{moving ? start.position + b.velocity * remaining : start.position, start.rotation};
             local.position -= b.local_center;
@@ -457,7 +496,12 @@ bool advance_ccd_island(std::span<const std::size_t> members, float dt, float &l
         // A static body can have several proxies. Sweep each body's fixtures once per mover.
         for (std::size_t ia : movers) {
             if (!is_mover[ia]) continue;
-            if (config_.enable_broadphase) {
+            if (config_.enable_broadphase && ccd_static_count_ <= ccd_static_proxies_.size()) {
+                for (std::size_t k = 0; k < ccd_static_count_; ++k) {
+                    const auto &[ib, bounds] = ccd_static_proxies_[k];
+                    if (swept_bounds[ia].overlaps(bounds)) test_pair(ia, ib);
+                }
+            } else if (config_.enable_broadphase) {
                 if (++ccd_query_serial_ == 0) {
                     std::fill(ccd_visit_stamp_.begin(), ccd_visit_stamp_.end(), 0);
                     ++ccd_query_serial_;
@@ -530,8 +574,8 @@ bool advance_ccd_island(std::span<const std::size_t> members, float dt, float &l
             if (vn <= 0.0f)
                 continue;
 
-            const Mat3 inv_ia = a_dyn ? ba.world_inverse_inertia_tensor() : Mat3::zero();
-            const Mat3 inv_ib = b_dyn ? bb.world_inverse_inertia_tensor() : Mat3::zero();
+            const Mat3 inv_ia = a_dyn ? cached_inverse_inertia(ba) : Mat3::zero();
+            const Mat3 inv_ib = b_dyn ? cached_inverse_inertia(bb) : Mat3::zero();
             const float ima = a_dyn ? ba.inverse_mass : 0.0f;
             const float imb = b_dyn ? bb.inverse_mass : 0.0f;
             const Vec3 ra_n = ra.cross(h.normal);
