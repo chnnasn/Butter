@@ -40,6 +40,10 @@ class BodyBuilder {
         shape_ = Mesh{std::move(vertices), std::move(triangles)};
         return *this;
     }
+    BodyBuilder &heightfield(int columns, int rows, float spacing, const std::vector<float> &heights) {
+        shape_ = Heightfield{columns, rows, spacing, heights};
+        return *this;
+    }
 
     BodyBuilder &velocity(float x, float y, float z) { velocity_ = {x, y, z}; return *this; }
     BodyBuilder &velocity(const Vec3 &v) { velocity_ = v; return *this; }

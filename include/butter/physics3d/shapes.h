@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <span>
+#include <stdexcept>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -125,7 +127,9 @@ struct Capsule {
 };
 
 struct Convex {
+    struct Face { Vec3 normal; std::vector<std::uint32_t> indices; };
     std::vector<Vec3> vertices;
+    std::vector<Face> faces;
     Vec3 centroid{};
     float bounding_radius{0.0f};
 
@@ -133,6 +137,8 @@ struct Convex {
     explicit Convex(std::vector<Vec3> pts) : vertices(std::move(pts)) { finalize(); }
 
     void finalize() {
+        faces.clear();
+        vertex_stamp_ = vertex_stamp();
         centroid = {};
         bounding_radius = 0.0f;
         if (vertices.empty())
@@ -144,6 +150,105 @@ struct Convex {
         for (const auto &v : vertices)
             max_r2 = std::max(max_r2, (v - centroid).length_squared());
         bounding_radius = std::sqrt(max_r2);
+        build_faces();
+    }
+
+    bool faces_current() const { return vertex_stamp_ == vertex_stamp(); }
+
+  private:
+    std::uint64_t vertex_stamp_{};
+    std::uint64_t vertex_stamp() const {
+        std::uint64_t hash = vertices.size();
+        for (const auto &v : vertices)
+            for (int axis = 0; axis < 3; ++axis)
+                hash = (hash ^ std::bit_cast<std::uint32_t>(v[axis])) * 1099511628211ull;
+        return hash;
+    }
+    void build_faces() {
+        if (vertices.size() < 4 || bounding_radius <= 0.0f) return;
+        const float eps = 1.0e-5f * bounding_radius;
+        using Index = std::uint32_t;
+        auto farthest = [&](auto score) {
+            Index best = 0;
+            for (Index i = 1; i < vertices.size(); ++i)
+                if (score(vertices[i]) > score(vertices[best])) best = i;
+            return best;
+        };
+        const Vec3 origin = vertices[0];
+        const Index b = farthest([&](Vec3 p) { return (p - origin).length_squared(); });
+        const Vec3 axis = (vertices[b] - origin).normalized();
+        const Index c = farthest([&](Vec3 p) { return axis.cross(p - origin).length_squared(); });
+        const Vec3 perp = axis.cross(vertices[c] - origin);
+        if (perp.length() <= eps) return;
+        const Vec3 plane = perp.normalized();
+        const Index d = farthest([&](Vec3 p) { return std::abs(plane.dot(p - origin)); });
+        if (std::abs(plane.dot(vertices[d] - origin)) <= eps) return;
+
+        const Vec3 inside = (origin + vertices[b] + vertices[c] + vertices[d]) * 0.25f;
+        struct Facet { Index a, b, c; Vec3 n; };
+        std::vector<Facet> hull;
+        auto add = [&](Index i, Index j, Index k) {
+            Vec3 n = (vertices[j] - vertices[i]).cross(vertices[k] - vertices[i]);
+            if (n.length_squared() <= eps * eps * eps * eps) return;
+            n = n.normalized();
+            if (n.dot(inside - vertices[i]) > 0) { std::swap(j, k); n = -n; }
+            hull.push_back({i, j, k, n});
+        };
+        add(0,b,c); add(0,c,d); add(0,d,b); add(b,d,c);
+        std::vector<std::pair<Index, Index>> horizon;
+        for (Index i = 0; i < vertices.size(); ++i) {
+            horizon.clear();
+            auto edge = [&](Index u, Index v) {
+                auto reverse = std::find(horizon.begin(), horizon.end(), std::pair{v, u});
+                if (reverse == horizon.end()) horizon.emplace_back(u, v);
+                else horizon.erase(reverse);
+            };
+            std::erase_if(hull, [&](const Facet &f) {
+                if (f.n.dot(vertices[i] - vertices[f.a]) <= eps) return false;
+                edge(f.a, f.b); edge(f.b, f.c); edge(f.c, f.a);
+                return true;
+            });
+            for (auto [u, v] : horizon) add(u, v, i);
+        }
+        // Merge coplanar facets, then compute the planar hull to discard
+        // tessellation vertices on the interior and along straight edges.
+        for (const Facet &f : hull) {
+            auto found = std::find_if(faces.begin(), faces.end(), [&](const Face &face) {
+                return face.normal.dot(f.n) > 1 - 1e-6f &&
+                    std::abs(face.normal.dot(vertices[f.a] - vertices[face.indices.front()])) <= eps;
+            });
+            if (found == faces.end()) {
+                faces.push_back({f.n, {f.a, f.b, f.c}});
+            } else {
+                found->indices.insert(found->indices.end(), {f.a, f.b, f.c});
+            }
+        }
+        for (Face &face : faces) {
+            Vec3 u{}, v{};
+            build_tangent_basis(face.normal, u, v);
+            auto &ids = face.indices;
+            std::sort(ids.begin(), ids.end(), [&](Index i, Index j) {
+                const Vec3 delta = vertices[i] - vertices[j];
+                if (delta.dot(u) != 0) return delta.dot(u) < 0;
+                if (delta.dot(v) != 0) return delta.dot(v) < 0;
+                return i < j;
+            });
+            ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+            std::vector<Index> polygon;
+            auto append = [&](Index i, std::size_t base) {
+                while (polygon.size() >= base + 2) {
+                    const Vec3 a = vertices[polygon[polygon.size() - 2]], b = vertices[polygon.back()];
+                    if ((b-a).cross(vertices[i]-a).dot(face.normal) > eps * eps) break;
+                    polygon.pop_back();
+                }
+                polygon.push_back(i);
+            };
+            for (Index i : ids) append(i, 0);
+            const auto base = polygon.size() - 1;
+            for (auto it = ids.rbegin() + 1; it != ids.rend(); ++it) append(*it, base);
+            polygon.pop_back();
+            ids.swap(polygon);
+        }
     }
 };
 
@@ -164,6 +269,7 @@ struct Mesh {
     // Per-triangle outward unit normal and 3 neighbor normals for internal-edge clamping.
     std::vector<Vec3> tri_normals;
     std::vector<std::array<int, 3>> edge_neighbors;
+    std::vector<std::array<bool, 3>> active_edges;
     std::vector<BvhNode> bvh;
     std::vector<int> tri_order;
     AABB local_bounds{};
@@ -176,9 +282,49 @@ struct Mesh {
     }
 
     void build_acceleration() {
+        grid_columns_ = grid_rows_ = 0;
+        build_triangles();
+    }
+
+    // Regular terrain uses the same adjacency and narrow phase as a mesh.
+    // Its cells already form a spatial index, so it needs no BVH nodes.
+    static Mesh regular_grid(int columns, int rows, float spacing, const std::vector<float> &heights) {
+        if (columns < 2 || rows < 2 || !(spacing > 0.0f) || !std::isfinite(spacing) ||
+            static_cast<std::uint64_t>(columns) * rows != heights.size() ||
+            heights.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()) / 2)
+            throw std::invalid_argument("heightfield requires a rectangular grid and positive spacing");
+        Mesh mesh;
+        mesh.grid_columns_ = columns;
+        mesh.grid_rows_ = rows;
+        mesh.grid_spacing_ = spacing;
+        mesh.vertices.reserve(heights.size());
+        mesh.triangles.reserve(2 * static_cast<std::size_t>(columns - 1) * (rows - 1));
+        for (int z = 0; z < rows; ++z) {
+            for (int x = 0; x < columns; ++x) {
+                const auto i = static_cast<std::uint32_t>(z * columns + x);
+                if (!std::isfinite(heights[i]))
+                    throw std::invalid_argument("heightfield samples must be finite");
+                mesh.vertices.push_back({x * spacing, heights[i], z * spacing});
+                if (x + 1 < columns && z + 1 < rows) {
+                    const auto next = i + columns;
+                    mesh.triangles.push_back({i, next, next + 1});
+                    mesh.triangles.push_back({i, next + 1, i + 1});
+                }
+            }
+        }
+        mesh.build_triangles();
+        return mesh;
+    }
+
+  private:
+    int grid_columns_{}, grid_rows_{};
+    float grid_spacing_{1.0f};
+
+    void build_triangles() {
         ++geometry_version;
         tri_normals.assign(triangles.size(), Vec3::up());
         edge_neighbors.assign(triangles.size(), {-1, -1, -1});
+        active_edges.assign(triangles.size(), {true, true, true});
         bvh.clear();
         tri_order.clear();
         local_bounds = AABB::empty();
@@ -218,13 +364,27 @@ struct Mesh {
         }
         std::sort(edges.begin(), edges.end(),
                   [](const EdgeRef &x, const EdgeRef &y) { return x.key < y.key; });
-        for (std::size_t i = 0; i + 1 < edges.size(); ++i) {
-            if (edges[i].key == edges[i + 1].key && edges[i].tri != edges[i + 1].tri) {
-                edge_neighbors[edges[i].tri][edges[i].edge] = edges[i + 1].tri;
-                edge_neighbors[edges[i + 1].tri][edges[i + 1].edge] = edges[i].tri;
+        for (std::size_t i = 0; i < edges.size();) {
+            std::size_t end = i + 1;
+            while (end < edges.size() && edges[end].key == edges[i].key) ++end;
+            if (end == i + 2 && edges[i].tri != edges[i + 1].tri) {
+                const auto &a = edges[i], &b = edges[i + 1];
+                edge_neighbors[a.tri][a.edge] = b.tri;
+                edge_neighbors[b.tri][b.edge] = a.tri;
+                const Triangle &tri = triangles[a.tri];
+                const std::uint32_t idx[] = {tri.i0, tri.i1, tri.i2};
+                const Vec3 edge = vertices[idx[(a.edge + 1) % 3]] - vertices[idx[a.edge]];
+                // On an outward-wound convex ridge the adjacent normal rotates
+                // positively about this directed edge. Valleys and coplanar
+                // seams must use the face normal instead of an edge normal.
+                const float signed_turn = edge.dot(tri_normals[a.tri].cross(tri_normals[b.tri]));
+                const bool active = signed_turn > 1.0e-5f * edge.length();
+                active_edges[a.tri][a.edge] = active_edges[b.tri][b.edge] = active;
             }
+            i = end;
         }
 
+        if (grid_columns_) return;
         // Build top-down midpoint BVH.
         tri_order.resize(triangles.size());
         for (std::size_t i = 0; i < triangles.size(); ++i)
@@ -233,8 +393,40 @@ struct Mesh {
         build_bvh_node(0, static_cast<int>(triangles.size()));
     }
 
+  public:
+    AABB closest_search_bounds(Vec3 p) const {
+        if (!grid_columns_) return local_bounds;
+        auto nearest_index = [&](float v, int count) {
+            return static_cast<int>(std::clamp(std::round(static_cast<double>(v) / grid_spacing_),
+                                               0.0, static_cast<double>(count - 1)));
+        };
+        const auto vertex = nearest_index(p.z, grid_rows_) * grid_columns_ + nearest_index(p.x, grid_columns_);
+        const float r = (p - vertices[vertex]).length() + 1e-5f;
+        const Vec3 extent{r,r,r};
+        return {p-extent,p+extent};
+    }
+
     template <class Visitor>
     void query_local_aabb(const AABB &area, Visitor &&visitor) const {
+        if (grid_columns_) {
+            if (!local_bounds.overlaps(area)) return;
+            auto index = [&](float coordinate, int max_cell, bool lower) {
+                const double p = static_cast<double>(coordinate) / grid_spacing_;
+                return static_cast<int>(std::clamp(lower ? std::ceil(p) - 1 : std::floor(p),
+                                                   0.0, static_cast<double>(max_cell)));
+            };
+            const int x0 = index(area.min.x, grid_columns_ - 2, true);
+            const int x1 = index(area.max.x, grid_columns_ - 2, false);
+            const int z0 = index(area.min.z, grid_rows_ - 2, true);
+            const int z1 = index(area.max.z, grid_rows_ - 2, false);
+            for (int z = z0; z <= z1; ++z)
+                for (int x = x0; x <= x1; ++x) {
+                    const int first = 2 * (z * (grid_columns_ - 1) + x);
+                    visitor(first);
+                    visitor(first + 1);
+                }
+            return;
+        }
         if (bvh.empty())
             return;
         int stack[128];
@@ -308,7 +500,29 @@ struct Mesh {
     }
 };
 
-using Shape = std::variant<Sphere, Box, Capsule, Convex, Mesh>;
+class Heightfield {
+    Mesh terrain_;
+    std::uint64_t sample_stamp_{};
+  public:
+    Heightfield(int columns, int rows, float spacing, const std::vector<float> &heights)
+        : terrain_(Mesh::regular_grid(columns, rows, spacing, heights)) {
+        for (float y : heights)
+            sample_stamp_ = (sample_stamp_ ^ std::bit_cast<std::uint32_t>(y)) * 1099511628211ull;
+    }
+    const Mesh &terrain() const { return terrain_; }
+    std::uint64_t sample_stamp() const { return sample_stamp_; }
+};
+
+struct Triangle {
+    std::array<Vec3, 3> vertices;
+};
+
+using Shape = std::variant<Sphere, Box, Capsule, Convex, Mesh, Heightfield, Triangle>;
+
+inline const Mesh *triangle_surface(const Shape &shape) {
+    if (const auto *grid = std::get_if<Heightfield>(&shape)) return &grid->terrain();
+    return std::get_if<Mesh>(&shape);
+}
 
 // ---------------------------------------------------------------------------
 // Mass & full 3x3 Inertia Tensor (with Parallel-Axis Theorem)
@@ -422,6 +636,14 @@ inline std::uint64_t hash_float(std::uint64_t h, float f) {
 
 inline std::uint64_t shape_hash(const Shape &shape) {
     std::uint64_t h = static_cast<std::uint64_t>(shape.index()) + 1u;
+    if (const auto *tri = std::get_if<Triangle>(&shape)) {
+        for (const Vec3 &v : tri->vertices) {
+            h = hash_float(h, v.x);
+            h = hash_float(h, v.y);
+            h = hash_float(h, v.z);
+        }
+        return h;
+    }
     if (const auto *s = std::get_if<Sphere>(&shape)) {
         return hash_float(h, s->radius);
     }
@@ -443,7 +665,9 @@ inline std::uint64_t shape_hash(const Shape &shape) {
         }
         return h;
     }
-    if (const auto *m = std::get_if<Mesh>(&shape)) {
+    if (const auto *m = triangle_surface(shape)) {
+        if (const auto *grid = std::get_if<Heightfield>(&shape))
+            h = hash_combine_u64(h, grid->sample_stamp());
         h = hash_combine_u64(h, m->geometry_version);
         h = hash_combine_u64(h, m->vertices.size());
         h = hash_combine_u64(h, m->triangles.size());
@@ -461,6 +685,9 @@ inline std::uint64_t shape_hash(const Shape &shape) {
 }
 
 inline float bounding_radius(const Shape &shape) {
+    if (const auto *t = std::get_if<Triangle>(&shape)) {
+        return std::max({t->vertices[0].length(), t->vertices[1].length(), t->vertices[2].length()});
+    }
     if (const auto *s = std::get_if<Sphere>(&shape))
         return std::max(s->radius, 0.0f);
     if (const auto *b = std::get_if<Box>(&shape))
@@ -473,7 +700,7 @@ inline float bounding_radius(const Shape &shape) {
             r2 = std::max(r2, v.length_squared());
         return std::sqrt(r2);
     }
-    if (const auto *m = std::get_if<Mesh>(&shape)) {
+    if (const auto *m = triangle_surface(shape)) {
         if (m->local_bounds.is_empty())
             return 0.0f;
         return std::max(m->local_bounds.min.length(), m->local_bounds.max.length());
@@ -482,6 +709,11 @@ inline float bounding_radius(const Shape &shape) {
 }
 
 inline AABB compute_aabb(const Shape &shape, const Transform &t) {
+    if (const auto *tri = std::get_if<Triangle>(&shape)) {
+        AABB b = AABB::empty();
+        for (const auto &v : tri->vertices) b.encapsulate(transform_point(t, v));
+        return b;
+    }
     if (const auto *s = std::get_if<Sphere>(&shape)) {
         const Vec3 r{s->radius, s->radius, s->radius};
         return {t.position - r, t.position + r};
@@ -509,7 +741,7 @@ inline AABB compute_aabb(const Shape &shape, const Transform &t) {
             box.encapsulate(transform_point(t, v));
         return box;
     }
-    if (const auto *m = std::get_if<Mesh>(&shape)) {
+    if (const auto *m = triangle_surface(shape)) {
         if (m->local_bounds.is_empty())
             return AABB::empty();
         const Vec3 c = m->local_bounds.center();
@@ -531,6 +763,10 @@ inline AABB compute_aabb(const Shape &shape, const Transform &t) {
 // ---------------------------------------------------------------------------
 
 inline Vec3 support_local(const Shape &shape, const Vec3 &dir) {
+    if (const auto *t = std::get_if<Triangle>(&shape)) {
+        return *std::max_element(t->vertices.begin(), t->vertices.end(),
+            [&](const Vec3 &a, const Vec3 &b) { return a.dot(dir) < b.dot(dir); });
+    }
     if (const auto *s = std::get_if<Sphere>(&shape)) {
         const float l2 = dir.length_squared();
         return l2 > 1.0e-12f ? dir * (s->radius / std::sqrt(l2)) : Vec3{s->radius, 0.0f, 0.0f};
@@ -693,11 +929,115 @@ inline bool point_in_tetrahedron(const Vec3 &a, const Vec3 &b, const Vec3 &c, co
            same_side(c, d, a, b) && same_side(d, a, b, c);
 }
 
+// Exact witnesses for a sphere against a face-bearing convex polytope.
+// Keeping the signed separation also gives penetration for an interior center.
+inline float sphere_hull_distance(const Sphere &sphere, const Transform &ts, const Convex &hull,
+                                  const Transform &th, DistanceResult &out, std::uint32_t &feature) {
+    const Vec3 p = inv_transform_point(th, ts.position);
+    float furthest_plane = -std::numeric_limits<float>::infinity();
+    float nearest2 = std::numeric_limits<float>::infinity();
+    Vec3 closest{}, plane_normal{};
+    std::uint32_t nearest_face{}, plane_face{};
+    for (std::size_t i = 0; i < hull.faces.size(); ++i) {
+        const auto &face = hull.faces[i];
+        const auto &ids = face.indices;
+        const Vec3 origin = hull.vertices[ids[0]];
+        const float side = face.normal.dot(p-origin);
+        if (side > furthest_plane) {
+            furthest_plane = side;
+            plane_normal = face.normal;
+            plane_face = static_cast<std::uint32_t>(i);
+        }
+        if (side < 0.0f || side*side > nearest2) continue;
+        for (std::size_t j = 2; j < ids.size(); ++j) {
+            float u{}, v{}, w{};
+            const Vec3 q = closest_point_on_triangle(p, origin, hull.vertices[ids[j-1]], hull.vertices[ids[j]],
+                                                     u, v, w);
+            const float d2 = (q-p).length_squared();
+            if (d2 < nearest2) { nearest2 = d2; closest = q; nearest_face = static_cast<std::uint32_t>(i); }
+        }
+    }
+    float signed_distance = furthest_plane;
+    Vec3 n = -plane_normal;
+    feature = plane_face;
+    if (furthest_plane <= 0) {
+        closest = p - plane_normal * furthest_plane;
+    } else {
+        signed_distance = std::sqrt(nearest2);
+        if (signed_distance > 1e-8f) n = (closest-p) / signed_distance;
+        feature = nearest_face;
+    }
+    const float separation = signed_distance - sphere.radius;
+    n = quat_rotate(th.rotation,n);
+    out = {ts.position + n * sphere.radius, transform_point(th,closest), n,
+           std::max(separation,0.0f), separation <= 0.0f};
+    return separation;
+}
+
 } // namespace detail
 
 // 3D GJK separation distance between two convex shapes.
 inline DistanceResult gjk_distance(const Shape &shape_a, const Transform &ta,
                                    const Shape &shape_b, const Transform &tb) {
+    const auto *sphere_a = std::get_if<Sphere>(&shape_a);
+    const auto *sphere_b = std::get_if<Sphere>(&shape_b);
+    if (sphere_a || sphere_b) {
+        const bool flip = !sphere_a;
+        const Sphere &sphere = flip ? *sphere_b : *sphere_a;
+        const Transform &ts = flip ? tb : ta, &th = flip ? ta : tb;
+        const Shape &other = flip ? shape_a : shape_b;
+        DistanceResult d{};
+        bool found = false;
+        if (const auto *cv = std::get_if<Convex>(&other); cv && !cv->faces.empty() && cv->faces_current()) {
+            std::uint32_t feature{};
+            detail::sphere_hull_distance(sphere,ts,*cv,th,d,feature);
+            found = true;
+        } else if (const auto *tri = std::get_if<Triangle>(&other)) {
+            const auto &v = tri->vertices;
+            float a{}, b{}, c{};
+            const Vec3 local = inv_transform_point(th,ts.position);
+            const Vec3 cp = detail::closest_point_on_triangle(local,v[0],v[1],v[2],a,b,c);
+            const float length = (cp-local).length();
+            const Vec3 n = quat_rotate(th.rotation, length > 1e-8f ? (cp-local)/length :
+                                                       (v[1]-v[0]).cross(v[2]-v[0]).normalized());
+            d = {ts.position + n*sphere.radius, transform_point(th,cp), n,
+                 std::max(length-sphere.radius,0.0f), length <= sphere.radius};
+            found = true;
+        }
+        if (found) {
+            if (flip) { std::swap(d.point_a,d.point_b); d.normal = -d.normal; }
+            return d;
+        }
+    }
+    auto sphere_box = [](const Sphere &sphere, const Transform &s, const Box &box, const Transform &b) {
+        const Vec3 local = inv_transform_point(b, s.position);
+        const Vec3 h = box.half_extents;
+        Vec3 nearest{std::clamp(local.x,-h.x,h.x), std::clamp(local.y,-h.y,h.y), std::clamp(local.z,-h.z,h.z)};
+        Vec3 delta = nearest - local;
+        const float length = delta.length();
+        if (length <= 1e-8f) {
+            int axis = 0;
+            for (int i = 1; i < 3; ++i)
+                if (h[i] - std::abs(local[i]) < h[axis] - std::abs(local[axis])) axis = i;
+            nearest[axis] = std::copysign(h[axis], local[axis]);
+            delta = {};
+            delta[axis] = -std::copysign(1.0f, local[axis]);
+        } else {
+            delta /= length;
+        }
+        const Vec3 normal = quat_rotate(b.rotation, delta);
+        return DistanceResult{s.position + normal * sphere.radius, transform_point(b, nearest), normal,
+                              std::max(0.0f, length - sphere.radius), length <= sphere.radius};
+    };
+    if (const auto *s = std::get_if<Sphere>(&shape_a))
+        if (const auto *b = std::get_if<Box>(&shape_b)) return sphere_box(*s, ta, *b, tb);
+    if (const auto *s = std::get_if<Sphere>(&shape_b))
+        if (const auto *b = std::get_if<Box>(&shape_a)) {
+            auto result = sphere_box(*s, tb, *b, ta);
+            std::swap(result.point_a, result.point_b);
+            result.normal = -result.normal;
+            return result;
+        }
     DistanceResult out{};
     detail::GjkVertex simplex[4];
     int count = 0;
@@ -888,6 +1228,45 @@ struct Manifold {
     void flip() {
         normal = -normal;
     }
+
+    // Select from the complete patch so traversal order cannot discard an
+    // extreme vertex before the deepest witness is known.
+    void reduce(std::span<const ContactPoint> candidates) {
+        count = 0;
+        float winding = 1.0f;
+        while (count < 4) {
+            const ContactPoint *best = nullptr;
+            float best_score = -std::numeric_limits<float>::infinity();
+            for (const auto &p : candidates) {
+                bool duplicate = false;
+                for (int i = 0; i < count; ++i)
+                    duplicate |= (p.position - points[i].position).length_squared() <= 1e-6f;
+                if (duplicate) continue;
+                float score = p.penetration;
+                if (count == 1) {
+                    score = (p.position-points[0].position).length_squared();
+                } else if (count == 2) {
+                    score = std::abs(normal.dot((points[1].position-points[0].position)
+                                                    .cross(p.position-points[0].position)));
+                } else if (count == 3) {
+                    score = 0;
+                    for (int i = 0; i < 3; ++i) {
+                        Vec3 a = points[i].position, b = points[(i+1)%3].position;
+                        score += std::max(0.0f, -winding * normal.dot((b-a).cross(p.position-a)));
+                    }
+                }
+                if (score > best_score || (score == best_score && best && p.feature_id < best->feature_id)) {
+                    best_score = score;
+                    best = &p;
+                }
+            }
+            if (!best || (count >= 2 && best_score <= 1e-12f)) break;
+            points[count++] = *best;
+            if (count == 3)
+                winding = std::copysign(1.0f, normal.dot((points[1].position-points[0].position)
+                                                            .cross(points[2].position-points[0].position)));
+        }
+    }
 };
 
 namespace detail {
@@ -920,7 +1299,7 @@ inline Manifold collide_sphere_box(const Sphere &a, const Transform &ta,
                        std::clamp(local.z, -h.z, h.z)};
     const Vec3 diff = local - clamped;
     const float d2 = diff.length_squared();
-    if (d2 >= a.radius * a.radius)
+    if (d2 > a.radius * a.radius)
         return m;
 
     if (d2 > 1.0e-12f) {
@@ -1001,24 +1380,25 @@ inline Manifold collide_capsule_capsule(const Capsule &a, const Transform &ta,
     const float d = std::sqrt(d2);
     m.normal = d > 1.0e-6f ? (delta / d) : Vec3::up();
     const float pen = r - d;
-    m.add_point(ca + m.normal * (a.radius - pen * 0.5f), pen, 10u);
-
-    // If capsules are nearly parallel, test both endpoints of A against B's segment for a 2-point manifold.
-    const Vec3 dir_a = quat_rotate(ta.rotation, Vec3::up());
-    const Vec3 dir_b = quat_rotate(tb.rotation, Vec3::up());
-    if (std::abs(dir_a.dot(dir_b)) > 0.96f && a.half_length > 1.0e-4f) {
-        const Vec3 ends[2] = {a0, a1};
-        for (int k = 0; k < 2; ++k) {
-            float tt = 0.0f;
-            const Vec3 cp = closest_point_on_segment(ends[k], b0, b1, tt);
-            const Vec3 dd = cp - ends[k];
-            const float dd2 = dd.length_squared();
-            if (dd2 < r * r) {
-                const float pen_k = r - std::sqrt(dd2);
-                m.add_point(ends[k] + m.normal * (a.radius - pen_k * 0.5f), pen_k, 11u + static_cast<std::uint32_t>(k));
+    const Vec3 axis = quat_rotate(ta.rotation, Vec3::up());
+    const Vec3 other = quat_rotate(tb.rotation, Vec3::up());
+    if (std::abs(axis.dot(other)) > 0.995f && a.half_length > 1e-5f && b.half_length > 1e-5f) {
+        const float v0 = (b0 - ta.position).dot(axis), v1 = (b1 - ta.position).dot(axis);
+        const float lower = std::max(-a.half_length, std::min(v0, v1));
+        const float upper = std::min(a.half_length, std::max(v0, v1));
+        if (upper > lower + 1e-4f) {
+            for (int end = 0; end < 2; ++end) {
+                const Vec3 pa = ta.position + axis * (end ? upper : lower);
+                float t_b{};
+                const Vec3 pb = closest_point_on_segment(pa, b0, b1, t_b);
+                const float depth = r - (pb - pa).length();
+                if (depth >= 0.0f)
+                    m.add_point(pa + m.normal * (a.radius - depth * 0.5f), depth, 11u + end);
             }
+            if (m.count > 0) return m;
         }
     }
+    m.add_point(ca + m.normal * (a.radius - pen * 0.5f), pen, 10u);
     return m;
 }
 
@@ -1072,58 +1452,61 @@ inline Manifold collide_capsule_box(const Capsule &a, const Transform &ta,
         return true;
     };
 
-    // Refine closest point on segment to box via golden-section / 5-sample + endpoints.
-    constexpr int kSamples = 5;
-    float best_t = 0.5f;
-    for (int i = 0; i <= kSamples; ++i) {
-        const float t = static_cast<float>(i) / static_cast<float>(kSamples);
-        const Vec3 p = p0_local + (p1_local - p0_local) * t;
-        Vec3 fp{}, ln{};
-        float pen = 0.0f;
-        if (eval_pt(p, fp, ln, pen) && pen > best_pen) {
-            best_pen = pen;
-            best_local_n = ln;
-            best_t = t;
+    // On each interval between slab crossings the squared distance to the
+    // AABB is quadratic. Its stationary point and the interval endpoints
+    // include the two extremes of a segment lying across a box face.
+    const Vec3 segment = p1_local - p0_local;
+    std::array<float, 8> cuts{0, 1};
+    int cut_count = 2;
+    for (int axis = 0; axis < 3; ++axis) {
+        if (std::abs(segment[axis]) <= 1e-8f) continue;
+        for (float bound : {-h[axis], h[axis]}) {
+            float t = (bound - p0_local[axis]) / segment[axis];
+            if (t > 0 && t < 1) cuts[cut_count++] = t;
         }
     }
-    // Local refinement around best_t.
-    float lo = std::max(0.0f, best_t - 0.2f);
-    float hi = std::min(1.0f, best_t + 0.2f);
-    for (int iter = 0; iter < 6; ++iter) {
-        const float m1 = lo + (hi - lo) * 0.333f;
-        const float m2 = lo + (hi - lo) * 0.667f;
-        auto score = [&](float t) {
-            const Vec3 p = p0_local + (p1_local - p0_local) * t;
-            const Vec3 c{std::clamp(p.x, -h.x, h.x), std::clamp(p.y, -h.y, h.y), std::clamp(p.z, -h.z, h.z)};
-            return (p - c).length_squared();
-        };
-        if (score(m1) < score(m2)) hi = m2;
-        else lo = m1;
+    std::sort(cuts.begin(), cuts.begin() + cut_count);
+    std::array<float, 16> samples{};
+    int samples_count = 0;
+    for (int i = 1; i < cut_count; ++i) {
+        const float lo = cuts[i-1], hi = cuts[i];
+        samples[samples_count++] = lo;
+        const Vec3 mid = p0_local + segment * ((lo + hi) * 0.5f);
+        float denominator = 0, numerator = 0;
+        for (int k = 0; k < 3; ++k) {
+            if (mid[k] >= -h[k] && mid[k] <= h[k]) continue;
+            const float bound = std::copysign(h[k], mid[k]);
+            numerator += segment[k] * (bound - p0_local[k]);
+            denominator += segment[k] * segment[k];
+        }
+        samples[samples_count++] = denominator > 0 ? std::clamp(numerator/denominator, lo, hi)
+                                                    : (lo+hi)*0.5f;
     }
-    const float mid_t = 0.5f * (lo + hi);
-    Vec3 mid_face{}, mid_n{};
-    float mid_pen = 0.0f;
-    if (eval_pt(p0_local + (p1_local - p0_local) * mid_t, mid_face, mid_n, mid_pen) && mid_pen > best_pen) {
-        best_pen = mid_pen;
-        best_local_n = mid_n;
+    samples[samples_count++] = 1;
+    for (int i = 0; i < samples_count; ++i) {
+        Vec3 face{}, n{}; float pen{};
+        if (eval_pt(p0_local + segment * samples[i], face, n, pen) && pen > best_pen) {
+            best_pen = pen;
+            best_local_n = n;
+        }
     }
-    if (best_pen < 0.0f)
-        return m;
-
-    m.normal = quat_rotate(tb.rotation, best_local_n).normalized();
-
-    // Collect up to 2 points (endpoints if both penetrate along normal, else deepest mid point).
-    Vec3 f0{}, n0{}, f1{}, n1{};
-    float pen0 = 0.0f, pen1 = 0.0f;
-    const bool hit0 = eval_pt(p0_local, f0, n0, pen0) && n0.dot(best_local_n) > 0.7f;
-    const bool hit1 = eval_pt(p1_local, f1, n1, pen1) && n1.dot(best_local_n) > 0.7f;
-    if (hit0) m.add_point(transform_point(tb, f0), pen0, 20u);
-    if (hit1) m.add_point(transform_point(tb, f1), pen1, 21u);
-    if (m.count == 0) {
-        Vec3 fp{}, ln{};
-        float pen = 0.0f;
-        if (eval_pt(p0_local + (p1_local - p0_local) * mid_t, fp, ln, pen))
-            m.add_point(transform_point(tb, fp), pen, 22u);
+    if (best_pen < 0) return m;
+    m.normal = quat_rotate(tb.rotation, best_local_n);
+    // For a face contact retain the extreme witnesses along the segment;
+    // for a cap/corner contact the witnesses coalesce into a single point.
+    ContactPoint ends[2]{};
+    int found = 0;
+    for (int i = 0; i < samples_count; ++i) {
+        Vec3 face{}, n{}; float pen{};
+        if (!eval_pt(p0_local + segment * samples[i], face, n, pen) ||
+            n.dot(best_local_n) < 0.995f || pen < best_pen - 0.002f) continue;
+        ContactPoint point{transform_point(tb, face), pen, 20u};
+        if (!found++) ends[0] = point;
+        ends[1] = point;
+    }
+    if (found) {
+        m.add_point(ends[0].position, ends[0].penetration, 20u);
+        m.add_point(ends[1].position, ends[1].penetration, 21u);
     }
     return m;
 }
@@ -1134,10 +1517,28 @@ struct ClipVertex {
     std::uint32_t feature_id{0};
 };
 
-inline void clip_polygon_against_plane(const std::vector<ClipVertex> &in,
+// Clipping a convex quad against four half-planes adds at most four vertices.
+struct BoxClipPolygon {
+    std::array<ClipVertex, 8> vertices{};
+    std::size_t count{};
+    BoxClipPolygon() = default;
+    BoxClipPolygon(std::initializer_list<ClipVertex> initial) : count(initial.size()) {
+        std::copy(initial.begin(), initial.end(), vertices.begin());
+    }
+    void clear() { count = 0; }
+    bool empty() const { return count == 0; }
+    std::size_t size() const { return count; }
+    const ClipVertex &operator[](std::size_t i) const { return vertices[i]; }
+    const ClipVertex *begin() const { return vertices.data(); }
+    const ClipVertex *end() const { return begin() + count; }
+    void push_back(ClipVertex v) { vertices[count++] = v; }
+};
+
+template <class Polygon>
+inline void clip_polygon_against_plane(const Polygon &in,
                                        const Vec3 &plane_n, float plane_d,
                                        std::uint32_t clip_tag,
-                                       std::vector<ClipVertex> &out) {
+                                       Polygon &out) {
     out.clear();
     if (in.empty())
         return;
@@ -1165,7 +1566,7 @@ inline void clip_polygon_against_plane(const std::vector<ClipVertex> &in,
 }
 
 inline Manifold collide_box_box(const Box &a, const Transform &ta,
-                                const Box &b, const Transform &tb) {
+                                const Box &b, const Transform &tb, float margin = 0.0f) {
     Manifold m{};
     const Mat3 ra = ta.rotation.normalized().to_mat3();
     const Mat3 rb = tb.rotation.normalized().to_mat3();
@@ -1200,7 +1601,7 @@ inline Manifold collide_box_box(const Box &a, const Transform &ta,
         const Vec3 axis = axes_a[i];
         const float dist = std::abs(center_diff.dot(axis));
         const float overlap = ha[static_cast<std::size_t>(i)] + proj_radius(axis, axes_b, hb) - dist;
-        if (overlap <= 0.0f) return m;
+        if (overlap <= -margin) return m;
         if (overlap < best_pen) {
             best_pen = overlap;
             best_axis = axis;
@@ -1211,7 +1612,7 @@ inline Manifold collide_box_box(const Box &a, const Transform &ta,
         const Vec3 axis = axes_b[i];
         const float dist = std::abs(center_diff.dot(axis));
         const float overlap = proj_radius(axis, axes_a, ha) + hb[static_cast<std::size_t>(i)] - dist;
-        if (overlap <= 0.0f) return m;
+        if (overlap <= -margin) return m;
         if (overlap < best_pen) {
             best_pen = overlap;
             best_axis = axis;
@@ -1226,8 +1627,8 @@ inline Manifold collide_box_box(const Box &a, const Transform &ta,
             axis /= std::sqrt(len2);
             const float dist = std::abs(center_diff.dot(axis));
             const float overlap = proj_radius(axis, axes_a, ha) + proj_radius(axis, axes_b, hb) - dist;
-            if (overlap <= 0.0f) return m;
-            if (overlap < best_pen * kFaceBias) {
+            if (overlap <= -margin) return m;
+            if (overlap + 1.0e-4f < best_pen * kFaceBias) {
                 best_pen = overlap;
                 best_axis = axis;
                 best_code = 6 + i * 3 + j;
@@ -1294,13 +1695,13 @@ inline Manifold collide_box_box(const Box &a, const Transform &ta,
     const Vec3 du = inc_axes[u_inc] * inc_h[static_cast<std::size_t>(u_inc)];
     const Vec3 dv = inc_axes[v_inc] * inc_h[static_cast<std::size_t>(v_inc)];
 
-    std::vector<ClipVertex> poly = {
+    BoxClipPolygon poly = {
         {inc_center - du - dv, static_cast<std::uint32_t>((best_code << 8) | (inc_idx << 4) | 0)},
         {inc_center + du - dv, static_cast<std::uint32_t>((best_code << 8) | (inc_idx << 4) | 1)},
         {inc_center + du + dv, static_cast<std::uint32_t>((best_code << 8) | (inc_idx << 4) | 2)},
         {inc_center - du + dv, static_cast<std::uint32_t>((best_code << 8) | (inc_idx << 4) | 3)},
     };
-    std::vector<ClipVertex> scratch;
+    BoxClipPolygon scratch;
 
     const int u_ref = (ref_idx + 1) % 3;
     const int v_ref = (ref_idx + 2) % 3;
@@ -1317,8 +1718,8 @@ inline Manifold collide_box_box(const Box &a, const Transform &ta,
     const float ref_plane_d = ref_n.dot(ref_pos) + ref_h[static_cast<std::size_t>(ref_idx)];
     for (const auto &cv : poly) {
         const float sep = ref_n.dot(cv.pos) - ref_plane_d;
-        if (sep <= 1.0e-4f) {
-            const float pen = std::max(0.0f, -sep);
+        if (sep <= std::max(1.0e-4f, margin)) {
+            const float pen = margin > 0 ? -sep : std::max(0.0f, -sep);
             // Project contact point onto reference face midpoint for balanced lever arms.
             const Vec3 pt = cv.pos - ref_n * (sep * 0.5f);
             m.add_point(pt, pen, cv.feature_id);
@@ -1332,10 +1733,170 @@ inline Manifold collide_box_box(const Box &a, const Transform &ta,
     return m;
 }
 
+struct SupportFace {
+    Vec3 normal{};
+    std::vector<ClipVertex> polygon;
+};
+
+inline void supporting_face(const Shape &shape, const Transform &pose, Vec3 world_axis, SupportFace &face) {
+    face.polygon.clear();
+    const Vec3 dir = quat_inv_rotate(pose.rotation, world_axis);
+    if (const auto *cv = std::get_if<Convex>(&shape); cv && !cv->faces.empty()) {
+        const auto &f = *std::max_element(cv->faces.begin(), cv->faces.end(),
+            [&](const Convex::Face &a, const Convex::Face &b) { return a.normal.dot(dir) < b.normal.dot(dir); });
+        face.normal = quat_rotate(pose.rotation, f.normal);
+        for (auto i : f.indices) face.polygon.push_back({transform_point(pose, cv->vertices[i]), i});
+    } else if (const auto *b = std::get_if<Box>(&shape)) {
+        int axis = std::abs(dir.x) >= std::abs(dir.y) ? 0 : 1;
+        if (std::abs(dir.z) > std::abs(dir[axis])) axis = 2;
+        Vec3 n{}; n[axis] = dir[axis] >= 0 ? 1.0f : -1.0f;
+        face.normal = quat_rotate(pose.rotation, n);
+        const int u = (axis + 1) % 3, v = (axis + 2) % 3;
+        for (int k = 0; k < 4; ++k) {
+            Vec3 p = n * b->half_extents[axis];
+            p[u] = (k == 1 || k == 2 ? 1 : -1) * b->half_extents[u];
+            p[v] = (k >= 2 ? 1 : -1) * n[axis] * b->half_extents[v];
+            const auto id = static_cast<std::uint32_t>((p.x > 0) | ((p.y > 0) << 1) | ((p.z > 0) << 2));
+            face.polygon.push_back({transform_point(pose, p), id});
+        }
+    } else if (const auto *t = std::get_if<Triangle>(&shape)) {
+        const auto &v = t->vertices;
+        const Vec3 n = (v[1] - v[0]).cross(v[2] - v[0]).normalized();
+        const bool flip = n.dot(dir) < 0;
+        face.normal = quat_rotate(pose.rotation, flip ? -n : n);
+        for (std::uint32_t i = 0; i < 3; ++i) {
+            const auto j = flip ? 2-i : i;
+            face.polygon.push_back({transform_point(pose, v[j]), j});
+        }
+    }
+}
+
+inline Manifold clipped_faces(const Shape &a, const Transform &ta, const Shape &b, const Transform &tb, Vec3 axis) {
+    Manifold m{};
+    thread_local SupportFace fa, fb;
+    supporting_face(a, ta, axis, fa);
+    supporting_face(b, tb, -axis, fb);
+    if (fa.polygon.size() < 3 || fb.polygon.size() < 3) return m;
+    const bool ref_a = fa.normal.dot(axis) >= fb.normal.dot(-axis);
+    const SupportFace &ref = ref_a ? fa : fb;
+    const SupportFace &inc = ref_a ? fb : fa;
+    if (std::abs(ref.normal.dot(axis)) < 0.995f) return m; // Edge-edge EPA axis
+    thread_local std::vector<ClipVertex> poly, scratch;
+    poly.assign(inc.polygon.begin(), inc.polygon.end());
+    for (std::size_t i = 0; i < ref.polygon.size() && !poly.empty(); ++i) {
+        const auto &start = ref.polygon[i], &end = ref.polygon[(i + 1) % ref.polygon.size()];
+        const Vec3 outward = (end.pos - start.pos).cross(ref.normal).normalized();
+        const auto tag = static_cast<std::uint32_t>(hash_combine_u64(start.feature_id, end.feature_id));
+        clip_polygon_against_plane(poly, outward, outward.dot(start.pos), tag, scratch);
+        poly.swap(scratch);
+    }
+    m.normal = ref_a ? ref.normal : -ref.normal;
+    thread_local std::vector<ContactPoint> contacts;
+    contacts.clear();
+    for (const auto &cv : poly) {
+        const float sep = ref.normal.dot(cv.pos - ref.polygon[0].pos);
+        if (sep <= 1e-4f)
+            contacts.push_back({cv.pos - ref.normal * (0.5f * sep), std::max(-sep, 0.0f),
+                                cv.feature_id ^ (ref_a ? 0x40000000u : 0x80000000u)});
+    }
+    m.reduce(contacts);
+    return m;
+}
+
 // --- Generic Convex vs Convex: 3D GJK + EPA ---
+// A collapsed simplex at exact contact can give EPA non-manifold faces.
+// For polyhedra, face normals and cross products of edge directions form
+// a complete separating-axis test even when the penetration is exactly zero.
+inline bool polyhedral_sat(const Shape &a, const Transform &ta, const Shape &b, const Transform &tb,
+                           Manifold &out) {
+    struct Axes { std::vector<Vec3> normals, edges; };
+    thread_local Axes axes_a, axes_b;
+    auto collect = [](const Shape &s, const Transform &t, Axes &axes) {
+        axes.normals.clear();
+        axes.edges.clear();
+        auto add = [&](std::vector<Vec3> &directions, Vec3 local) {
+            if (local.length_squared() < 1e-14f) return;
+            const Vec3 n = quat_rotate(t.rotation,local.normalized());
+            if (std::none_of(directions.begin(), directions.end(), [&](Vec3 p) {
+                    return std::abs(p.dot(n)) >= 1.0f - 1e-7f;
+                })) directions.push_back(n);
+        };
+        if (const auto *hull = std::get_if<Convex>(&s)) {
+            for (const auto &face : hull->faces) {
+                add(axes.normals,face.normal);
+                for (std::size_t i = 0; i < face.indices.size(); ++i) {
+                    const auto j = (i + 1) % face.indices.size();
+                    add(axes.edges,hull->vertices[face.indices[i]] - hull->vertices[face.indices[j]]);
+                }
+            }
+        } else if (std::holds_alternative<Box>(s)) {
+            for (int i = 0; i < 3; ++i) {
+                Vec3 n{}; n[i] = 1;
+                add(axes.normals,n); add(axes.edges,n);
+            }
+        } else if (const auto *tri = std::get_if<Triangle>(&s)) {
+            const auto &v = tri->vertices;
+            add(axes.normals,(v[1]-v[0]).cross(v[2]-v[0]));
+            for (int i = 0; i < 3; ++i) add(axes.edges,v[(i+1)%3]-v[i]);
+        }
+        return !axes.normals.empty();
+    };
+    if (!collect(a,ta,axes_a) || !collect(b,tb,axes_b)) return false;
+    float depth = std::numeric_limits<float>::infinity();
+    Vec3 normal{};
+    auto overlaps = [&](Vec3 n) {
+        if (n.length_squared() < 1e-12f) return true;
+        n = n.normalized();
+        for (Vec3 dir : {n,-n}) {
+            const float gap = dir.dot(support_world(a,ta,dir) - support_world(b,tb,-dir));
+            if (gap < -1e-6f) return false;
+            if (gap < depth) { depth = gap; normal = dir; }
+        }
+        return true;
+    };
+    for (Vec3 n : axes_a.normals) if (!overlaps(n)) return true;
+    for (Vec3 n : axes_b.normals) if (!overlaps(n)) return true;
+    for (Vec3 u : axes_a.edges)
+        for (Vec3 v : axes_b.edges) if (!overlaps(u.cross(v))) return true;
+    out = clipped_faces(a,ta,b,tb,normal);
+    if (!out.count) {
+        out.normal = normal;
+        out.add_point((support_world(a,ta,normal) + support_world(b,tb,-normal)) * 0.5f,
+                      std::max(0.0f,depth),200u);
+    }
+    return true;
+}
+
 inline Manifold collide_convex_gjk_epa(const Shape &shape_a, const Transform &ta,
                                        const Shape &shape_b, const Transform &tb) {
     Manifold m{};
+    // Public vertex edits predate face caching. Rebuild a private snapshot for
+    // a stale hull without writing through a const shape shared across worlds.
+    if (const auto *a = std::get_if<Convex>(&shape_a)) {
+        if (a->vertices.empty()) return m;
+        if (!a->faces_current()) return collide_convex_gjk_epa(Shape{Convex{a->vertices}}, ta, shape_b, tb);
+    }
+    if (const auto *b = std::get_if<Convex>(&shape_b)) {
+        if (b->vertices.empty()) return m;
+        if (!b->faces_current()) return collide_convex_gjk_epa(shape_a, ta, Shape{Convex{b->vertices}}, tb);
+    }
+    const auto *sphere_a = std::get_if<Sphere>(&shape_a);
+    const auto *sphere_b = std::get_if<Sphere>(&shape_b);
+    if (sphere_a || sphere_b) {
+        const bool flip = !sphere_a;
+        const auto *cv = std::get_if<Convex>(flip ? &shape_a : &shape_b);
+        if (cv && !cv->faces.empty()) {
+            DistanceResult d{};
+            std::uint32_t feature{};
+            const float separation = sphere_hull_distance(flip ? *sphere_b : *sphere_a,flip ? tb : ta,
+                                                          *cv,flip ? ta : tb,d,feature);
+            if (separation <= 1e-6f) {
+                m.normal = flip ? -d.normal : d.normal;
+                m.add_point((d.point_a+d.point_b)*0.5f, std::max(-separation,0.0f), feature);
+            }
+            return m;
+        }
+    }
     auto make_support = [&](const Vec3 &d) -> GjkVertex {
         const Vec3 sa = support_world(shape_a, ta, d);
         const Vec3 sb = support_world(shape_b, tb, -d);
@@ -1398,7 +1959,7 @@ inline Manifold collide_convex_gjk_epa(const Shape &shape_a, const Transform &ta
                 simplex[2] = simplex[3]; count = 3;
                 dir = acd;
             } else if (adb.dot(ao) > 0.0f) {
-                simplex[1] = simplex[2]; simplex[2] = simplex[3]; count = 3;
+                simplex[1] = simplex[0]; simplex[0] = simplex[2]; simplex[2] = simplex[3]; count = 3;
                 dir = adb;
             } else {
                 hit = true;
@@ -1421,9 +1982,11 @@ inline Manifold collide_convex_gjk_epa(const Shape &shape_a, const Transform &ta
     if (count < 4) return m;
 
     // EPA polytope expansion.
-    std::vector<GjkVertex> verts(simplex, simplex + 4);
+    thread_local std::vector<GjkVertex> verts;
+    verts.assign(simplex, simplex + 4);
     struct EpaFace { int i0, i1, i2; Vec3 normal; float dist; };
-    std::vector<EpaFace> faces;
+    thread_local std::vector<EpaFace> faces;
+    faces.clear();
     auto make_face = [&](int i0, int i1, int i2) -> EpaFace {
         const Vec3 &a0 = verts[static_cast<std::size_t>(i0)].p;
         const Vec3 &b0 = verts[static_cast<std::size_t>(i1)].p;
@@ -1457,9 +2020,20 @@ inline Manifold collide_convex_gjk_epa(const Shape &shape_a, const Transform &ta
         if (wd - bf.dist < 1.0e-4f || verts.size() >= 64)
             break;
 
+        // Euler's formula bounds a closed triangulated convex polytope to
+        // 2V-4 faces. A duplicate support point cannot expand its horizon.
+        if (faces.size() > 2 * verts.size() - 4 ||
+            std::any_of(verts.begin(), verts.end(), [&](const GjkVertex &v) {
+                return (v.p-w.p).length_squared() <= 1e-14f;
+            })) {
+            if (polyhedral_sat(shape_a,ta,shape_b,tb,m)) return m;
+            break;
+        }
+
         const int new_idx = static_cast<int>(verts.size());
         verts.push_back(w);
-        std::vector<std::pair<int, int>> horizon;
+        thread_local std::vector<std::pair<int, int>> horizon;
+        horizon.clear();
         auto add_edge = [&](int u, int v) {
             for (auto it = horizon.begin(); it != horizon.end(); ++it) {
                 if (it->first == v && it->second == u) {
@@ -1486,7 +2060,8 @@ inline Manifold collide_convex_gjk_epa(const Shape &shape_a, const Transform &ta
             return m;
     }
 
-    const EpaFace &bf = faces[static_cast<std::size_t>(best_f)];
+    const EpaFace &bf = *std::min_element(faces.begin(), faces.end(),
+        [](const EpaFace &a, const EpaFace &b) { return a.dist < b.dist; });
     const auto &v0 = verts[static_cast<std::size_t>(bf.i0)];
     const auto &v1 = verts[static_cast<std::size_t>(bf.i1)];
     const auto &v2 = verts[static_cast<std::size_t>(bf.i2)];
@@ -1495,11 +2070,33 @@ inline Manifold collide_convex_gjk_epa(const Shape &shape_a, const Transform &ta
     const Vec3 pa = v0.a * u + v1.a * v + v2.a * ww;
     const Vec3 pb = v0.b * u + v1.b * v + v2.b * ww;
 
-    // EPA normal on A - B points from B to A, so normal from A to B is -bf.normal.
-    m.normal = -bf.normal;
-    if (m.normal.dot(tb.position - ta.position) < 0.0f && bf.dist < 1.0e-5f)
-        m.normal = -m.normal;
-    m.add_point((pa + pb) * 0.5f, std::max(0.0f, bf.dist), 200u);
+    // The nearest outward face of A-B is reached by translating B along its normal.
+    m.normal = bf.normal;
+    float depth = bf.dist;
+    // Degenerate initial tetrahedra can leave EPA with a non-minimal axis.
+    // Exact polyhedral face planes provide additional candidate translations.
+    auto check_faces = [&](const Shape &s, const Transform &pose, bool flip) {
+        auto check = [&](Vec3 n) {
+            n = quat_rotate(pose.rotation, flip ? -n : n);
+            const float overlap = n.dot(make_support(n).p);
+            if (overlap < depth) { depth = overlap; m.normal = n; }
+        };
+        if (const auto *cv = std::get_if<Convex>(&s)) {
+            for (const auto &f : cv->faces) check(f.normal);
+        } else if (std::holds_alternative<Box>(s)) {
+            for (int i = 0; i < 3; ++i) { Vec3 n{}; n[i] = 1; check(n); check(-n); }
+        } else if (const auto *tri = std::get_if<Triangle>(&s)) {
+            const auto &p = tri->vertices;
+            const Vec3 n = (p[1]-p[0]).cross(p[2]-p[0]).normalized();
+            check(n); check(-n);
+        }
+    };
+    check_faces(shape_a, ta, false);
+    check_faces(shape_b, tb, true);
+    if (depth < -1e-6f) return {};
+    if (auto patch = clipped_faces(shape_a, ta, shape_b, tb, m.normal); patch.count > 0)
+        return patch;
+    m.add_point((pa + pb) * 0.5f, std::max(0.0f, depth), 200u);
     return m;
 }
 
@@ -1507,7 +2104,7 @@ inline Manifold collide_convex_gjk_epa(const Shape &shape_a, const Transform &ta
 inline Manifold collide_shape_mesh(const Shape &shape_a, const Transform &ta,
                                    const Mesh &mesh, const Transform &tb) {
     Manifold m{};
-    if (mesh.bvh.empty())
+    if (mesh.triangles.empty())
         return m;
 
     // Transform A's world AABB into mesh local space.
@@ -1529,7 +2126,8 @@ inline Manifold collide_shape_mesh(const Shape &shape_a, const Transform &ta,
     Vec3 best_local_normal{0.0f, -1.0f, 0.0f};
     float best_pen = -1.0f;
     struct TriHit { Vec3 local_pt; Vec3 local_n; float pen; std::uint32_t fid; };
-    std::vector<TriHit> hits;
+    thread_local std::vector<TriHit> hits;
+    hits.clear();
 
     mesh.query_local_aabb(local_query, [&](int ti) {
         const auto &tri = mesh.triangles[static_cast<std::size_t>(ti)];
@@ -1540,6 +2138,17 @@ inline Manifold collide_shape_mesh(const Shape &shape_a, const Transform &ta,
         const Vec3 &v2 = mesh.vertices[tri.i2];
         const Vec3 &tri_n = mesh.tri_normals[static_cast<std::size_t>(ti)];
 
+        if ((v1-v0).cross(v2-v0).length_squared() < 1e-16f) return;
+        auto clamp_normal = [&](Vec3 outward, float u, float v, float w) {
+            const auto &active = mesh.active_edges[ti];
+            if ((w <= 1e-4f && !active[0]) || (u <= 1e-4f && !active[1]) ||
+                (v <= 1e-4f && !active[2])) {
+                // The surface is two-sided. Keep the normal on the same side.
+                return tri_n.dot(rel_ta.position - v0) >= 0 ? tri_n : -tri_n;
+            }
+            return outward;
+        };
+
         if (const auto *sph = std::get_if<Sphere>(&shape_a)) {
             float u = 0, v = 0, w = 0;
             const Vec3 cp = closest_point_on_triangle(rel_ta.position, v0, v1, v2, u, v, w);
@@ -1548,31 +2157,25 @@ inline Manifold collide_shape_mesh(const Shape &shape_a, const Transform &ta,
             if (d2 >= sph->radius * sph->radius)
                 return;
             const float d = std::sqrt(d2);
-            Vec3 n_out = d > 1.0e-6f ? (diff / d) : tri_n;
-            // Internal-edge ghost collision clamping: if contact is on a shared flat edge, snap to tri_n.
-            const bool on_edge = (u <= 1.0e-4f || v <= 1.0e-4f || w <= 1.0e-4f);
-            if (on_edge) {
-                const int e_idx = (w <= 1.0e-4f) ? 0 : (u <= 1.0e-4f ? 1 : 2);
-                const int nbr = mesh.edge_neighbors[static_cast<std::size_t>(ti)][static_cast<std::size_t>(e_idx)];
-                if (nbr >= 0 && mesh.tri_normals[static_cast<std::size_t>(nbr)].dot(tri_n) > 0.9f) {
-                    if (n_out.dot(tri_n) > 0.0f)
-                        n_out = tri_n;
-                }
-            }
+            // At zero distance the separating direction is ambiguous. Pick a
+            // deterministic hemisphere independent of the triangle winding.
+            int major = std::abs(tri_n.x) > std::abs(tri_n.y) ? 0 : 1;
+            if (std::abs(tri_n.z) > std::abs(tri_n[major])) major = 2;
+            Vec3 n_out = d > 1.0e-6f ? (diff / d) : (tri_n[major] > 0 ? -tri_n : tri_n);
+            n_out = clamp_normal(n_out, u, v, w);
             const float pen = sph->radius - d;
             // Normal from A (sphere) to B (mesh) is -n_out.
             hits.push_back({cp, -n_out, pen, static_cast<std::uint32_t>(500 + ti)});
             if (pen > best_pen) { best_pen = pen; best_local_normal = -n_out; }
         } else {
             // General convex/box/capsule vs triangle via GJK+EPA on a thin triangle convex.
-            Convex tri_cv({v0, v1, v2});
-            const Manifold tm = collide_convex_gjk_epa(shape_a, rel_ta, Shape{tri_cv}, Transform::identity());
+            const Shape tri_cv{Triangle{{v0, v1, v2}}};
+            const Manifold tm = collide_convex_gjk_epa(shape_a, rel_ta, tri_cv, Transform::identity());
             if (tm.count > 0) {
-                Vec3 n_ab = tm.normal;
-                // Internal-edge stabilization: align near-face normal with triangle face normal.
-                if (std::abs(n_ab.dot(tri_n)) > 0.85f)
-                    n_ab = (n_ab.dot(tri_n) >= 0.0f) ? tri_n : -tri_n;
                 for (int k = 0; k < tm.count; ++k) {
+                    float u{}, v{}, w{};
+                    closest_point_on_triangle(tm.points[k].position, v0, v1, v2, u, v, w);
+                    const Vec3 n_ab = -clamp_normal(-tm.normal, u, v, w);
                     hits.push_back({tm.points[k].position, n_ab, tm.points[k].penetration,
                                     static_cast<std::uint32_t>(500 + ti * 4 + k)});
                     if (tm.points[k].penetration > best_pen) {
@@ -1588,10 +2191,52 @@ inline Manifold collide_shape_mesh(const Shape &shape_a, const Transform &ta,
         return m;
 
     m.normal = quat_rotate(tb.rotation, best_local_normal).normalized();
+    thread_local std::vector<ContactPoint> contacts;
+    contacts.clear();
     for (const auto &h : hits) {
         if (h.local_n.dot(best_local_normal) > 0.7f) {
-            m.add_point(transform_point(tb, h.local_pt), h.pen, h.fid);
+            contacts.push_back({transform_point(tb, h.local_pt), h.pen, h.fid});
         }
+    }
+    m.reduce(contacts);
+    return m;
+}
+
+inline Manifold collide_surfaces(const Mesh &a, const Transform &ta, const Mesh &b, const Transform &tb) {
+    Manifold m{};
+    const Transform relative{inv_transform_point(tb, ta.position), tb.rotation.conjugate() * ta.rotation};
+    for (const auto &at : a.triangles) {
+        if (at.i0 >= a.vertices.size() || at.i1 >= a.vertices.size() || at.i2 >= a.vertices.size()) continue;
+        const std::array<Vec3,3> p{transform_point(relative,a.vertices[at.i0]),
+                                   transform_point(relative,a.vertices[at.i1]),
+                                   transform_point(relative,a.vertices[at.i2])};
+        if ((p[1]-p[0]).cross(p[2]-p[0]).length_squared() < 1e-16f) continue;
+        AABB bounds = AABB::empty();
+        for (Vec3 v : p) bounds.encapsulate(v);
+        b.query_local_aabb(bounds,[&](int index) {
+            const auto &bt = b.triangles[index];
+            if (bt.i0 >= b.vertices.size() || bt.i1 >= b.vertices.size() || bt.i2 >= b.vertices.size()) return;
+            const std::array<Vec3,3> q{b.vertices[bt.i0],b.vertices[bt.i1],b.vertices[bt.i2]};
+            const Vec3 raw_normal = (q[1]-q[0]).cross(q[2]-q[0]);
+            if (raw_normal.length_squared() < 1e-16f) return;
+            const Vec3 normal = raw_normal.normalized();
+            BoxClipPolygon polygon{{p[0],at.i0},{p[1],at.i1},{p[2],at.i2}}, scratch;
+            for (int i = 0; i < 3; ++i) {
+                const Vec3 side = (q[(i+1)%3]-q[i]).cross(normal);
+                clip_polygon_against_plane(polygon,side,side.dot(q[i]),i,scratch);
+                std::swap(polygon,scratch);
+            }
+            const float plane = normal.dot(q[0]);
+            clip_polygon_against_plane(polygon,normal,plane+1e-6f,3,scratch);
+            clip_polygon_against_plane(scratch,-normal,-plane+1e-6f,4,polygon);
+            if (polygon.empty()) return;
+            Vec3 n = quat_rotate(tb.rotation, normal);
+            if (n.dot(tb.position-ta.position) < 0) n = -n;
+            if (m.count && n.dot(m.normal) < 0.9f) return;
+            m.normal = n;
+            for (const auto &v : polygon)
+                m.add_point(transform_point(tb,v.pos-normal*(normal.dot(v.pos)-plane)),0,v.feature_id);
+        });
     }
     return m;
 }
@@ -1608,7 +2253,7 @@ inline Manifold collide(const Shape &a, const Transform &ta,
             return detail::collide_sphere_box(*sa, ta, *bb, tb);
         if (const auto *cb = std::get_if<Capsule>(&b))
             return detail::collide_sphere_capsule(*sa, ta, *cb, tb);
-        if (const auto *mb = std::get_if<Mesh>(&b))
+        if (const auto *mb = triangle_surface(b))
             return detail::collide_shape_mesh(a, ta, *mb, tb);
         return detail::collide_convex_gjk_epa(a, ta, b, tb);
     }
@@ -1625,7 +2270,7 @@ inline Manifold collide(const Shape &a, const Transform &ta,
             m.flip();
             return m;
         }
-        if (const auto *mb = std::get_if<Mesh>(&b))
+        if (const auto *mb = triangle_surface(b))
             return detail::collide_shape_mesh(a, ta, *mb, tb);
         return detail::collide_convex_gjk_epa(a, ta, b, tb);
     }
@@ -1639,19 +2284,19 @@ inline Manifold collide(const Shape &a, const Transform &ta,
             return detail::collide_capsule_box(*ca, ta, *bb, tb);
         if (const auto *cb = std::get_if<Capsule>(&b))
             return detail::collide_capsule_capsule(*ca, ta, *cb, tb);
-        if (const auto *mb = std::get_if<Mesh>(&b))
+        if (const auto *mb = triangle_surface(b))
             return detail::collide_shape_mesh(a, ta, *mb, tb);
         return detail::collide_convex_gjk_epa(a, ta, b, tb);
     }
-    if (const auto *ma = std::get_if<Mesh>(&a)) {
-        if (std::holds_alternative<Mesh>(b))
-            return {}; // Mesh-vs-mesh static pairs do not collide.
+    if (const auto *ma = triangle_surface(a)) {
+        if (const auto *mb = triangle_surface(b))
+            return detail::collide_surfaces(*ma,ta,*mb,tb);
         Manifold m = detail::collide_shape_mesh(b, tb, *ma, ta);
         m.flip();
         return m;
     }
     // Convex vs anything
-    if (const auto *mb = std::get_if<Mesh>(&b))
+    if (const auto *mb = triangle_surface(b))
         return detail::collide_shape_mesh(a, ta, *mb, tb);
     return detail::collide_convex_gjk_epa(a, ta, b, tb);
 }

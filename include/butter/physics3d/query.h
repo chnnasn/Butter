@@ -224,8 +224,17 @@ inline std::optional<RaycastHit> ray_shape_unit(Vec3 origin, Vec3 direction, flo
         }
         return std::nullopt;
     }
-    if (const auto *m = std::get_if<Mesh>(&shape)) {
-        if (m->bvh.empty())
+    if (const auto *tri = std::get_if<Triangle>(&shape)) {
+        float distance{};
+        Vec3 normal{};
+        const auto &v = tri->vertices;
+        if (query_detail::ray_triangle(lo_o, lo_d, v[0], v[1], v[2], max_distance, distance, normal))
+            return RaycastHit{index, origin + direction * distance,
+                              quat_rotate(transform.rotation, normal), distance};
+        return std::nullopt;
+    }
+    if (const auto *m = triangle_surface(shape)) {
+        if (m->triangles.empty())
             return std::nullopt;
         bool hit = false;
         float best_t = max_distance;
@@ -308,13 +317,22 @@ inline ClosestPointHit closest_point_on_shape(Vec3 query, const Shape &shape,
             return {index, query, Vec3::up(), 0.0f, true};
         return {index, dr.point_b, (-dr.normal).normalized(), dr.distance, false};
     }
-    if (const auto *m = std::get_if<Mesh>(&shape)) {
+    if (const auto *tri = std::get_if<Triangle>(&shape)) {
+        float u{}, v{}, w{};
+        const auto &p = tri->vertices;
+        const Vec3 cp = detail::closest_point_on_triangle(local_q, p[0], p[1], p[2], u, v, w);
+        const Vec3 delta = local_q - cp;
+        const float d = delta.length();
+        const Vec3 normal = d > 1.0e-6f ? delta / d : (p[1] - p[0]).cross(p[2] - p[0]).normalized();
+        return {index, transform_point(transform, cp), quat_rotate(transform.rotation, normal), d, d <= 1.0e-6f};
+    }
+    if (const auto *m = triangle_surface(shape)) {
         ClosestPointHit best{index, transform.position, Vec3::up(),
                              std::numeric_limits<float>::max(), false};
-        for (std::size_t ti = 0; ti < m->triangles.size(); ++ti) {
+        m->query_local_aabb(m->closest_search_bounds(local_q), [&](int ti) {
             const auto &tri = m->triangles[ti];
             if (tri.i0 >= m->vertices.size() || tri.i1 >= m->vertices.size() || tri.i2 >= m->vertices.size())
-                continue;
+                return;
             float u = 0, v = 0, w = 0;
             const Vec3 cp = detail::closest_point_on_triangle(
                 local_q, m->vertices[tri.i0], m->vertices[tri.i1], m->vertices[tri.i2], u, v, w);
@@ -325,7 +343,7 @@ inline ClosestPointHit closest_point_on_shape(Vec3 query, const Shape &shape,
                 best = {index, transform_point(transform, cp),
                         quat_rotate(transform.rotation, ln).normalized(), d, d <= 1.0e-6f};
             }
-        }
+        });
         return best;
     }
     return {index, transform.position, Vec3::up(), (query - transform.position).length(), false};
@@ -338,7 +356,7 @@ inline std::optional<ShapeCastHit> shape_cast_pair(const Shape &moving, const Tr
                                                    std::size_t index = 0) {
     if (max_fraction <= 0.0f)
         return std::nullopt;
-    if (const auto *mesh = std::get_if<Mesh>(&target)) {
+    if (const auto *mesh = triangle_surface(target)) {
         // Test moving shape sweep against each overlapping triangle in mesh BVH.
         const AABB a0 = compute_aabb(moving, start);
         const AABB a1 = compute_aabb(moving, {start.position + translation * max_fraction, start.rotation});
@@ -358,7 +376,7 @@ inline std::optional<ShapeCastHit> shape_cast_pair(const Shape &moving, const Tr
             const auto &tri = mesh->triangles[static_cast<std::size_t>(ti)];
             if (tri.i0 >= mesh->vertices.size() || tri.i1 >= mesh->vertices.size() || tri.i2 >= mesh->vertices.size())
                 return;
-            const Shape tri_shape{Convex({mesh->vertices[tri.i0], mesh->vertices[tri.i1], mesh->vertices[tri.i2]})};
+            const Shape tri_shape{Triangle{{mesh->vertices[tri.i0], mesh->vertices[tri.i1], mesh->vertices[tri.i2]}}};
             if (auto h = shape_cast_pair(moving, start, translation, limit, tri_shape, target_t, index)) {
                 if (!best || h->fraction < best->fraction) {
                     best = h;
