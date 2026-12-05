@@ -128,17 +128,27 @@ inline bool ray_sphere_local(const Vec3 &origin, const Vec3 &dir, float radius,
 inline std::optional<RaycastHit> ray_shape_unit(Vec3 origin, Vec3 direction, float max_distance,
                                                 const Shape &shape, const Transform &transform,
                                                 std::size_t index = 0) {
-    const Vec3 lo_o = inv_transform_point(transform, origin);
-    const Vec3 lo_d = quat_inv_rotate(transform.rotation, direction);
-
     if (const auto *s = std::get_if<Sphere>(&shape)) {
         float t = 0.0f;
         Vec3 ln{};
-        if (!query_detail::ray_sphere_local(lo_o, lo_d, s->radius, max_distance, t, ln))
+        if (!query_detail::ray_sphere_local(origin - transform.position, direction, s->radius, max_distance, t, ln))
             return std::nullopt;
-        return RaycastHit{index, origin + direction * t,
-                          quat_rotate(transform.rotation, ln).normalized(), t};
+        return RaycastHit{index, origin + direction * t, ln, t};
     }
+    const bool aligned = transform.rotation.x == 0 && transform.rotation.y == 0 && transform.rotation.z == 0;
+    if (aligned) {
+        if (const auto *b = std::get_if<Box>(&shape)) {
+            const Vec3 offset = origin - transform.position;
+            const Vec3 &h = b->half_extents;
+            if (std::abs(offset.x) < h.x && std::abs(offset.y) < h.y && std::abs(offset.z) < h.z)
+                return std::nullopt;
+            auto hit = ray_aabb(offset, direction, max_distance, {-h, h}, index);
+            if (hit) hit->point = origin + direction * hit->distance;
+            return hit;
+        }
+    }
+    const Vec3 lo_o = inv_transform_point(transform, origin);
+    const Vec3 lo_d = quat_inv_rotate(transform.rotation, direction);
     if (const auto *b = std::get_if<Box>(&shape)) {
         const Vec3 &h = b->half_extents;
         if (std::abs(lo_o.x) < h.x && std::abs(lo_o.y) < h.y && std::abs(lo_o.z) < h.z)

@@ -76,7 +76,76 @@ static void test_query_batch_equivalence() {
     });
 }
 
+static void test_clipped_rays() {
+    for (int axis = 0; axis < 3; ++axis) {
+        for (float sign : {-1.0f, 1.0f}) {
+            Vec3 direction{};
+            direction[axis] = sign;
+            World world(World::Config::game_default());
+            // Insert the far shape first. Its rotation cannot affect its spherical surface.
+            const Body &far = world.create_body().static_body().sphere(1)
+                .rotated(0.2f, 0.3f, 0.7f).at(direction * 8).build();
+            Body &near = world.create_body().static_body().box(1, 1, 1).at(direction * 4).build();
+            auto skip_near = [&](const Body &b, const Fixture *) { return &b != &near; };
+            auto check = [&](const std::optional<RaycastHit> &hit, const Body &body, float distance) {
+                assert(hit && hit->body_index == body.slot && std::abs(hit->distance-distance) < 1e-5f);
+                assert((hit->normal + direction).length() < 1e-5f);
+            };
+            world.query_batch([&](const World::QueryBatch &batch) {
+                check(batch.raycast({}, direction * 2, 3), near, 3);
+                check(batch.raycast({}, direction, 8, skip_near), far, 7);
+                assert(!batch.raycast({}, direction, 2.99f));
+                // Rays originating inside the box can still hit the sphere farther along.
+                check(batch.raycast(near.transform.position, direction, 8), far, 3);
+                const auto boundary = batch.raycast(direction * 3, direction, 1);
+                assert(boundary && boundary->body_index == near.slot && boundary->distance == 0);
+            });
+            // Batch synchronization must see a direct edit even in the game preset.
+            near.transform.position = direction * -4;
+            world.query_batch([&](const World::QueryBatch &batch) {
+                check(batch.raycast({}, direction, 8), far, 7);
+                Vec3 slanted = direction;
+                slanted[(axis + 1) % 3] = 0.04f;
+                const auto oblique = batch.raycast({}, slanted, 8);
+                assert(oblique && oblique->body_index == far.slot);
+                assert(std::abs((oblique->point - far.transform.position).length() - 1) < 1e-5f);
+            });
+        }
+    }
+}
+
+static void test_tree_rays_against_full_scan() {
+    World tree;
+    World::Config config;
+    config.enable_broadphase = false;
+    World scan(config);
+    for (World *w : {&tree, &scan}) {
+        for (int i = 0; i < 12; ++i) {
+            w->create_body().static_body().at(i % 4 - 1.5f, 0.2f * (i % 3), i / 4 - 1.0f)
+                .rotated(0.05f * i, 0.13f * i, 0.08f).box(0.36f, 0.48f, 0.33f).build();
+        }
+    }
+    tree.query_batch([&](const World::QueryBatch &t) {
+        for (int i = -6; i <= 6; ++i) {
+            for (int j = -5; j <= 5; ++j) {
+                const Vec3 origin{i * 0.4f, 4.0f, j * 0.4f};
+                for (Vec3 dir : {Vec3{0,-1,0}, Vec3{0.1f,-1,0.06f}, Vec3{-0.3f,-1,0.2f}}) {
+                    const auto expected = scan.raycast(origin, dir, 6.0f);
+                    const auto actual = t.raycast(origin, dir, 6.0f);
+                    assert(bool(actual) == bool(expected));
+                    if (!actual) continue;
+                    assert(actual->body_index == expected->body_index);
+                    assert(std::abs(actual->distance - expected->distance) < 1e-5f);
+                    assert((actual->normal - expected->normal).length() < 1e-5f);
+                }
+            }
+        }
+    });
+}
+
 int main() {
+    test_tree_rays_against_full_scan();
+    test_clipped_rays();
     test_query_batch_equivalence();
     test_lifecycle_handles_and_locking();
     test_lifetime_regressions();

@@ -144,87 +144,19 @@ class DynamicTree {
     void raycast_clipped(Vec3 origin, Vec3 dir, float max_distance, Callback &&callback) const {
         if (root_ == kNull || max_distance < 0.0f)
             return;
-        const Vec3 inv_dir{
-            std::abs(dir.x) > 1.0e-12f ? 1.0f / dir.x : std::numeric_limits<float>::infinity(),
-            std::abs(dir.y) > 1.0e-12f ? 1.0f / dir.y : std::numeric_limits<float>::infinity(),
-            std::abs(dir.z) > 1.0e-12f ? 1.0f / dir.z : std::numeric_limits<float>::infinity(),
-        };
-        auto ray_box_entry = [&](const AABB &b, float limit, float &entry) -> bool {
-            float tmin = 0.0f;
-            float tmax = limit;
-            for (int axis = 0; axis < 3; ++axis) {
-                const float o = origin[axis];
-                const float d = dir[axis];
-                const float lo = b.min[axis];
-                const float hi = b.max[axis];
-                if (std::abs(d) <= 1.0e-12f) {
-                    if (o < lo || o > hi)
-                        return false;
-                } else {
-                    float t1 = (lo - o) * inv_dir[axis];
-                    float t2 = (hi - o) * inv_dir[axis];
-                    if (t1 > t2) std::swap(t1, t2);
-                    tmin = std::max(tmin, t1);
-                    tmax = std::min(tmax, t2);
-                    if (tmin > tmax)
-                        return false;
-                }
-            }
-            entry = tmin;
-            return true;
-        };
-
-        struct Entry {
-            std::uint32_t id;
-            float t;
-        };
-        Entry stack[256];
-        std::optional<std::vector<Entry>> overflow;
-        std::size_t top = 0;
-        float root_t = 0.0f;
-        if (!ray_box_entry(nodes_[root_].bounds, max_distance, root_t))
+        if (dir.x == 0 && dir.z == 0 && std::abs(dir.y) > 1e-12f) {
+            raycast_nodes<1>(origin, dir, max_distance, callback);
             return;
-        stack[top++] = {root_, root_t};
-
-        while (top > 0 || (overflow && !overflow->empty())) {
-            Entry cur;
-            if ((overflow && !overflow->empty())) {
-                cur = overflow->back();
-                overflow->pop_back();
-            } else {
-                cur = stack[--top];
-            }
-            if (cur.t > max_distance)
-                continue;
-            const Node &node = nodes_[cur.id];
-            if (node.leaf) {
-                max_distance = std::min(max_distance, callback(node.payload, cur.t));
-                continue;
-            }
-            float tl = 0.0f, tr = 0.0f;
-            const bool hl = node.left != kNull && ray_box_entry(nodes_[node.left].bounds, max_distance, tl);
-            const bool hr = node.right != kNull && ray_box_entry(nodes_[node.right].bounds, max_distance, tr);
-            auto push = [&](std::uint32_t cid, float ct) {
-                if (top < 256) stack[top++] = {cid, ct};
-                else {
-                    if (!overflow) overflow.emplace();
-                    overflow->push_back({cid, ct});
-                }
-            };
-            if (hl && hr) {
-                if (tl < tr) {
-                    push(node.right, tr);
-                    push(node.left, tl);
-                } else {
-                    push(node.left, tl);
-                    push(node.right, tr);
-                }
-            } else if (hl) {
-                push(node.left, tl);
-            } else if (hr) {
-                push(node.right, tr);
-            }
         }
+        if (dir.y == 0 && dir.z == 0 && std::abs(dir.x) > 1e-12f) {
+            raycast_nodes<0>(origin, dir, max_distance, callback);
+            return;
+        }
+        if (dir.x == 0 && dir.y == 0 && std::abs(dir.z) > 1e-12f) {
+            raycast_nodes<2>(origin, dir, max_distance, callback);
+            return;
+        }
+        raycast_nodes<3>(origin, dir, max_distance, callback);
     }
 
   private:
@@ -242,6 +174,75 @@ class DynamicTree {
     std::uint32_t root_{kNull};
     std::uint32_t free_list_{kNull};
     std::size_t proxy_count_{0};
+
+    // Axis == 3 selects the full slab test. For axial rays two slab tests
+    // reduce to point containment. Both paths visit the nearer child first.
+    template <int Axis, class Callback>
+    void raycast_nodes(Vec3 origin, Vec3 dir, float limit, Callback &callback) const {
+        Vec3 inverse{};
+        for (int i = 0; i < 3; ++i)
+            if (std::abs(dir[i]) > 1e-12f) inverse[i] = 1.0f / dir[i];
+        auto entry = [&](const AABB &b, float limit) {
+            if constexpr (Axis < 3) {
+                constexpr int u = (Axis + 1) % 3, v = (Axis + 2) % 3;
+                if (origin[u] < b.min[u] || origin[u] > b.max[u] ||
+                    origin[v] < b.min[v] || origin[v] > b.max[v]) return -1.0f;
+                const float a = (b.min[Axis] - origin[Axis]) * inverse[Axis];
+                const float z = (b.max[Axis] - origin[Axis]) * inverse[Axis];
+                if (std::max(a, z) < 0 || std::min(a, z) > limit) return -1.0f;
+                return std::max(0.0f, std::min(a, z));
+            } else {
+                float lower = 0.0f, upper = limit;
+                for (int axis = 0; axis < 3; ++axis) {
+                    if (std::abs(dir[axis]) <= 1.0e-12f) {
+                        if (origin[axis] < b.min[axis] || origin[axis] > b.max[axis]) return -1.0f;
+                    } else {
+                        const float a = (b.min[axis] - origin[axis]) * inverse[axis];
+                        const float z = (b.max[axis] - origin[axis]) * inverse[axis];
+                        lower = std::max(lower, std::min(a, z));
+                        upper = std::min(upper, std::max(a, z));
+                        if (lower > upper) return -1.0f;
+                    }
+                }
+                return lower;
+            }
+        };
+        struct Pending { std::uint32_t id; float t; };
+        // A stack of siblings cannot exceed the tree height.
+        Pending local[64];
+        std::optional<std::vector<Pending>> spill;
+        Pending *stack = local;
+        if (nodes_[root_].height > 64) {
+            spill.emplace(nodes_[root_].height);
+            stack = spill->data();
+        }
+        int count = 0;
+        Pending cur{root_,entry(nodes_[root_].bounds, limit)};
+        if (cur.t < 0) return;
+        for (;;) {
+            const Node &node = nodes_[cur.id];
+            if (cur.t <= limit) {
+                if (node.leaf) {
+                    limit = std::min(limit,callback(node.payload,cur.t));
+                } else {
+                    const float l = entry(nodes_[node.left].bounds, limit);
+                    const float r = entry(nodes_[node.right].bounds, limit);
+                    if (l >= 0 && (r < 0 || l < r)) {
+                        if (r >= 0) stack[count++] = {node.right,r};
+                        cur = {node.left,l};
+                        continue;
+                    }
+                    if (r >= 0) {
+                        if (l >= 0) stack[count++] = {node.left,l};
+                        cur = {node.right,r};
+                        continue;
+                    }
+                }
+            }
+            if (count == 0) return;
+            cur = stack[--count];
+        }
+    }
 
     std::uint32_t allocate_node() {
         if (free_list_ != kNull) {
