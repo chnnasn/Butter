@@ -1,18 +1,9 @@
 #pragma once
 
-// Explicit 3D facade — standalone header with zero dependency on physics2d.
-// The original namespace butter API remains 100% compatible.
-#include "butter/math/vec2.h"
-#include "butter/math/vec3.h"
-#include "butter/math/mat3.h"
-#include "butter/math/mat4.h"
-#include "butter/math/quat.h"
-#include "butter/math/transform.h"
-#include "butter/math/aabb.h"
+// Standalone 3D physics facade with full 2D-parity semantics and zero dependency on physics2d.
+#define BUTTER_PHYSICS3D_INCLUDED 1
 
-#include "butter/core/material.h"
 #include "butter/core/events.h"
-
 #include "butter/shapes/collider.h"
 #include "butter/shapes/sphere.h"
 #include "butter/shapes/box.h"
@@ -21,29 +12,14 @@
 #include "butter/shapes/mesh.h"
 #include "butter/shapes/collision_test.h"
 
-#include "butter/core/body.h"
-#include "butter/core/body_builder.h"
-
-#include "butter/constraints/joint.h"
-#include "butter/constraints/distance.h"
-#include "butter/constraints/spring.h"
-#include "butter/constraints/hinge.h"
-
-#include "butter/query/raycast.h"
-#include "butter/query/overlap.h"
-
-#include "butter/core/world.h"
+#include "butter/physics3d/shapes.h"
+#include "butter/physics3d/query.h"
+#include "butter/physics3d/world.h"
+#include "butter/physics3d/constraints.h"
 
 namespace butter::physics3d {
-using math::Vec3;
-using math::Quat;
-using math::Transform;
-using math::AABB;
+// Backward-compatible type aliases previously exported by butter3d.h.
 using Material = butter::Material;
-using World = butter::World;
-using Body = butter::Body;
-using BodyBuilder = butter::BodyBuilder;
-using BodyType = butter::BodyType;
 using CollisionEvent = butter::CollisionEvent;
 using TriggerEvent = butter::TriggerEvent;
 using SphereCollider = butter::SphereCollider;
@@ -52,4 +28,4 @@ using CapsuleCollider = butter::CapsuleCollider;
 using ConvexCollider = butter::ConvexCollider;
 using MeshCollider = butter::MeshCollider;
 using ContactInfo = butter::ContactInfo;
-}
+} // namespace butter::physics3d
