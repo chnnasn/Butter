@@ -37,6 +37,69 @@ void forget_contacts(const Fixture *fixture) {
     });
 }
 
+void set_point_coefficients(const Constraint &c, ContactPointHot &hp, float penetration, float dt,
+                            ContactSoftness soft, const Mat3 &inv_ia, const Mat3 &inv_ib,
+                            float ima, float imb) {
+    const Body &a = *c.a, &b = *c.b;
+    auto eff_mass = [&](const Vec3 &dir) -> float {
+        const Vec3 ra_d = hp.ra.cross(dir);
+        const Vec3 rb_d = hp.rb.cross(dir);
+        float denom = ima + imb + ra_d.dot(inv_ia * ra_d) + rb_d.dot(inv_ib * rb_d);
+        if (config_.contact_stiffness > 0.0f && dt > 0.0f)
+            denom += 1.0f / (dt * dt * config_.contact_stiffness);
+        return denom > 1.0e-12f ? 1.0f / denom : 0.0f;
+    };
+    hp.normal_mass = eff_mass(c.normal);
+    hp.t1_mass = eff_mass(c.tangent1);
+    hp.t2_mass = eff_mass(c.tangent2);
+    hp.mass_scale = soft.mass_scale;
+    hp.impulse_scale = soft.impulse_scale;
+
+    // Restitution + soft-contact position bias.
+    const Vec3 rel_v = (b.velocity + b.angular_velocity.cross(hp.rb)) -
+                       (a.velocity + a.angular_velocity.cross(hp.ra));
+    const float vn = rel_v.dot(c.normal);
+    float bias = 0.0f;
+    if (soft.bias_rate > 0.0f) {
+        bias += std::min(soft.bias_rate * std::max(penetration - 0.002f, 0.0f),
+                         config_.max_position_correction / std::max(dt, 1.0e-5f));
+    }
+    if (vn < -c.restitution_threshold && c.restitution > 0.0f) {
+        bias = std::max(bias, -c.restitution * vn);
+    }
+    hp.bias = penetration < 0 && bias == 0 ? penetration / dt : bias;
+}
+
+void refresh_contacts(std::span<const std::size_t> indices, float dt) {
+    const ContactSoftness soft = ContactSoftness::make(config_.contact_hertz, config_.contact_damping_ratio, dt);
+    for (const auto ci : indices) {
+        Constraint &c = constraints_[ci];
+        const float step_ratio = c.impulse_dt > 0 ? dt / c.impulse_dt : 1.0f;
+        c.impulse_dt = dt;
+        const Body &a = *c.a, &b = *c.b;
+        const Mat3 ia = cached_inverse_inertia(a), ib = cached_inverse_inertia(b);
+        const Vec3 com_a = a.center_of_mass(), com_b = b.center_of_mass();
+        for (int k = 0; k < c.count; ++k) {
+            auto &cold = points_.cold[c.point_begin + k];
+            auto &hot = points_.hot[c.point_begin + k];
+            hot.normal_impulse *= step_ratio;
+            hot.t1_impulse *= step_ratio;
+            hot.t2_impulse *= step_ratio;
+            const Vec3 wa = transform_point(a.transform, cold.local_a);
+            const Vec3 wb = transform_point(b.transform, cold.local_b);
+            cold.world_point = (wa + wb) * 0.5f;
+            hot.ra = cold.world_point - com_a;
+            hot.rb = cold.world_point - com_b;
+            const float penetration = cold.penetration - (wb - wa).dot(c.normal);
+            set_point_coefficients(c, hot, penetration, dt, soft, ia, ib,
+                                   a.is_dynamic() ? a.inverse_mass : 0, b.is_dynamic() ? b.inverse_mass : 0);
+            // A separated cached point may let the bodies approach until they close the gap.
+
+        }
+    }
+    ++step_statistics_.refreshed_contact_steps;
+}
+
 void assemble_constraint_from_manifold(std::size_t ia, std::size_t ib,
                                        Fixture *fa, Fixture *fb,
                                        const Manifold &manifold, float dt) {
@@ -77,6 +140,7 @@ void assemble_constraint_from_manifold(std::size_t ia, std::size_t ib,
     };
 
     Constraint c{};
+    c.impulse_dt = dt;
     c.key = key;
     c.body_a = static_cast<std::uint32_t>(ia);
     c.body_b = static_cast<std::uint32_t>(ib);
@@ -97,8 +161,8 @@ void assemble_constraint_from_manifold(std::size_t ia, std::size_t ib,
     const ContactSoftness soft = ContactSoftness::make(config_.contact_hertz, config_.contact_damping_ratio, dt);
     const Vec3 com_a = a.center_of_mass();
     const Vec3 com_b = b.center_of_mass();
-    const Mat3 inv_ia = a.world_inverse_inertia_tensor();
-    const Mat3 inv_ib = b.world_inverse_inertia_tensor();
+    const Mat3 inv_ia = cached_inverse_inertia(a);
+    const Mat3 inv_ib = cached_inverse_inertia(b);
     const float ima = (a.type == BodyType::Dynamic && !a.sleeping) ? a.inverse_mass : 0.0f;
     const float imb = (b.type == BodyType::Dynamic && !b.sleeping) ? b.inverse_mass : 0.0f;
 
@@ -115,33 +179,7 @@ void assemble_constraint_from_manifold(std::size_t ia, std::size_t ib,
         hp.ra = cp.position - com_a;
         hp.rb = cp.position - com_b;
 
-        auto eff_mass = [&](const Vec3 &dir) -> float {
-            const Vec3 ra_d = hp.ra.cross(dir);
-            const Vec3 rb_d = hp.rb.cross(dir);
-            float denom = ima + imb + ra_d.dot(inv_ia * ra_d) + rb_d.dot(inv_ib * rb_d);
-            if (config_.contact_stiffness > 0.0f && dt > 0.0f)
-                denom += 1.0f / (dt * dt * config_.contact_stiffness);
-            return denom > 1.0e-12f ? 1.0f / denom : 0.0f;
-        };
-        hp.normal_mass = eff_mass(c.normal);
-        hp.t1_mass = eff_mass(c.tangent1);
-        hp.t2_mass = eff_mass(c.tangent2);
-        hp.mass_scale = soft.mass_scale;
-        hp.impulse_scale = soft.impulse_scale;
-
-        // Restitution + soft-contact position bias.
-        const Vec3 rel_v = (b.velocity + b.angular_velocity.cross(hp.rb)) -
-                           (a.velocity + a.angular_velocity.cross(hp.ra));
-        const float vn = rel_v.dot(c.normal);
-        float bias = 0.0f;
-        if (soft.bias_rate > 0.0f) {
-            bias += std::min(soft.bias_rate * std::max(cp.penetration - 0.002f, 0.0f),
-                             config_.max_position_correction / std::max(dt, 1.0e-5f));
-        }
-        if (vn < -c.restitution_threshold && c.restitution > 0.0f) {
-            bias = std::max(bias, -c.restitution * vn);
-        }
-        hp.bias = bias;
+        set_point_coefficients(c, hp, cp.penetration, dt, soft, inv_ia, inv_ib, ima, imb);
 
         // Warm-start matching from persistent cache (by feature_id first, then local proximity).
         if (cached) {
@@ -160,11 +198,12 @@ void assemble_constraint_from_manifold(std::size_t ia, std::size_t ib,
             }
             if (best_match >= 0) {
                 const auto &mp = cached->points[best_match];
-                hp.normal_impulse = mp.normal_impulse;
+                const float ratio = cached->impulse_dt > 0 ? dt / cached->impulse_dt : 1.0f;
+                hp.normal_impulse = ratio * mp.normal_impulse;
                 // Re-project cached world tangent impulse onto new (tangent1, tangent2) basis.
                 const Vec3 old_t = cached->tangent1 * mp.t1_impulse + cached->tangent2 * mp.t2_impulse;
-                hp.t1_impulse = old_t.dot(c.tangent1);
-                hp.t2_impulse = old_t.dot(c.tangent2);
+                hp.t1_impulse = ratio * old_t.dot(c.tangent1);
+                hp.t2_impulse = ratio * old_t.dot(c.tangent2);
                 ++step_statistics_.warm_started_points;
             }
         }
@@ -181,20 +220,111 @@ void assemble_constraint_from_manifold(std::size_t ia, std::size_t ib,
         ++step_statistics_.sleeping_contacts;
 }
 
-void build_contacts(float dt, bool emit_events) {
+std::vector<ContactKey> next_contact_keys_;
+std::vector<std::uint64_t> next_trigger_keys_;
+
+struct ContactBodyStamp {
+    Transform pose{};
+    std::uint64_t properties{};
+};
+std::vector<ContactBodyStamp> contact_body_stamps_;
+bool contact_stamps_valid_{};
+float detected_margin_{};
+
+// Direct property writes remain observable even when no fixtures enter or leave
+// the broad phase. Velocity, mass and inertia only affect refreshed coefficients.
+std::uint64_t contact_properties(std::size_t slot) const {
+    const Body &b = *bodies_[slot];
+    auto h = config_.enable_broadphase ? sync_geom_hash_[slot] : body_geometry_hash(b);
+    h = hash_combine_u64(h, static_cast<unsigned>(b.type));
+    h = hash_combine_u64(h, b.is_dynamic());
+    h = hash_combine_u64(h, b.sleeping);
+    auto fixture_properties = [&](const auto &f) {
+        h = hash_combine_u64(h, f.collision_group);
+        h = hash_combine_u64(h, f.collision_mask);
+        h = hash_combine_u64(h, f.trigger);
+        h = hash_float(h, f.material.friction);
+        h = hash_float(h, f.material.restitution);
+    };
+    if (b.use_default_shape) fixture_properties(b);
+    else for (const auto &f : b.fixtures) {
+        if (!f) continue;
+        fixture_properties(*f);
+        h = hash_float(h, f->restitution_threshold);
+    }
+    return h;
+}
+
+// A TOI may leave the surfaces a small distance apart. Retain signed
+// separation so these resting pairs can carry load on the next discrete solve.
+static Manifold solver_manifold(const Shape &a, const Transform &ta, const Shape &b, const Transform &tb,
+                                float margin) {
+    if (const auto *box_a = std::get_if<Box>(&a))
+        if (const auto *box_b = std::get_if<Box>(&b))
+            return detail::collide_box_box(*box_a, ta, *box_b, tb, margin);
+    Manifold m = collide(a, ta, b, tb);
+    if (m.count || margin <= 0 || triangle_surface(a) || triangle_surface(b))
+        return m;
+    const DistanceResult gap = gjk_distance(a, ta, b, tb);
+    if (gap.distance > margin) return m;
+    Vec3 normal = gap.normal;
+    if (gap.overlapping) {
+        const Vec3 axis = tb.position - ta.position;
+        if (axis.length_squared() <= 1.0e-12f) return m;
+        normal = axis.normalized();
+    }
+    const Vec3 offset = normal * (gap.distance + 1.0e-4f);
+    Transform shifted = ta;
+    shifted.position += offset;
+    m = collide(a, shifted, b, tb);
+    for (int i = 0; i < m.count; ++i) {
+        m.points[i].position -= offset * 0.5f;
+        m.points[i].penetration -= offset.dot(m.normal);
+    }
+    return m;
+}
+
+void build_contacts(float dt, bool emit_events, bool reuse_topology = true) {
     const auto det_start = detail_clock();
     contact_build_ran_ = true;
-    ++step_statistics_.detection_passes;
-
     if (config_.enable_broadphase)
         sync_broadphase(false);
 
+    const float margin = std::max(1.0e-4f, config_.ccd.tolerance);
+    const bool reusable = config_.incremental_contacts && !on_pre_solve && !contact_filter && !on_trigger && !on_contact;
+    bool unchanged = reuse_topology && margin == detected_margin_ && reusable && contact_stamps_valid_ && !contacts_stale_ && !joint_filter_changed_ &&
+                     contact_body_stamps_.size() == bodies_.size();
+    if (reusable) {
+        contact_body_stamps_.resize(bodies_.size());
+        for (std::size_t i = 0; i < bodies_.size(); ++i) {
+            const auto hash = contact_properties(i);
+            auto &stamp = contact_body_stamps_[i];
+            unchanged = unchanged && same_transform(stamp.pose, bodies_[i]->transform) && stamp.properties == hash;
+            stamp = {bodies_[i]->transform, hash};
+        }
+    }
+    contact_stamps_valid_ = reusable;
+    detected_margin_ = margin;
+    if (unchanged) {
+        refresh_contacts(active_constraints_, dt);
+        step_statistics_.constraints = constraints_.size();
+        step_statistics_.active_constraints = active_constraints_.size();
+        step_statistics_.cached_manifolds = contact_cache_.size();
+        step_statistics_.reused_manifolds += constraints_.size();
+        ++step_statistics_.unchanged_contact_steps;
+        built_dt_ = dt;
+        step_statistics_.detection_ms += milliseconds(det_start);
+        return;
+    }
+    ++step_statistics_.detection_passes;
     constraints_.clear();
     active_constraints_.clear();
     points_.clear();
 
-    std::vector<ContactKey> next_contacts;
-    std::vector<std::uint64_t> next_triggers;
+    auto &next_contacts = next_contact_keys_;
+    auto &next_triggers = next_trigger_keys_;
+    next_contacts.clear();
+    next_triggers.clear();
 
     const std::size_t n = bodies_.size();
     auto process_pair = [&](std::size_t ia, std::size_t ib) {
@@ -209,7 +339,7 @@ void build_contacts(float dt, bool emit_events) {
             return;
 
         if (config_.enable_broadphase && ia < body_bounds_.size() && ib < body_bounds_.size()) {
-            if (!body_bounds_[ia].overlaps(body_bounds_[ib]))
+            if (!body_bounds_[ia].expanded(margin).overlaps(body_bounds_[ib]))
                 return;
         }
 
@@ -222,13 +352,43 @@ void build_contacts(float dt, bool emit_events) {
                 return;
             if (contact_filter && fa && fb && !contact_filter(*fa, *fb))
                 return;
-            ++step_statistics_.narrow_tests;
-            const Manifold m = collide(sa, ta, sb, tb);
+            const ContactKey key{reinterpret_cast<std::uintptr_t>(&a), reinterpret_cast<std::uintptr_t>(&b),
+                                 reinterpret_cast<std::uintptr_t>(fa), reinterpret_cast<std::uintptr_t>(fb)};
+            const bool cache_geometry = config_.incremental_contacts && !trig_a && !trig_b;
+            const auto *cached = cache_geometry ? contact_cache_.find(key) : nullptr;
+            const auto geometry = [&](std::size_t slot) {
+                return config_.enable_broadphase ? sync_geom_hash_[slot] : body_geometry_hash(*bodies_[slot]);
+            };
+            Manifold m{};
+            if (cached && cached->detected.count > 0 &&
+                cached->detected_margin == margin && cached->geometry_a == geometry(ia) && cached->geometry_b == geometry(ib) &&
+                same_quat(ta.rotation, cached->detected_a.rotation) &&
+                same_quat(tb.rotation, cached->detected_b.rotation) &&
+                ta.position - cached->detected_a.position == tb.position - cached->detected_b.position) {
+                m = cached->detected;
+                const Vec3 shift = ta.position - cached->detected_a.position;
+                for (int i = 0; i < m.count; ++i) m.points[i].position += shift;
+                ++step_statistics_.reused_manifolds;
+                if (shift != Vec3{}) ++step_statistics_.translated_manifolds;
+            } else {
+                ++step_statistics_.narrow_tests;
+                m = solver_manifold(sa, ta, sb, tb, trig_a || trig_b ? 0.0f : margin);
+                if (cache_geometry && m.count > 0) {
+                    auto &entry = contact_cache_.upsert(key);
+                    entry.detected = m;
+                    entry.detected_margin = margin;
+                    entry.detected_a = ta;
+                    entry.detected_b = tb;
+                    entry.geometry_a = geometry(ia);
+                    entry.geometry_b = geometry(ib);
+                }
+            }
             if (m.count <= 0)
                 return;
 
             if (trig_a || trig_b) {
-                next_triggers.push_back(pair_key(ia, ib));
+                if (trig_a) next_triggers.push_back(trigger_key(ia, ib));
+                if (trig_b) next_triggers.push_back(trigger_key(ib, ia));
                 return;
             }
             if (a.type != BodyType::Dynamic && b.type != BodyType::Dynamic)
@@ -295,8 +455,8 @@ void build_contacts(float dt, bool emit_events) {
         std::sort(next_triggers.begin(), next_triggers.end());
         next_triggers.erase(std::unique(next_triggers.begin(), next_triggers.end()), next_triggers.end());
         if (on_trigger) {
-            auto prev = std::move(active_triggers_);
-            active_triggers_ = next_triggers;
+            active_triggers_.swap(next_triggers);
+            const auto &prev = next_triggers;
             for (auto k : prev) {
                 if (!std::binary_search(active_triggers_.begin(), active_triggers_.end(), k)) {
                     const auto [ia, ib] = unpack_key(k);
@@ -312,15 +472,15 @@ void build_contacts(float dt, bool emit_events) {
                 }
             }
         } else {
-            active_triggers_ = std::move(next_triggers);
+            active_triggers_.swap(next_triggers);
         }
 
         // Fixture contact begin/end transitions.
         std::sort(next_contacts.begin(), next_contacts.end());
         next_contacts.erase(std::unique(next_contacts.begin(), next_contacts.end()), next_contacts.end());
         if (on_contact) {
-            auto prev = std::move(active_contacts_);
-            active_contacts_ = next_contacts;
+            active_contacts_.swap(next_contacts);
+            const auto &prev = next_contacts;
             for (const auto &k : prev) {
                 if (!std::binary_search(active_contacts_.begin(), active_contacts_.end(), k)) {
                     on_contact(*reinterpret_cast<Fixture *>(k[2]), *reinterpret_cast<Fixture *>(k[3]), false);
@@ -332,7 +492,7 @@ void build_contacts(float dt, bool emit_events) {
                 }
             }
         } else {
-            active_contacts_ = std::move(next_contacts);
+            active_contacts_.swap(next_contacts);
         }
     }
 
@@ -352,6 +512,7 @@ void save_constraints(float /*dt*/) {
     const auto t0 = config_.detailed_profiling ? detail_clock() : std::chrono::steady_clock::time_point{};
     for (const auto &c : constraints_) {
         CachedContact &cc = contact_cache_.upsert(c.key);
+        cc.impulse_dt = c.impulse_dt;
         cc.normal = c.normal;
         cc.tangent1 = c.tangent1;
         cc.tangent2 = c.tangent2;

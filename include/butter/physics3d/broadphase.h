@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <limits>
 #include <utility>
+#include <optional>
 #include <vector>
 
 namespace butter::physics3d {
@@ -107,14 +108,14 @@ class DynamicTree {
         if (root_ == kNull)
             return;
         std::uint32_t stack[256];
-        std::vector<std::uint32_t> overflow;
+        std::optional<std::vector<std::uint32_t>> overflow;
         std::size_t top = 0;
         stack[top++] = root_;
-        while (top > 0 || !overflow.empty()) {
+        while (top > 0 || (overflow && !overflow->empty())) {
             std::uint32_t id;
-            if (!overflow.empty()) {
-                id = overflow.back();
-                overflow.pop_back();
+            if ((overflow && !overflow->empty())) {
+                id = overflow->back();
+                overflow->pop_back();
             } else {
                 id = stack[--top];
             }
@@ -128,7 +129,10 @@ class DynamicTree {
             auto push = [&](std::uint32_t child) {
                 if (child == kNull) return;
                 if (top < 256) stack[top++] = child;
-                else overflow.push_back(child);
+                else {
+                    if (!overflow) overflow.emplace();
+                    overflow->push_back(child);
+                }
             };
             push(node.left);
             push(node.right);
@@ -175,18 +179,18 @@ class DynamicTree {
             float t;
         };
         Entry stack[256];
-        std::vector<Entry> overflow;
+        std::optional<std::vector<Entry>> overflow;
         std::size_t top = 0;
         float root_t = 0.0f;
         if (!ray_box_entry(nodes_[root_].bounds, max_distance, root_t))
             return;
         stack[top++] = {root_, root_t};
 
-        while (top > 0 || !overflow.empty()) {
+        while (top > 0 || (overflow && !overflow->empty())) {
             Entry cur;
-            if (!overflow.empty()) {
-                cur = overflow.back();
-                overflow.pop_back();
+            if ((overflow && !overflow->empty())) {
+                cur = overflow->back();
+                overflow->pop_back();
             } else {
                 cur = stack[--top];
             }
@@ -202,7 +206,10 @@ class DynamicTree {
             const bool hr = node.right != kNull && ray_box_entry(nodes_[node.right].bounds, max_distance, tr);
             auto push = [&](std::uint32_t cid, float ct) {
                 if (top < 256) stack[top++] = {cid, ct};
-                else overflow.push_back({cid, ct});
+                else {
+                    if (!overflow) overflow.emplace();
+                    overflow->push_back({cid, ct});
+                }
             };
             if (hl && hr) {
                 if (tl < tr) {

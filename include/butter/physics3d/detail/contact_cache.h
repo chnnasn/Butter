@@ -74,6 +74,11 @@ struct CachedPoint {
 };
 
 struct CachedContact {
+    float impulse_dt{};
+    Transform detected_a{}, detected_b{};
+    std::uint64_t geometry_a{}, geometry_b{};
+    Manifold detected{};
+    float detected_margin{};
     Vec3 normal{0.0f, 1.0f, 0.0f};
     Vec3 tangent1{1.0f, 0.0f, 0.0f};
     Vec3 tangent2{0.0f, 0.0f, 1.0f};
@@ -84,7 +89,10 @@ struct CachedContact {
 
 class ContactCache {
   public:
-    void clear() { map_.clear(); }
+    void clear() {
+        map_.clear();
+        recycled_.clear();
+    }
     std::size_t size() const { return map_.size(); }
 
     const CachedContact *find(const ContactKey &key) const {
@@ -92,31 +100,38 @@ class ContactCache {
         return it == map_.end() ? nullptr : &it->second;
     }
 
-    CachedContact &upsert(const ContactKey &key) { return map_[key]; }
+    CachedContact &upsert(const ContactKey &key) {
+        if (recycled_.empty()) return map_[key];
+        const auto existing = map_.find(key);
+        if (existing != map_.end()) return existing->second;
+        auto node = std::move(recycled_.back());
+        recycled_.pop_back();
+        node.key() = key;
+        node.mapped() = {};
+        return map_.insert(std::move(node)).position->second;
+    }
 
-    void erase(const ContactKey &key) { map_.erase(key); }
+    void erase(const ContactKey &key) {
+        const auto it = map_.find(key);
+        if (it != map_.end()) recycled_.push_back(map_.extract(it));
+    }
 
     template <class Pred>
     void erase_if(Pred &&pred) {
         for (auto it = map_.begin(); it != map_.end();) {
-            if (pred(it->first, it->second))
-                it = map_.erase(it);
-            else
-                ++it;
+            auto entry = it++;
+            if (pred(entry->first, entry->second)) recycled_.push_back(map_.extract(entry));
         }
     }
 
     void prune_stale(std::uint64_t current_epoch, std::uint64_t max_age = 2) {
-        for (auto it = map_.begin(); it != map_.end();) {
-            if (current_epoch > it->second.last_epoch + max_age)
-                it = map_.erase(it);
-            else
-                ++it;
-        }
+        erase_if([&](const ContactKey &, const CachedContact &c) { return current_epoch > c.last_epoch + max_age; });
     }
 
   private:
-    std::unordered_map<ContactKey, CachedContact, ContactKeyHash> map_;
+    using Map = std::unordered_map<ContactKey, CachedContact, ContactKeyHash>;
+    Map map_;
+    std::vector<Map::node_type> recycled_;
 };
 
 } // namespace butter::physics3d

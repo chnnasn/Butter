@@ -3,11 +3,15 @@
 // Included inside butter::physics3d::World private section.
 #ifdef BUTTER_PHYSICS3D_WORLD_IMPL
 
+std::vector<std::uint32_t> support_order_;
+std::vector<float> support_load_;
+std::vector<std::size_t> support_indices_;
+
 // Cold-start analytic support-load warm-start seeding for stacked 3D islands.
 // Distributes gravitational weight down a directed support DAG (high-to-low along -gravity)
 // so newly formed 3D stacks converge in fewer solver iterations.
-bool apply_analytic_load_warmstart(const std::vector<std::size_t> &island_constraints,
-                                   const std::vector<std::uint32_t> &island_bodies,
+bool apply_analytic_load_warmstart(std::span<const std::size_t> island_constraints,
+                                   std::span<const std::uint32_t> island_bodies,
                                    float dt) {
     if (dt <= 0.0f || island_constraints.empty())
         return false;
@@ -40,23 +44,26 @@ bool apply_analytic_load_warmstart(const std::vector<std::size_t> &island_constr
         return false;
 
     // Sort dynamic island bodies from top to bottom along `up`.
-    std::vector<std::uint32_t> ordered = island_bodies;
+    auto &ordered = support_order_;
+    ordered.assign(island_bodies.begin(), island_bodies.end());
     std::sort(ordered.begin(), ordered.end(), [&](std::uint32_t ia, std::uint32_t ib) {
         return bodies_[ia]->transform.position.dot(up) > bodies_[ib]->transform.position.dot(up);
     });
 
-    std::vector<float> load(bodies_.size(), 0.0f);
+    auto &load = support_load_;
+    load.assign(bodies_.size(), 0.0f);
     for (std::uint32_t bi : ordered) {
         const Body &b = *bodies_[bi];
         if (b.type == BodyType::Dynamic && b.inverse_mass > 0.0f && b.gravity_enabled)
-            load[bi] = b.mass * g_mag * dt;
+            load[bi] = b.mass * g_mag * dt / (1.0f + std::max(0.0f, b.linear_damping) * dt);
     }
 
     for (std::uint32_t bi : ordered) {
         if (load[bi] <= 0.0f)
             continue;
         // Gather downward support constraints for body `bi`.
-        std::vector<std::size_t> supports;
+        auto &supports = support_indices_;
+        supports.clear();
         for (std::size_t ci : island_constraints) {
             const auto &c = constraints_[ci];
             const bool bi_is_b = (c.body_b == bi && c.normal.dot(up) > 0.7f);

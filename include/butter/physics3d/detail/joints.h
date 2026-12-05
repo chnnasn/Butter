@@ -136,6 +136,9 @@ struct DistanceJoint {
     float cached_gamma{0.0f};
 
     virtual ~DistanceJoint() = default;
+    virtual void clear_inactive_impulses() {
+        if (!enabled) accumulated_impulse = 0;
+    }
     virtual JointKind kind() const { return JointKind::Distance; }
 
     virtual void prepare_velocity(float dt) {
@@ -253,6 +256,15 @@ struct BallSocketJoint : DistanceJoint {
     Vec3 p2p_impulse{};
     Mat3 p2p_mass{Mat3::zero()};
 
+    // Angles are radians relative to the pose at joint creation.
+    Vec3 local_twist_axis{1, 0, 0};
+    Quat reference_rotation{};
+    float max_swing{kPi}, min_twist{-kPi}, max_twist{kPi};
+    float angular_damping{0.0f}; // inverse seconds
+
+    Vec3 swing_axis{}, twist_axis{};
+    float swing_error{}, twist_error{};
+
     JointKind kind() const override { return JointKind::BallSocket; }
 
     void prepare_velocity(float dt) override {
@@ -266,10 +278,36 @@ struct BallSocketJoint : DistanceJoint {
         const float imb = b->type == BodyType::Dynamic ? b->inverse_mass : 0.0f;
         const Mat3 K = joint_detail::point_to_point_k(ima, cached_inv_ia, cached_ra, imb, cached_inv_ib, cached_rb);
         p2p_mass = mat3_inverse(K);
+        swing_error = twist_error = 0.0f;
+        if (max_swing < kPi || min_twist > -kPi || max_twist < kPi) {
+            const Vec3 local = local_twist_axis.length_squared() > 1.0e-12f
+                                   ? local_twist_axis.normalized() : Vec3{1, 0, 0};
+            const Vec3 axis_a = quat_rotate(a->transform.rotation, local);
+            twist_axis = quat_rotate(b->transform.rotation, quat_inv_rotate(reference_rotation, local));
+            const float cosine = std::clamp(axis_a.dot(twist_axis), -1.0f, 1.0f);
+            const float swing = std::acos(cosine);
+            swing_error = std::max(0.0f, swing - std::clamp(max_swing, 0.0f, kPi));
+            swing_axis = axis_a.cross(twist_axis);
+            if (swing_axis.length_squared() > 1.0e-12f)
+                swing_axis = swing_axis.normalized();
+            else {
+                Vec3 tangent;
+                build_tangent_basis(axis_a, swing_axis, tangent);
+            }
+            const float twist = joint_detail::twist_angle_around_axis(a->transform.rotation,
+                                     b->transform.rotation, reference_rotation, axis_a);
+            twist_error = twist - std::clamp(twist, std::min(min_twist, max_twist), std::max(min_twist, max_twist));
+        }
+        if (angular_damping > 0.0f) {
+            const Vec3 dw = b->angular_velocity - a->angular_velocity;
+            const Vec3 impulse = mat3_inverse(mat3_add(cached_inv_ia, cached_inv_ib)) * dw *
+                                 std::expm1(-angular_damping * dt);
+            joint_detail::apply_angular_impulse(*a, *b, cached_inv_ia, cached_inv_ib, impulse);
+        }
         joint_detail::apply_linear_angular_impulse(*a, *b, cached_ra, cached_rb, cached_inv_ia, cached_inv_ib, p2p_impulse);
     }
 
-    void solve_velocity(float /*dt*/) override {
+    void solve_velocity(float dt) override {
         if (!enabled || !a || !b)
             return;
         const Vec3 va = a->velocity + a->angular_velocity.cross(cached_ra);
@@ -277,6 +315,15 @@ struct BallSocketJoint : DistanceJoint {
         const Vec3 impulse = p2p_mass * (va - vb);
         p2p_impulse += impulse;
         joint_detail::apply_linear_angular_impulse(*a, *b, cached_ra, cached_rb, cached_inv_ia, cached_inv_ib, impulse);
+        auto solve_limit = [&](Vec3 axis, float error) {
+            if (error == 0.0f || dt <= 0.0f) return;
+            const float k = axis.dot((cached_inv_ia * axis) + (cached_inv_ib * axis));
+            const float outward = axis.dot(b->angular_velocity - a->angular_velocity) + 0.2f * error / dt;
+            if (k > 1.0e-12f && outward * error > 0.0f)
+                joint_detail::apply_angular_impulse(*a, *b, cached_inv_ia, cached_inv_ib, axis * (-outward / k));
+        };
+        solve_limit(swing_axis, swing_error);
+        solve_limit(twist_axis, twist_error);
     }
 
     float solve_position() override {
@@ -333,6 +380,10 @@ struct HingeJoint : DistanceJoint {
     float ang_bias2{0.0f};
 
     JointKind kind() const override { return JointKind::Hinge; }
+    void clear_inactive_impulses() override {
+        if (!enabled || !enable_motor) motor_impulse = 0;
+        if (!enabled || !enable_limit) limit_impulse = 0;
+    }
 
     float angle() const {
         if (!a || !b) return 0.0f;
@@ -372,6 +423,13 @@ struct HingeJoint : DistanceJoint {
         current_angle = joint_detail::twist_angle_around_axis(
             a->transform.rotation, b->transform.rotation, reference_rotation, axis_world);
 
+        if (!enable_motor) motor_impulse = 0.0f;
+        if (!enable_limit || (current_angle > lower_angle && current_angle < upper_angle))
+            limit_impulse = 0.0f;
+        else if (current_angle <= lower_angle)
+            limit_impulse = std::max(limit_impulse, 0.0f);
+        else
+            limit_impulse = std::min(limit_impulse, 0.0f);
         joint_detail::apply_linear_angular_impulse(*a, *b, cached_ra, cached_rb, cached_inv_ia, cached_inv_ib, p2p_impulse);
         const Vec3 warm_ang = perp1 * ang_imp1 + perp2 * ang_imp2 +
                               axis_world * ((enable_motor ? motor_impulse : 0.0f) + (enable_limit ? limit_impulse : 0.0f));
@@ -475,6 +533,10 @@ struct PrismaticJoint : DistanceJoint {
     float current_translation{0.0f};
 
     JointKind kind() const override { return JointKind::Prismatic; }
+    void clear_inactive_impulses() override {
+        if (!enabled || !enable_motor) motor_imp = 0;
+        if (!enabled || !enable_limit) limit_imp = 0;
+    }
 
     float translation() const {
         if (!a || !b) return 0.0f;
@@ -709,6 +771,10 @@ struct WheelJoint : DistanceJoint {
     float current_translation{0.0f};
 
     JointKind kind() const override { return JointKind::Wheel; }
+    void clear_inactive_impulses() override {
+        if (!enabled || !enable_motor) motor_imp = 0;
+        if (!enabled || !enable_limit) limit_imp = 0;
+    }
 
     void prepare_velocity(float dt) override {
         if (!enabled || !a || !b || dt <= 0.0f)

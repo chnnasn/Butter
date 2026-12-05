@@ -1,5 +1,7 @@
 #pragma once
 
+#include <span>
+
 #include "butter/core/material.h"
 #include "butter/physics3d/broadphase.h"
 #include "butter/physics3d/ccd.h"
@@ -57,6 +59,7 @@ class World {
         double color_build_ms{}, packet_prepare_ms{};
         std::size_t contact_visits{}, iteration_count{};
         std::size_t fast_islands{}, slow_islands{}, promoted_islands{}, demoted_islands{};
+        std::size_t fast_island_substeps{}, slow_island_substeps{}, inertia_updates{};
         std::size_t analytic_islands{}, analytic_fallbacks{};
         std::size_t gated_narrow_skips{}, gated_ccd_skips{};
         float max_island_residual{}, max_island_activity{};
@@ -127,7 +130,7 @@ class World {
             int min_island_contacts{1};
             float impulse_residual_tolerance{0.02f};
             bool analytic_load_warmstart{false};
-            int analytic_min_island_size{4};
+            int analytic_min_island_size{2};
             int analytic_max_island_size{64};
             float analytic_fallback_residual{0.35f};
             bool motion_gated_detection{false};
@@ -139,6 +142,7 @@ class World {
         static Config game_default() {
             Config c;
             c.ccd.bullets_only = true;
+            c.adaptive.analytic_load_warmstart = true;
             c.position_iterations = 3;
             c.track_direct_field_writes = false;
             c.render_interpolation = true;
@@ -303,6 +307,16 @@ class World {
         const std::size_t last = bodies_.size() - 1;
         const Body *dead = &body;
 
+        // Exit callbacks observe both live endpoints. Notify before changing
+        // any identity or pair state so an exception leaves the world usable.
+        if (on_trigger) {
+            CallbackLock lock(locked_);
+            for (auto key : active_triggers_) {
+                const auto [sensor, other] = unpack_key(key);
+                if (sensor == index || other == index)
+                    on_trigger(*bodies_[sensor], *bodies_[other], false);
+            }
+        }
         identities_[body.identity_slot].body = nullptr;
         ++identities_[body.identity_slot].generation;
         free_identities_.push_back(body.identity_slot);
@@ -322,14 +336,11 @@ class World {
         remapped.reserve(active_triggers_.size());
         for (auto key : active_triggers_) {
             const auto [i, j] = unpack_key(key);
-            if (i == index || j == index) {
-                if (on_trigger && i < bodies_.size() && j < bodies_.size())
-                    on_trigger(*bodies_[i], *bodies_[j], false);
+            if (i == index || j == index)
                 continue;
-            }
             const std::size_t a = (i == last) ? index : i;
             const std::size_t b = (j == last) ? index : j;
-            remapped.push_back(pair_key(a, b));
+            remapped.push_back(trigger_key(a, b));
         }
         std::sort(remapped.begin(), remapped.end());
         remapped.erase(std::unique(remapped.begin(), remapped.end()), remapped.end());
@@ -440,6 +451,7 @@ class World {
         joint->b = &b;
         joint->anchor_a = anchor_a;
         joint->anchor_b = anchor_b;
+        joint->reference_rotation = (a.transform.rotation.conjugate() * b.transform.rotation).normalized();
         joint->collide_connected = false;
         BallSocketJoint &ref = *joint;
         joints_.push_back(std::move(joint));
@@ -580,6 +592,7 @@ class World {
         if (config_.adaptive.enabled || config_.render_interpolation)
             capture_prev_transforms();
 
+        for (const auto &joint : joints_) joint->clear_inactive_impulses();
         refresh_joint_filter();
         const auto cache_start = config_.detailed_profiling ? detail_clock() : std::chrono::steady_clock::time_point{};
         invalidate_edited_contacts();
@@ -824,7 +837,8 @@ class World {
     bool joint_filter_changed_{false};
 
     std::vector<SolverBody> solver_bodies_;
-    std::vector<SolverIsland> solver_islands_;
+    std::vector<SolverIsland> solver_island_storage_;
+    std::span<SolverIsland> solver_islands_;
     bool solver_islands_valid_{false};
 
     std::vector<Transform> prev_transforms_;

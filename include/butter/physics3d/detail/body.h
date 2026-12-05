@@ -295,6 +295,7 @@ struct Body {
 
     Body &set_shape(Shape value) {
         shape = std::move(value);
+        shape_hash_epoch = ~0u;
         ++geometry_version;
         wake();
         note_mutated();
@@ -329,6 +330,7 @@ struct Body {
 
 inline Fixture &Fixture::set_shape(Shape value) {
     shape = std::move(value);
+    shape_hash_epoch = ~0u;
     ++geometry_version;
     if (body) { body->wake(); body->note_mutated(); }
     return *this;

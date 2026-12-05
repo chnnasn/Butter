@@ -3,27 +3,28 @@
 // Included inside butter::physics3d::World private section.
 #ifdef BUTTER_PHYSICS3D_WORLD_IMPL
 
-void pack_solver_bodies() {
-    const std::size_t n = bodies_.size();
-    solver_bodies_.resize(n);
-    for (std::size_t i = 0; i < n; ++i) {
-        const Body &b = *bodies_[i];
-        SolverBody &sb = solver_bodies_[i];
-        sb.vx = b.velocity.x; sb.vy = b.velocity.y; sb.vz = b.velocity.z;
-        sb.wx = b.angular_velocity.x; sb.wy = b.angular_velocity.y; sb.wz = b.angular_velocity.z;
-        if (b.type == BodyType::Dynamic && !b.sleeping && b.inverse_mass > 0.0f) {
-            sb.inv_mass = b.inverse_mass;
-            const Mat3 iw = b.world_inverse_inertia_tensor();
-            sb.i00 = iw.m[0][0]; sb.i01 = iw.m[0][1]; sb.i02 = iw.m[0][2];
-            sb.i11 = iw.m[1][1]; sb.i12 = iw.m[1][2]; sb.i22 = iw.m[2][2];
-        } else {
-            sb.inv_mass = 0.0f;
-            sb.i00 = sb.i01 = sb.i02 = sb.i11 = sb.i12 = sb.i22 = 0.0f;
-        }
+void pack_solver_body(std::size_t i) {
+    const Body &b = *bodies_[i];
+    SolverBody &sb = solver_bodies_[i];
+    sb.vx = b.velocity.x; sb.vy = b.velocity.y; sb.vz = b.velocity.z;
+    sb.wx = b.angular_velocity.x; sb.wy = b.angular_velocity.y; sb.wz = b.angular_velocity.z;
+    if (b.type == BodyType::Dynamic && !b.sleeping && b.inverse_mass > 0.0f) {
+        sb.inv_mass = b.inverse_mass;
+        const Mat3 iw = cached_inverse_inertia(b);
+        sb.i00 = iw.m[0][0]; sb.i01 = iw.m[0][1]; sb.i02 = iw.m[0][2];
+        sb.i11 = iw.m[1][1]; sb.i12 = iw.m[1][2]; sb.i22 = iw.m[2][2];
+    } else {
+        sb.inv_mass = 0.0f;
+        sb.i00 = sb.i01 = sb.i02 = sb.i11 = sb.i12 = sb.i22 = 0.0f;
     }
 }
 
-void unpack_solver_bodies(const std::vector<std::uint32_t> &indices) {
+void pack_solver_bodies() {
+    solver_bodies_.resize(bodies_.size());
+    for (std::size_t i = 0; i < bodies_.size(); ++i) pack_solver_body(i);
+}
+
+void unpack_solver_bodies(std::span<const std::uint32_t> indices) {
     for (std::uint32_t i : indices) {
         Body &b = *bodies_[i];
         if (b.type != BodyType::Dynamic || b.sleeping || b.inverse_mass <= 0.0f)
@@ -34,6 +35,14 @@ void unpack_solver_bodies(const std::vector<std::uint32_t> &indices) {
     }
 }
 
+std::vector<std::uint32_t> union_parents_;
+std::vector<int> root_islands_;
+struct IslandCounts { std::size_t bodies{}, constraints{}, joints{}; };
+std::vector<IslandCounts> island_counts_;
+std::vector<std::uint32_t> island_body_slots_;
+std::vector<std::size_t> island_constraint_slots_, island_joint_slots_;
+std::vector<std::size_t> position_joints_;
+
 void build_solver_islands() {
     if (config_.cache_solver_islands && solver_islands_valid_) {
         ++step_statistics_.solver_island_reuses;
@@ -41,14 +50,16 @@ void build_solver_islands() {
         return;
     }
     ++step_statistics_.solver_island_builds;
-    solver_islands_.clear();
+    std::size_t island_count = 0;
     const std::size_t n = bodies_.size();
     if (n == 0) {
+        solver_islands_ = {};
         solver_islands_valid_ = true;
         return;
     }
 
-    std::vector<std::uint32_t> parent(n);
+    auto &parent = union_parents_;
+    parent.resize(n);
     for (std::size_t i = 0; i < n; ++i)
         parent[i] = static_cast<std::uint32_t>(i);
     auto find_root = [&](std::uint32_t x) {
@@ -76,41 +87,72 @@ void build_solver_islands() {
         unite(j->a->slot, j->b->slot);
     }
 
-    std::vector<int> root_to_island(n, -1);
-    auto get_island = [&](std::uint32_t body_slot) -> int {
-        const std::uint32_t r = find_root(body_slot);
-        if (root_to_island[r] < 0) {
-            root_to_island[r] = static_cast<int>(solver_islands_.size());
-            solver_islands_.push_back(SolverIsland{});
+    auto &root_to_island = root_islands_;
+    root_to_island.assign(n, -1);
+    island_counts_.clear();
+    auto island_for = [&](std::uint32_t a, std::uint32_t b) -> int {
+        const auto rep = bodies_[a]->is_dynamic() ? a : b;
+        if (!bodies_[rep]->is_dynamic()) return -1;
+        auto &idx = root_to_island[find_root(rep)];
+        if (idx < 0) {
+            idx = static_cast<int>(island_count++);
+            island_counts_.emplace_back();
         }
-        return root_to_island[r];
+        return idx;
+    };
+    auto partition_constraints = [&](auto visit) {
+        for (const auto ci : active_constraints_) {
+            const auto &c = constraints_[ci];
+            const int idx = island_for(c.body_a, c.body_b);
+            if (idx >= 0) visit(static_cast<std::size_t>(idx), ci);
+        }
+    };
+    auto partition_joints = [&](auto visit) {
+        for (std::size_t ji = 0; ji < joints_.size(); ++ji) {
+            const auto &j = joints_[ji];
+            if (!j || !j->enabled || !j->a || !j->b) continue;
+            const int idx = island_for(j->a->slot, j->b->slot);
+            if (idx >= 0) visit(static_cast<std::size_t>(idx), ji);
+        }
+    };
+    auto partition_bodies = [&](auto visit) {
+        for (std::size_t i = 0; i < n; ++i) {
+            if (!bodies_[i]->is_dynamic()) continue;
+            const auto slot = static_cast<std::uint32_t>(i);
+            const int idx = root_to_island[find_root(slot)];
+            if (idx >= 0) visit(static_cast<std::size_t>(idx), slot);
+        }
     };
 
-    for (std::size_t i = 0; i < n; ++i) {
-        if (!bodies_[i]->is_dynamic()) continue;
-        const int isl = get_island(static_cast<std::uint32_t>(i));
-        solver_islands_[static_cast<std::size_t>(isl)].bodies.push_back(static_cast<std::uint32_t>(i));
+    // Count, prefix-sum, and fill a shared flat array per kind. Changing the
+    // number or order of islands does not discard each island's member buffers.
+    partition_constraints([&](auto idx, auto) { ++island_counts_[idx].constraints; });
+    partition_joints([&](auto idx, auto) { ++island_counts_[idx].joints; });
+    partition_bodies([&](auto idx, auto) { ++island_counts_[idx].bodies; });
+    if (solver_island_storage_.size() < island_count) solver_island_storage_.resize(island_count);
+    solver_islands_ = std::span{solver_island_storage_}.first(island_count);
+    island_body_slots_.resize(n);
+    island_constraint_slots_.resize(active_constraints_.size());
+    island_joint_slots_.resize(joints_.size());
+    IslandCounts offset{};
+    for (std::size_t i = 0; i < island_count; ++i) {
+        auto &isl = solver_islands_[i];
+        auto &count = island_counts_[i];
+        isl.bodies = std::span{island_body_slots_}.subspan(offset.bodies, count.bodies);
+        isl.constraints = std::span{island_constraint_slots_}.subspan(offset.constraints, count.constraints);
+        isl.joints = std::span{island_joint_slots_}.subspan(offset.joints, count.joints);
+        offset.bodies += count.bodies;
+        offset.constraints += count.constraints;
+        offset.joints += count.joints;
+        count = {};
+        isl.packets.clear();
+        isl.packets_valid = false;
+        isl.color_builds = 0;
+        isl.color_build_ms = 0.0;
     }
-    for (std::size_t ci : active_constraints_) {
-        const auto &c = constraints_[ci];
-        const std::uint32_t rep = bodies_[c.body_a]->is_dynamic() ? c.body_a : c.body_b;
-        if (!bodies_[rep]->is_dynamic()) continue;
-        const int isl = get_island(rep);
-        solver_islands_[static_cast<std::size_t>(isl)].constraints.push_back(ci);
-    }
-    for (std::size_t ji = 0; ji < joints_.size(); ++ji) {
-        const auto &j = joints_[ji];
-        if (!j || !j->enabled || !j->a || !j->b) continue;
-        const std::uint32_t rep = j->a->is_dynamic() ? j->a->slot : j->b->slot;
-        if (!bodies_[rep]->is_dynamic()) continue;
-        const int isl = get_island(rep);
-        solver_islands_[static_cast<std::size_t>(isl)].joints.push_back(ji);
-    }
-
-    // Drop empty islands (no contacts and no joints).
-    std::erase_if(solver_islands_, [](const SolverIsland &isl) {
-        return isl.constraints.empty() && isl.joints.empty();
-    });
+    partition_constraints([&](auto i, auto ci) { solver_islands_[i].constraints[island_counts_[i].constraints++] = ci; });
+    partition_joints([&](auto i, auto ji) { solver_islands_[i].joints[island_counts_[i].joints++] = ji; });
+    partition_bodies([&](auto i, auto slot) { solver_islands_[i].bodies[island_counts_[i].bodies++] = slot; });
 
     if (config_.prioritize_contacts) {
         for (auto &isl : solver_islands_) {
@@ -142,16 +184,16 @@ void build_island_packets(SolverIsland &isl) {
     isl.color_builds = 1;
 
     // Greedy graph coloring by dynamic body slots, grouped by point_count (1..4).
-    std::vector<std::uint8_t> used_in_wave(bodies_.size(), 0);
-    std::vector<std::uint8_t> scheduled(isl.constraints.size(), 0);
+    auto &scheduled = isl.scheduled;
+    scheduled.assign(isl.constraints.size(), 0);
     std::size_t remaining = isl.constraints.size();
 
     while (remaining > 0) {
         // Pick a wave of pairwise-independent constraints with matching point count.
         int target_count = -1;
-        std::vector<std::size_t> wave;
-        wave.reserve(kPacketWidth);
-        for (std::size_t idx = 0; idx < isl.constraints.size() && wave.size() < kPacketWidth; ++idx) {
+        std::array<std::size_t, kPacketWidth> wave{};
+        std::size_t lane_count = 0;
+        for (std::size_t idx = 0; idx < isl.constraints.size() && lane_count < kPacketWidth; ++idx) {
             if (scheduled[idx]) continue;
             const auto &c = constraints_[isl.constraints[idx]];
             if (target_count < 0) target_count = c.count;
@@ -159,24 +201,22 @@ void build_island_packets(SolverIsland &isl) {
 
             const bool dyn_a = solver_bodies_[c.body_a].inv_mass > 0.0f;
             const bool dyn_b = solver_bodies_[c.body_b].inv_mass > 0.0f;
-            if ((dyn_a && used_in_wave[c.body_a]) || (dyn_b && used_in_wave[c.body_b]))
+            if (std::any_of(wave.begin(), wave.begin() + lane_count, [&](std::size_t ci) {
+                const auto &other = constraints_[ci];
+                return (dyn_a && (c.body_a == other.body_a || c.body_a == other.body_b)) ||
+                       (dyn_b && (c.body_b == other.body_a || c.body_b == other.body_b));
+            }))
                 continue;
-            if (dyn_a) used_in_wave[c.body_a] = 1;
-            if (dyn_b) used_in_wave[c.body_b] = 1;
             scheduled[idx] = 1;
             --remaining;
-            wave.push_back(isl.constraints[idx]);
+            wave[lane_count++] = isl.constraints[idx];
         }
-        for (std::size_t ci : wave) {
-            used_in_wave[constraints_[ci].body_a] = 0;
-            used_in_wave[constraints_[ci].body_b] = 0;
-        }
-        if (wave.empty()) break;
+        if (lane_count == 0) break;
 
         ContactPacket3D pkt{};
-        pkt.lanes = wave.size();
+        pkt.lanes = lane_count;
         pkt.point_count = target_count;
-        for (std::size_t lane = 0; lane < wave.size(); ++lane) {
+        for (std::size_t lane = 0; lane < lane_count; ++lane) {
             const std::size_t ci = wave[lane];
             const auto &c = constraints_[ci];
             pkt.constraint_index[lane] = ci;
@@ -437,8 +477,8 @@ void solve_velocities(float dt, int iterations, bool use_bias, bool warm_start) 
     step_statistics_.velocity_ms += milliseconds(t0);
 }
 
-void solve_positions_subset(const std::vector<std::size_t> &constraint_indices,
-                            const std::vector<std::size_t> &joint_indices,
+void solve_positions_subset(std::span<const std::size_t> constraint_indices,
+                            std::span<const std::size_t> joint_indices,
                             int iterations) {
     const auto t0 = detail_clock();
     constexpr float kSlop = 0.005f;
@@ -455,8 +495,8 @@ void solve_positions_subset(const std::vector<std::size_t> &constraint_indices,
             const float imb = b.is_dynamic() ? b.inverse_mass : 0.0f;
             if (ima + imb <= 0.0f)
                 continue;
-            const Mat3 inv_ia = a.world_inverse_inertia_tensor();
-            const Mat3 inv_ib = b.world_inverse_inertia_tensor();
+            const Mat3 inv_ia = cached_inverse_inertia(a);
+            const Mat3 inv_ib = cached_inverse_inertia(b);
 
             for (int k = 0; k < c.count; ++k) {
                 const auto &cp = points_.cold[c.point_begin + static_cast<std::size_t>(k)];
@@ -484,6 +524,7 @@ void solve_positions_subset(const std::vector<std::size_t> &constraint_indices,
                 if (denom <= 1.0e-12f)
                     continue;
 
+                const Transform before_a = a.transform, before_b = b.transform;
                 const float lambda = corr / denom;
                 const Vec3 impulse = c.normal * lambda;
                 if (ima > 0.0f) {
@@ -500,11 +541,18 @@ void solve_positions_subset(const std::vector<std::size_t> &constraint_indices,
                     if (mag > 1.0e-7f)
                         b.rotate_by(Quat::from_axis_angle(dw / mag, mag));
                 }
+                if (ima > 0) guard_projection(a, before_a, &b);
+                if (imb > 0) guard_projection(b, before_b, &a);
             }
         }
         for (std::size_t ji : joint_indices) {
-            if (joints_[ji] && joints_[ji]->enabled)
-                max_err = std::max(max_err, joints_[ji]->solve_position());
+            if (!joints_[ji]) continue;
+            auto &j = *joints_[ji];
+            if (!j.enabled || !j.a || !j.b) continue;
+            const Transform before_a = j.a->transform, before_b = j.b->transform;
+            max_err = std::max(max_err, j.solve_position());
+            if (j.a->is_dynamic()) guard_projection(*j.a, before_a, j.b);
+            if (j.b->is_dynamic()) guard_projection(*j.b, before_b, j.a);
         }
         if (max_err <= kSlop)
             break;
@@ -515,7 +563,8 @@ void solve_positions_subset(const std::vector<std::size_t> &constraint_indices,
 void solve_positions(int iterations) {
     if (iterations <= 0)
         return;
-    std::vector<std::size_t> all_joints(joints_.size());
+    auto &all_joints = position_joints_;
+    all_joints.resize(joints_.size());
     for (std::size_t i = 0; i < joints_.size(); ++i)
         all_joints[i] = i;
     solve_positions_subset(active_constraints_, all_joints, iterations);

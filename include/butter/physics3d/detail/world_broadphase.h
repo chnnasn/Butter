@@ -3,6 +3,7 @@
 // Included inside butter::physics3d::World private section.
 #ifdef BUTTER_PHYSICS3D_WORLD_IMPL
 
+
 struct Identity {
     Body *body{nullptr};
     std::uint64_t generation{1};
@@ -16,6 +17,37 @@ struct SolverBody {
     float i00{0}, i01{0}, i02{0}, i11{0}, i12{0}, i22{0};
 };
 
+// Internal pose cache. Public Body queries remain const and independently callable.
+struct InertiaStamp {
+    Quat rotation{};
+    Mat3 local{}, world{};
+    std::uint32_t version{};
+    std::uint8_t locks{};
+    bool valid{};
+};
+std::vector<InertiaStamp> inertia_stamps_;
+
+Mat3 cached_inverse_inertia(const Body &b) {
+    if (b.type != BodyType::Dynamic || b.inverse_mass <= 0 || b.fixed_rotation)
+        return Mat3::zero();
+    if (inertia_stamps_.size() < bodies_.size()) inertia_stamps_.resize(bodies_.size());
+    auto &stamp = inertia_stamps_[b.slot];
+    bool same = stamp.valid && stamp.version == b.geometry_version &&
+                stamp.locks == b.angular_lock_mask && same_quat(stamp.rotation, b.transform.rotation);
+    for (int row = 0; same && row < 3; ++row)
+        same = std::equal(stamp.local.m[row], stamp.local.m[row] + 3, b.inverse_inertia.m[row]);
+    if (!same) {
+        stamp.world = b.world_inverse_inertia_tensor();
+        stamp.local = b.inverse_inertia;
+        stamp.rotation = b.transform.rotation;
+        stamp.locks = b.angular_lock_mask;
+        stamp.version = b.geometry_version;
+        stamp.valid = true;
+        ++step_statistics_.inertia_updates;
+    }
+    return stamp.world;
+}
+
 struct Proxy {
     std::uint32_t body{0};
     std::uint32_t fixture_index{0xffffffffu}; // 0xffffffffu = default shape
@@ -25,6 +57,7 @@ struct Proxy {
 };
 
 struct Constraint {
+    float impulse_dt{};
     ContactKey key{};
     std::uint32_t body_a{0};
     std::uint32_t body_b{0};
@@ -44,10 +77,10 @@ struct Constraint {
 };
 
 struct SolverIsland {
-    std::vector<std::uint32_t> bodies;
-    std::vector<std::size_t> constraints;
-    std::vector<std::size_t> joints;
+    std::span<std::uint32_t> bodies;
+    std::span<std::size_t> constraints, joints;
     std::vector<ContactPacket3D> packets;
+    std::vector<std::uint8_t> scheduled;
     bool packets_valid{false};
     std::size_t color_builds{0};
     double color_build_ms{0.0};
@@ -55,10 +88,9 @@ struct SolverIsland {
 
 static constexpr std::uint32_t kNoFixture = 0xffffffffu;
 
-static std::uint64_t pair_key(std::size_t a, std::size_t b) {
-    const std::uint64_t lo = static_cast<std::uint64_t>(std::min(a, b));
-    const std::uint64_t hi = static_cast<std::uint64_t>(std::max(a, b));
-    return (lo << 32) | hi;
+// Trigger keys preserve the owner direction across edge events and slot remapping.
+static std::uint64_t trigger_key(std::size_t trigger, std::size_t other) {
+    return (static_cast<std::uint64_t>(trigger) << 32) | static_cast<std::uint32_t>(other);
 }
 
 static std::pair<std::size_t, std::size_t> unpack_key(std::uint64_t key) {
@@ -121,16 +153,16 @@ std::uint64_t cached_shape_hash(const Fixture &f) const {
     return f.shape_hash_cache;
 }
 
-std::uint64_t body_geometry_hash(const Body &b) const {
+std::uint64_t body_geometry_hash(const Body &b, bool cached = false) const {
     std::uint64_t h = hash_combine_u64(b.use_default_shape ? 1u : 2u, b.geometry_version);
     if (b.use_default_shape) {
-        return hash_combine_u64(h, shape_hash(b.shape));
+        return hash_combine_u64(h, cached ? cached_shape_hash(b) : shape_hash(b.shape));
     }
     h = hash_combine_u64(h, b.fixtures.size());
     for (const auto &f : b.fixtures) {
         if (!f) continue;
         h = hash_combine_u64(h, f->geometry_version);
-        h = hash_combine_u64(h, shape_hash(f->shape));
+        h = hash_combine_u64(h, cached ? cached_shape_hash(*f) : shape_hash(f->shape));
         h = hash_float(h, f->local.position.x);
         h = hash_float(h, f->local.position.y);
         h = hash_float(h, f->local.position.z);
@@ -283,6 +315,7 @@ void rebuild_broadphase() {
     proxies_.clear();
     free_proxy_ = kNoFixture;
     const std::size_t n = bodies_.size();
+    moved_bodies_.reserve(n);
     body_first_proxy_.assign(n, kNoFixture);
     body_bounds_.assign(n, AABB::empty());
     body_radius_.assign(n, 0.0f);
@@ -344,7 +377,7 @@ void sync_broadphase(bool for_query = false) const {
     const std::size_t n = self.bodies_.size();
     for (std::size_t i = 0; i < n; ++i) {
         const Body &b = *self.bodies_[i];
-        const std::uint64_t ghash = self.body_geometry_hash(b);
+        const std::uint64_t ghash = self.body_geometry_hash(b, !for_query && !config_.track_direct_field_writes && !on_pre_solve && !contact_filter);
         const bool struct_changed = (b.type != self.sync_type_[i]) ||
                                     (b.use_default_shape != self.sync_default_[i]) ||
                                     (b.fixtures.size() != self.sync_fixture_count_[i]) ||
