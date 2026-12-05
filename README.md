@@ -109,7 +109,7 @@ world.on_trigger = [](Body& a, Body& b, bool entering) { /* handle transition */
 world.create_body().static_body().sphere(3.0f).trigger().build();
 ```
 
-The 3D CTest targets cover stability, CCD, meshes, joints, lifetime, runtime, geometry and solver behavior.
+The 3D CTest targets cover stability, CCD, meshes, joints, lifetime, runtime, geometry and solver behavior. See the [Jolt comparison](docs/bench-3d-jolt.md) for benchmark reproduction and per-scene results.
 
 ## 2D module
 

@@ -109,7 +109,7 @@ world.on_trigger = [](Body& a, Body& b, bool entering) { /* 处理进入或退�
 world.create_body().static_body().sphere(3.0f).trigger().build();
 ```
 
-3D 专项 CTest 覆盖稳定性、CCD、网格、关节、生命周期、运行时、几何和求解器。
+3D 专项 CTest 覆盖稳定性、CCD、网格、关节、生命周期、运行时、几何和求解器。[Jolt 对标报告](docs/bench-3d-jolt.md) 提供复现步骤和各场景的数据。
 
 ## 2D 模块
 
