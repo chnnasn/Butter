@@ -17,14 +17,14 @@ def read_rows(path):
         return list(csv.DictReader(stream))
 
 
-def collect(folder, dimension):
+def collect(folder, dimension, suffix=""):
     groups = {}
     if dimension == "2D":
-        paths = [folder / "2d-all.csv", folder / "2d-extended.csv"]
-        ref, count = "Box2D-2.4.1", 12
+        paths = [folder / f"2d-{name}{suffix}.csv" for name in ("all", "extended")]
+        count = 12
     else:
         paths = [folder / f"3d-{i}.csv" for i in (1, 2, 3)]
-        ref, count = "Jolt", 8
+        count = 8
     for run, path in enumerate(paths):
         for row in read_rows(path):
             if dimension == "2D":
@@ -41,6 +41,13 @@ def collect(folder, dimension):
     scenes = list(dict.fromkeys(scene for scene, _ in groups))
     if len(scenes) != count or len(groups) != count * 2:
         raise ValueError(f"Incomplete {dimension} comparison")
+    refs = {engine for _, engine in groups if engine != "Butter"}
+    if len(refs) != 1:
+        raise ValueError(f"Mixed references: {refs}")
+    ref = refs.pop()
+    legacy_jolt = dimension == "3D" and ref == "Jolt"
+    if not legacy_jolt and not ref.startswith("Box2D-" if dimension == "2D" else "Jolt-"):
+        raise ValueError(f"Unexpected reference: {ref}")
     summary = []
     for scene in scenes:
         for engine in ("Butter", ref):
@@ -54,7 +61,7 @@ def collect(folder, dimension):
 
 def draw(folder, rows):
     dimension = rows[0][0]
-    reference = "Box2D 2.4.1" if dimension == "2D" else "Jolt 5.0.0"
+    reference = "Jolt 5.0.0" if rows[1][2] == "Jolt" else rows[1][2].replace("-", " ")
     scenes = [row[1] for row in rows[::2]]
     fig, ax = plt.subplots(figsize=(9, 1.8 + .38 * len(scenes)))
     fig.subplots_adjust(left=.16, right=.71, top=.83, bottom=.16)
@@ -92,6 +99,14 @@ def draw(folder, rows):
     plt.close(fig)
 
 
+def write_summary(path, rows):
+    with path.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.writer(stream, lineterminator="\n")
+        writer.writerow(("dimension", "scene", "engine", "median_p95_us", "all_gates_pass"))
+        for dimension, scene, engine, time, passed in rows:
+            writer.writerow((dimension, scene, engine, f"{time:.1f}", int(passed)))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
@@ -103,11 +118,9 @@ def main():
         results = collect(folder, dimension)
         draw(folder, results)
         rows.extend(results)
-    with (folder / "summary.csv").open("w", encoding="utf-8", newline="") as stream:
-        writer = csv.writer(stream, lineterminator="\n")
-        writer.writerow(("dimension", "scene", "engine", "median_p95_us", "all_gates_pass"))
-        for dimension, scene, engine, time, passed in rows:
-            writer.writerow((dimension, scene, engine, f"{time:.1f}", int(passed)))
+    write_summary(folder / "summary.csv", rows)
+    if (folder / "2d-all-single.csv").exists():
+        write_summary(folder / "summary-single.csv", collect(folder, "2D", "-single"))
 
 
 if __name__ == "__main__":

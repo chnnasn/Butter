@@ -348,7 +348,7 @@ int main() {
         {Scenario::free, "free", .001f}, {Scenario::spheres, "spheres", .05f}
     };
     bool pass = true;
-    std::fprintf(stderr, "Jolt %s, Butter %s, %s %s, dt=1/60, %d warmup + %d samples per trial\n",
+    std::fprintf(stderr, "Jolt 5.7.0 %s, Butter %s, %s %s, dt=1/60, %d warmup + %d samples per trial\n",
                  BUTTER_JOLT_REVISION, BUTTER_SOURCE_HASH, BUTTER_COMPILER, BUTTER_BUILD_CONFIG, warmup, frames);
     std::puts("scene,engine,samples,p50_us,p95_us,p99_us,allocations,max_error_m,gate_m,result");
     for (auto c : cases) {
@@ -359,7 +359,7 @@ int main() {
         measure<JoltSimulation>(s, jolt);
         measure<ButterSimulation>(s, butter);
         pass &= report(c.name, "Butter", butter, c.gate);
-        pass &= report(c.name, "Jolt", jolt, c.gate);
+        pass &= report(c.name, "Jolt-5.7.0", jolt, c.gate);
     }
     JPH::UnregisterTypes();
     delete JPH::Factory::sInstance;

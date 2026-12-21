@@ -3,44 +3,61 @@ foreach(bench_name bench_collision bench_solver bench_2d bench_2d_solver_quality
     target_link_libraries(${bench_name} PRIVATE butter)
 endforeach()
 
-option(BUTTER_COMPARE_BOX2D "Build the reproducible Box2D 2.4.1 comparison" OFF)
-set(BUTTER_BOX2D_SOURCE_DIR "" CACHE PATH "Existing Box2D 2.4.1 source (no download when set)")
+if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+endif()
+
+# Check the same normalized sources for downloaded archives and offline builds.
+function(verify_reference root expected output)
+    set(inputs ${ARGN})
+    list(SORT inputs)
+    set(manifest "")
+    foreach(input IN LISTS inputs)
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${root}/${input}")
+        file(READ "${root}/${input}" contents)
+        string(REPLACE "\r\n" "\n" contents "${contents}")
+        string(SHA256 hash "${contents}")
+        string(APPEND manifest "${input}:${hash}\n")
+    endforeach()
+    string(SHA256 fingerprint "${manifest}")
+    if(NOT fingerprint STREQUAL expected)
+        message(FATAL_ERROR "Unexpected source fingerprint for ${root}: ${fingerprint}, expected ${expected}")
+    endif()
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/${output}.sha256" "${manifest}")
+    set(${output} "${fingerprint}" PARENT_SCOPE)
+endfunction()
+
+option(BUTTER_COMPARE_BOX2D "Build the Box2D 3.2.0 comparison (CMake 3.22+)" OFF)
+set(BUTTER_BOX2D_SOURCE_DIR "" CACHE PATH "Existing Box2D 3.2.0 source")
 if(BUTTER_COMPARE_BOX2D)
-    set(BOX2D_BUILD_UNIT_TESTS OFF CACHE BOOL "" FORCE)
-    set(BOX2D_BUILD_TESTBED OFF CACHE BOOL "" FORCE)
-    set(BOX2D_BUILD_DOCS OFF CACHE BOOL "" FORCE)
+    enable_language(C)
     if(NOT BUTTER_BOX2D_SOURCE_DIR)
         include(FetchContent)
-        FetchContent_Declare(box2d
-            GIT_REPOSITORY https://github.com/erincatto/box2d.git
-            GIT_TAG v2.4.1
-            GIT_SHALLOW TRUE)
-        FetchContent_MakeAvailable(box2d)
-        set(BUTTER_BOX2D_SOURCE_DIR "${box2d_SOURCE_DIR}")
-    else()
-        file(READ "${BUTTER_BOX2D_SOURCE_DIR}/CMakeLists.txt" box2d_project)
-        if(NOT box2d_project MATCHES "project\\(box2d VERSION 2\\.4\\.1\\)")
-            message(FATAL_ERROR "The comparison requires Box2D 2.4.1")
-        endif()
-        add_subdirectory("${BUTTER_BOX2D_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/box2d" EXCLUDE_FROM_ALL)
+        FetchContent_Declare(butter_box2d
+            URL https://codeload.github.com/erincatto/box2d/tar.gz/refs/tags/v3.2.0
+            URL_HASH SHA256=ffec747b27a2267016f8d0240d658c82d187fb2271fa0f69fcbe53fbc067180d
+            SOURCE_SUBDIR butter-unused)
+        FetchContent_MakeAvailable(butter_box2d)
+        set(BUTTER_BOX2D_SOURCE_DIR "${butter_box2d_SOURCE_DIR}")
     endif()
-    # Fingerprint the actual source, including local modifications. A version
-    # label alone does not identify the code that was measured.
-    file(GLOB_RECURSE box2d_inputs RELATIVE "${BUTTER_BOX2D_SOURCE_DIR}"
-        "${BUTTER_BOX2D_SOURCE_DIR}/include/*.h" "${BUTTER_BOX2D_SOURCE_DIR}/src/*.cpp"
-        "${BUTTER_BOX2D_SOURCE_DIR}/src/*.h")
-    list(SORT box2d_inputs)
-    set(box2d_manifest "")
-    foreach(input IN LISTS box2d_inputs)
-        file(SHA256 "${BUTTER_BOX2D_SOURCE_DIR}/${input}" input_hash)
-        string(APPEND box2d_manifest "${input}:${input_hash}\n")
-    endforeach()
-    string(SHA256 box2d_hash "${box2d_manifest}")
-    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/box2d-source.sha256" "${box2d_manifest}")
+    file(GLOB_RECURSE box2d_inputs RELATIVE "${BUTTER_BOX2D_SOURCE_DIR}" CONFIGURE_DEPENDS
+        "${BUTTER_BOX2D_SOURCE_DIR}/include/*.h" "${BUTTER_BOX2D_SOURCE_DIR}/src/*.c"
+        "${BUTTER_BOX2D_SOURCE_DIR}/src/*.h" "${BUTTER_BOX2D_SOURCE_DIR}/src/*.inl"
+        "${BUTTER_BOX2D_SOURCE_DIR}/src/*.cpp")
+    verify_reference("${BUTTER_BOX2D_SOURCE_DIR}"
+        19fd325b3800134acd91bdd38d076c9c01e7088800d5f279f99c320bb6774d94
+        box2d_hash ${box2d_inputs} CMakeLists.txt src/CMakeLists.txt)
+    set(BOX2D_DOUBLE_PRECISION OFF)
+    add_subdirectory("${BUTTER_BOX2D_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/box2d" EXCLUDE_FROM_ALL)
+    if(MSVC)
+        target_compile_options(box2d PRIVATE /utf-8)
+    endif()
     add_executable(bench_2d_compare bench_2d_compare.cpp)
     find_package(Threads REQUIRED)
     target_link_libraries(bench_2d_compare PRIVATE butter box2d Threads::Threads)
-    file(GLOB_RECURSE butter_inputs "${PROJECT_SOURCE_DIR}/include/butter/*.h")
+    file(GLOB_RECURSE butter_inputs CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/include/butter/physics2d/*.h"
+        "${PROJECT_SOURCE_DIR}/include/butter/math/*.h")
+    list(APPEND butter_inputs "${PROJECT_SOURCE_DIR}/include/butter/material.h")
     list(APPEND butter_inputs "${CMAKE_CURRENT_SOURCE_DIR}/bench_2d_compare.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/task_pool.h")
     list(SORT butter_inputs)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${butter_inputs})
@@ -56,10 +73,10 @@ if(BUTTER_COMPARE_BOX2D)
         BUTTER_COMPILER="${CMAKE_CXX_COMPILER_ID}-${CMAKE_CXX_COMPILER_VERSION}")
 endif()
 
-option(BUTTER_COMPARE_JOLT "Build the pinned Jolt 5.0.0 comparison" OFF)
+option(BUTTER_COMPARE_JOLT "Build the pinned Jolt 5.7.0 comparison" OFF)
 set(BUTTER_JOLT_SOURCE_DIR "" CACHE PATH "Existing checkout of the pinned Jolt revision")
 if(BUTTER_COMPARE_JOLT)
-    set(jolt_revision f2d1175432f8225450dea252322ba2dbaa83a370)
+    set(jolt_revision cf16769bb0ede9c45d57d06068ff0689e9702f5c)
     set(USE_STATIC_MSVC_RUNTIME_LIBRARY OFF)
     set(OVERRIDE_CXX_FLAGS OFF)
     set(INTERPROCEDURAL_OPTIMIZATION OFF)
@@ -73,29 +90,19 @@ if(BUTTER_COMPARE_JOLT)
     else()
         include(FetchContent)
         FetchContent_Declare(butter_jolt
-            GIT_REPOSITORY https://github.com/jrouwe/JoltPhysics.git
-            GIT_TAG ${jolt_revision}
+            URL https://codeload.github.com/jrouwe/JoltPhysics/tar.gz/refs/tags/v5.7.0
+            URL_HASH SHA256=9a0a405f2375dc4bd9f72486c56e1cbc7794c6a62e42fc48fadea45dfc93dacc
             # Verify sources before adding the library, also in fetched builds.
             SOURCE_SUBDIR butter-unused)
         FetchContent_MakeAvailable(butter_jolt)
         set(jolt_source "${butter_jolt_SOURCE_DIR}")
     endif()
     # Verify the compiled source also for offline checkouts and source archives.
-    file(GLOB_RECURSE jolt_inputs RELATIVE "${jolt_source}" "${jolt_source}/Jolt/*.h"
+    file(GLOB_RECURSE jolt_inputs RELATIVE "${jolt_source}" CONFIGURE_DEPENDS "${jolt_source}/Jolt/*.h"
         "${jolt_source}/Jolt/*.cpp" "${jolt_source}/Jolt/*.inl" "${jolt_source}/Jolt/*.cmake")
-    list(APPEND jolt_inputs Build/CMakeLists.txt)
-    list(SORT jolt_inputs)
-    set(manifest "")
-    foreach(input IN LISTS jolt_inputs)
-        file(READ "${jolt_source}/${input}" contents)
-        string(REPLACE "\r\n" "\n" contents "${contents}")
-        string(SHA256 hash "${contents}")
-        string(APPEND manifest "${input}:${hash}\n")
-    endforeach()
-    string(SHA256 jolt_hash "${manifest}")
-    if(NOT jolt_hash STREQUAL "fff4389b2182e07c74471e256b5b5072658debd7c9a89f62a00d8eccc37cb6db")
-        message(FATAL_ERROR "The comparison requires Jolt revision ${jolt_revision}; source fingerprint is ${jolt_hash}")
-    endif()
+    verify_reference("${jolt_source}"
+        1309cfa7210664476432d3ff540c5f398715618d97258ab236576c32b1e7331a
+        jolt_hash ${jolt_inputs} Build/CMakeLists.txt)
     if(POLICY CMP0177)
         set(CMAKE_POLICY_DEFAULT_CMP0177 NEW)
     endif()

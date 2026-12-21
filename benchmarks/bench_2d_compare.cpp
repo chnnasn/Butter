@@ -231,67 +231,95 @@ struct Butter {
     }
 };
 struct Box2D {
-    b2World world;
-    std::vector<b2Body *> bodies;
-    std::vector<b2Joint *> joints;
-    int iterations, substeps;
-    Box2D(const Scene &s, int it, int sub, const std::string &, bool = false) : world({0,s.gravity}), iterations(it), substeps(sub) {
+    struct WorldOwner {
+        b2WorldId id{};
+        ~WorldOwner() { if (B2_IS_NON_NULL(id)) b2DestroyWorld(id); }
+        operator b2WorldId() const { return id; }
+    } world;
+    std::vector<b2BodyId> bodies;
+    std::vector<b2JointId> joints;
+    int substeps;
+
+    Box2D(const Scene &s, int, int sub, const std::string &, bool = false) : substeps(sub) {
+        auto def = b2DefaultWorldDef();
+        def.gravity = {0, s.gravity};
+        def.workerCount = 1;
+        bodies.reserve(s.bodies.size());
+        joints.reserve(s.joints.size());
+        world.id = b2CreateWorld(&def);
+        if (B2_IS_NULL(world.id)) throw std::runtime_error("Box2D world creation failed");
         for (const auto &d : s.bodies) {
-            b2BodyDef bd; bd.type = d.fixed ? b2_staticBody : b2_dynamicBody;
-            if (d.kinematic) bd.type = b2_kinematicBody;
-            bd.position = {d.x,d.y}; bd.linearVelocity = {d.vx,d.vy}; bd.bullet = d.bullet;
-            auto *b = world.CreateBody(&bd);
-            b2PolygonShape shape; shape.SetAsBox(d.hx,d.hy);
-            b2CircleShape circle; circle.m_radius = d.hx;
-            b2FixtureDef fd; fd.shape = &shape; fd.density = d.mass / (4*d.hx*d.hy);
-            if (d.circle) { fd.shape = &circle; fd.density = d.mass / (b2_pi*d.hx*d.hx); }
-            fd.friction = .6f; fd.restitution = 0;
-            b->CreateFixture(&fd); bodies.push_back(b);
+            auto bd = b2DefaultBodyDef();
+            bd.type = d.fixed ? b2_staticBody : d.kinematic ? b2_kinematicBody : b2_dynamicBody;
+            bd.position = {d.x, d.y};
+            bd.linearVelocity = {d.vx, d.vy};
+            bd.isBullet = d.bullet;
+            const auto body = b2CreateBody(world, &bd);
+            if (B2_IS_NULL(body)) throw std::runtime_error("Box2D body creation failed");
+            auto shape = b2DefaultShapeDef();
+            shape.material.friction = .6f;
+            shape.material.restitution = 0;
+            b2ShapeId id;
+            if (d.circle) {
+                shape.density = d.mass / (B2_PI * d.hx * d.hx);
+                const b2Circle circle{{0, 0}, d.hx};
+                id = b2CreateCircleShape(body, &shape, &circle);
+            } else {
+                shape.density = d.mass / (4 * d.hx * d.hy);
+                const auto box = b2MakeBox(d.hx, d.hy);
+                id = b2CreatePolygonShape(body, &shape, &box);
+            }
+            if (B2_IS_NULL(id)) throw std::runtime_error("Box2D shape creation failed");
+            bodies.push_back(body);
         }
         for (const auto &j : s.joints) {
-            b2RevoluteJointDef jd; jd.Initialize(bodies[j.a], bodies[j.b], {j.x,j.y});
-            jd.collideConnected = false; joints.push_back(world.CreateJoint(&jd));
+            auto jd = b2DefaultRevoluteJointDef();
+            jd.base.bodyIdA = bodies[j.a];
+            jd.base.bodyIdB = bodies[j.b];
+            jd.base.localFrameA.p = b2Body_GetLocalPoint(bodies[j.a], {j.x, j.y});
+            jd.base.localFrameB.p = b2Body_GetLocalPoint(bodies[j.b], {j.x, j.y});
+            jd.base.collideConnected = false;
+            auto id = b2CreateRevoluteJoint(world, &jd);
+            if (B2_IS_NULL(id)) throw std::runtime_error("Box2D joint creation failed");
+            joints.push_back(id);
         }
     }
-    void wake() { for (auto *b : bodies) if (b->GetType() == b2_dynamicBody) b->SetAwake(true); }
-    void step() { for (int i=0;i<substeps;++i) world.Step(dt/substeps,iterations,3); }
+    Box2D(const Box2D &) = delete;
+    Box2D &operator=(const Box2D &) = delete;
+    void wake() {
+        for (auto b : bodies) if (b2Body_GetType(b) == b2_dynamicBody) b2Body_SetAwake(b, true);
+    }
+    void step() { b2World_Step(world, dt, substeps); }
     State state(std::size_t i) const {
-        const auto *b = bodies[i]; auto p=b->GetPosition(),v=b->GetLinearVelocity();
-        return {p.x,p.y,b->GetAngle(),v.x,v.y,b->GetAngularVelocity(),b->IsAwake()};
+        const auto b = bodies[i];
+        const auto p = b2Body_GetPosition(b);
+        const auto v = b2Body_GetLinearVelocity(b);
+        return {p.x, p.y, b2Rot_GetAngle(b2Body_GetRotation(b)), v.x, v.y,
+                b2Body_GetAngularVelocity(b), b2Body_IsAwake(b)};
     }
     double gap() const {
-        double result=0;
-        for (auto *j:joints) result=std::max(result,double((j->GetAnchorA()-j->GetAnchorB()).Length()));
+        double result = 0;
+        for (auto j : joints) {
+            const auto a = b2Body_GetWorldPoint(b2Joint_GetBodyA(j), b2Joint_GetLocalFrameA(j).p);
+            const auto b = b2Body_GetWorldPoint(b2Joint_GetBodyB(j), b2Joint_GetLocalFrameB(j).p);
+            result = std::max(result, double(b2Length(b2SubPos(a, b))));
+        }
         return result;
     }
     double query(bool grid = false) {
-        struct Ray : b2RayCastCallback {
-            float max_len{100000};
-            float distance{};
-            bool hit{};
-            float ReportFixture(b2Fixture *, const b2Vec2 &, const b2Vec2 &, float fraction) override {
-                distance = fraction * max_len;
-                hit = true;
-                return fraction;
-            }
-        };
         double sum = 0;
-        if (!grid) {
-            for (int i = 0; i < 100; ++i) {
-                Ray ray;
-                world.RayCast(&ray, {0, 0}, {100000, 0});
-                if (ray.hit) sum += ray.distance;
-            }
-            return sum;
-        }
+        const auto filter = b2DefaultQueryFilter();
         for (int i = 0; i < 100; ++i) {
-            const float angle = float(i) * 0.062831853f + 0.13f;
-            const float dx = std::cos(angle), dy = std::sin(angle);
-            const float ox = 1.5f + float(i % 10) * 9.0f, oy = 1.5f + float(i / 10) * 9.0f;
-            Ray ray;
-            ray.max_len = 200.0f;
-            world.RayCast(&ray, {ox, oy}, {ox + dx * 200.0f, oy + dy * 200.0f});
-            if (ray.hit) sum += ray.distance;
+            const float distance = grid ? 200.0f : 100000.0f;
+            b2Pos origin{};
+            b2Vec2 delta{distance, 0};
+            if (grid) {
+                const float angle = float(i) * 0.062831853f + 0.13f;
+                origin = {1.5f + float(i % 10) * 9.0f, 1.5f + float(i / 10) * 9.0f};
+                delta = {distance * std::cos(angle), distance * std::sin(angle)};
+            }
+            const auto hit = b2World_CastRayClosest(world, origin, delta, filter);
+            if (hit.hit) sum += distance * hit.fraction;
         }
         return sum;
     }
@@ -410,8 +438,10 @@ int main(int argc,char **argv) try {
     const std::string mode=argc>7?argv[7]:"optimized";
     const bool profile = argc > 8 && std::string(argv[8]) == "profile";
     const bool quality_trace = argc > 8 && std::string(argv[8]) == "quality";
-    if (argc > 9 || (argc == 9 && !profile && !quality_trace))
-        throw std::invalid_argument("expected optional profile or quality flag");
+    const bool four = argc > 8 && std::string(argv[8]) == "box2d4";
+    const int box_substeps = four ? 4 : substeps;
+    if (argc > 9 || (argc == 9 && !profile && !quality_trace && !four))
+        throw std::invalid_argument("expected optional profile, quality or box2d4 flag");
     if (quality_trace) std::fputs("quality,engine,scenario,round,iterations,substeps,max_floor_m,max_dynamic_pair_m\n", stderr);
     if (profile) std::fputs("profile,scenario,mode,round,detection_ms,position_ms,velocity_ms,ccd_ms,color_ms,pack_ms,color_builds,reused_edges,colored_contacts,packets,mixed_packets,position_clamps,projection_sweeps,toi_impacts,toi_refresh_windows,toi_refresh_frame_rate,detection_passes\n", stderr);
     if(frames<1||frames>20000||count<1||count>10000||iterations<1||substeps<1||substeps>16 ||
@@ -419,11 +449,11 @@ int main(int argc,char **argv) try {
         mode!="colored"&&mode!="double_detect"&&mode!="adaptive"&&mode!="priority"&&mode!="compact"&&
         mode!="scheduled"&&mode!="strict"&&mode!="bullets_only"&&mode!="pos3"&&mode!="lightweight"&&mode!="tgs"&&mode!="tgs60"))
         throw std::invalid_argument("invalid arguments");
-    std::fprintf(stderr,"compiler=%s config=%s box2d=2.4.1 source_sha256=%s butter_sha256=%s dt=1/60 warmup=60\n",
+    std::fprintf(stderr,"compiler=%s config=%s box2d=3.2.0 source_sha256=%s butter_sha256=%s dt=1/60 warmup=60 (sleep_stack=300)\n",
         BUTTER_COMPILER,BUTTER_BUILD_CONFIG,BUTTER_BOX2D_HASH,BUTTER_SOURCE_HASH);
-    std::fprintf(stderr,"Butter position iterations depend on mode and joint budget; Box2D position iterations=3. Compare quality separately.\n");
-    std::fprintf(stderr,"cpp_new excludes aligned allocation, malloc and Box2D block allocator; CCD limits unavailable for Box2D.\n");
-    std::fprintf(stderr,"Box2D polygon skin is its default 0.01m; outline height error includes skin gaps. Quality gates: floor<=25mm, fast wall<=1mm, joint<=50mm, stack height error<=0.5m.\n");
+    std::fprintf(stderr,"Butter position iterations depend on mode and joint budget; Box2D iterations=0 means N/A, native substeps=%d, workers=1.\n", box_substeps);
+    std::fprintf(stderr,"cpp_new excludes aligned allocation, malloc and Box2D C allocations; CCD limits unavailable for Box2D.\n");
+    std::fprintf(stderr,"Quality gates: floor<=25mm, fast wall<=1mm, joint<=50mm, stack height error<=0.5m.\n");
     std::puts("engine,mode,scenario,round,bodies,frames,iterations,substeps,activity,mean_ms,p50_ms,p95_ms,p99_ms,max_ms,max_penetration_m,max_joint_gap_m,final_top_error_m,awake_body_steps,cpp_new_calls,cpp_new_bytes,ccd_limits,query_checksum,max_speed,measured_simulation_s,quality_pass,velocity_constraint_visits_saved");
     bool found = false;
     const std::vector<std::string> core_names{"stack","mass_ratio","chain","fast","obstacles","queries","free","circles"};
@@ -440,7 +470,7 @@ int main(int argc,char **argv) try {
         const auto s=scene(name,count);
         for(int round=0;round<3;++round) {
             if(round%2==0) run<Butter>(s,"Butter",frames,iterations,substeps,awake,mode,round,profile,quality_trace);
-            run<Box2D>(s,"Box2D-2.4.1",frames,iterations,substeps,awake,mode,round,profile,quality_trace);
+            run<Box2D>(s,"Box2D-3.2.0",frames,0,box_substeps,awake,mode,round,profile,quality_trace);
             if(round%2!=0) run<Butter>(s,"Butter",frames,iterations,substeps,awake,mode,round,profile,quality_trace);
         }
     }
