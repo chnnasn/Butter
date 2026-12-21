@@ -400,8 +400,20 @@ inline std::optional<ShapeCastHit> shape_cast_pair(const Shape &moving, const Tr
     float t = 0.0f;
     Transform cur = start;
     DistanceResult d = gjk_distance(moving, cur, target, target_t);
-    if (d.overlapping)
-        return ShapeCastHit{index, d.point_b, (-d.normal).normalized(), 0.0f};
+    if (d.overlapping) {
+        Vec3 n = -d.normal;
+        Vec3 hit_pt = d.point_b;
+        if (n.length_squared() < 1.0e-8f) {
+            const Manifold m = collide(moving, cur, target, target_t);
+            if (m.count > 0 && m.normal.length_squared() > 1.0e-8f) {
+                n = -m.normal;
+                hit_pt = m.points[0].position;
+            } else {
+                n = translation.length_squared() > 1.0e-12f ? -translation.normalized() : Vec3{0.0f, 1.0f, 0.0f};
+            }
+        }
+        return ShapeCastHit{index, hit_pt, n.normalized(), 0.0f};
+    }
 
     constexpr float kTol = 1.0e-4f;
     Vec3 separating_normal = -d.normal;

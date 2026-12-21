@@ -278,14 +278,18 @@ inline std::optional<RaycastHit> ray_shape_unit_fast(Vec2 origin, Vec2 direction
     }
     if (const auto *circle = std::get_if<Circle>(&shape)) {
         const Vec2 offset = origin - transform.position;
-        const float c = offset.length_squared() - circle->radius * circle->radius;
-        if (c < 0)
+        const float r2 = circle->radius * circle->radius;
+        if (offset.length_squared() < r2)
             return std::nullopt;
-        const float b = offset.dot(direction), disc = b * b - c;
-        if (disc < 0)
+        const float b = offset.dot(direction);
+        if (b > 0.0f)
+            return std::nullopt;
+        const Vec2 perp = offset - direction * b;
+        const float disc = r2 - perp.length_squared();
+        if (disc < 0.0f)
             return std::nullopt;
         const float distance = -b - std::sqrt(disc);
-        if (distance < 0 || distance > max_distance)
+        if (distance < 0.0f || distance > max_distance)
             return std::nullopt;
         const Vec2 point = origin + direction * distance;
         return RaycastHit{index, point, (point - transform.position).normalized(), distance};
@@ -332,15 +336,18 @@ inline std::optional<RaycastHit> ray_shape_unit(Vec2 origin, Vec2 direction, flo
         };
         auto cap = [&](Vec2 center, bool upper) {
             const Vec2 offset = origin - center;
-            const float b = offset.dot(direction), c = offset.length_squared() - radius * radius;
-            const float disc = b * b - c;
-            if (disc < 0)
+            const float b = offset.dot(direction);
+            if (b > 0.0f)
+                return;
+            const Vec2 perp = offset - direction * b;
+            const float disc = radius * radius - perp.length_squared();
+            if (disc < 0.0f)
                 return;
             const float t = -b - std::sqrt(disc);
-            if (t < 0 || t > max_distance)
+            if (t < 0.0f || t > max_distance)
                 return;
             const float along = (origin + direction * t - segment.a).dot(edge);
-            if (upper ? along >= length2 : along <= 0)
+            if (upper ? along >= length2 : along <= 0.0f)
                 consider(t);
         };
         cap(segment.a, false);

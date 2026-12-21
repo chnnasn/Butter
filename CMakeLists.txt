@@ -42,6 +42,10 @@ target_compile_features(butter INTERFACE cxx_std_20)
 
 if(MSVC)
     target_compile_options(butter INTERFACE /utf-8)
+else()
+    # Keep IEEE-754 rounding consistent across GCC, Clang, x86-64, and ARM64
+    # so symmetric multi-point contacts and scalar/buffered solvers stay in parity.
+    target_compile_options(butter INTERFACE -ffp-contract=off)
 endif()
 
 # Propagate feature macro configuration uniformly across all consumers.
