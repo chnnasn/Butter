@@ -91,6 +91,9 @@ static void solver_paths() {
             for (int row = 0; row < 5; ++row)
                 bodies.push_back(&world.create_body().at(float(column) * 5, .5f + row * 1.01f)
                     .box(.5f, .5f).build());
+        // Keep an iterative island alongside the directly solved columns,
+        // so this exercises the parallel dispatch and both writeback paths.
+        bodies.push_back(&world.create_body().at(-5, .5f).circle(.5f).restitution(0).build());
         return bodies;
     };
     const auto a = setup(reference), b = setup(optimized);

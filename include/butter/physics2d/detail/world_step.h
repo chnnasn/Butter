@@ -58,7 +58,7 @@
             joint->warm_start();
         build_constraints(dt, true);
         build_solver_islands();
-        solve_velocities(dt);
+        solve_velocities(dt, VelocityPass::Initial);
         // Joint velocities are solved *before* positions are integrated, so the
         // integration never uses a velocity the joint already rejects. Doing it
         // afterwards (the old order) made the position pass do the velocity
@@ -116,7 +116,7 @@
             if (!config_.single_detect) {
                 build_constraints(dt, false, false);
                 build_solver_islands();
-                solve_velocities(dt, false, true);
+                solve_velocities(dt, VelocityPass::PostIntegration);
             } else if (moved) {
                 integrated_without_detection = true;
                 contacts_stale_ = true;
@@ -133,7 +133,7 @@
             if (!config_.single_detect || refresh) {
                 build_constraints(dt, false, refresh);
                 build_solver_islands();
-                solve_velocities(dt, false, true);
+                solve_velocities(dt, VelocityPass::PostIntegration);
             } else if (!ccd_workspace_.active.empty()) {
                 integrated_without_detection = true;
                 contacts_stale_ = true;
@@ -180,6 +180,7 @@
             }
             for (int iteration = 0; iteration < sweeps; ++iteration) {
                 const auto corrections_before = step_statistics_.position_corrections;
+                bool repeat_joints = false;
                 // Springs fold their whole response into solve(), so they only
                 // need the velocity pass; everything else projects its position
                 // error here, after the integration has already happened.
@@ -198,9 +199,12 @@
                         if (joint.b->is_dynamic() && !same_transform(tb, joint.b->transform))
                             guard_projection(*joint.b, tb, body_projection_radius(joint.b->slot));
                     }
-                    if (lightweight && (!same_transform(ta, joint.a->transform) ||
-                                        !same_transform(tb, joint.b->transform)))
-                        joint_moved = true;
+                    // A hinge projection is a pure function of the two poses.
+                    // A full unchanged sweep cannot make further progress.
+                    const bool moved = !same_transform(ta, joint.a->transform) ||
+                                       !same_transform(tb, joint.b->transform);
+                    repeat_joints |= moved || joint.kind != JointKind::Hinge;
+                    joint_moved |= lightweight && moved;
                     if (!config_.track_direct_field_writes) {
                         if (joint.a->is_dynamic())
                             engine_mutations_.mark(joint.a->slot);
@@ -214,7 +218,7 @@
                 } else if (config_.contact_hertz <= 0)
                     for (std::size_t k = island.constraint_begin; k < island.constraint_end; ++k)
                         solve_position(constraints_[island_constraints_[k]]);
-                if (!jointed && step_statistics_.position_corrections == corrections_before)
+                if (!repeat_joints && step_statistics_.position_corrections == corrections_before)
                     break;
             }
             if (buffered) finish_position_bodies();
@@ -313,6 +317,7 @@
         }
         // Build contacts, islands and obstacle index once for the frame.
         build_constraints(window, true);
+        apply_warm_start();
         build_solver_islands();
         auto obstacle_start = detail_clock();
         sync_obstacles();
@@ -337,15 +342,14 @@
                     p->torque = 0;
                 }
             }
-            // Substep 0 already had contact warm-start applied by
-            // `build_constraints(window, true)`; subsequent substeps re-apply
+            // Substep 0 already had its warm start. Later substeps re-apply
             // the single-substep converged impulses so `hot` stays at 1*window
             // rather than accumulating `substeps * window`.
             for (auto &joint : joints_)
                 joint->warm_start();
             if (s > 0)
                 apply_warm_start();
-            solve_velocities(window, true);
+            solve_velocities(window, VelocityPass::Substep);
             if (!config_.interleave_joints)
                 solve_joint_velocities(window);
             // Contact and joint impulses can start a body moving. Decide after
@@ -391,10 +395,10 @@
                 contacts_stale_ = true;
                 build_constraints(window, false, true);
                 build_solver_islands();
-                solve_velocities(window, false, true);
+                solve_velocities(window, VelocityPass::PostIntegration);
             }
             if (config_.contact_hertz > 0) {
-                solve_velocities(window, false, false, relax_iterations);
+                solve_velocities(window, VelocityPass::Relaxation, relax_iterations);
                 if (!config_.interleave_joints)
                     solve_joint_velocities(window, relax_iterations);
             } else {

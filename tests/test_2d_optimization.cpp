@@ -7,7 +7,53 @@ static void require(bool condition, const char *message) {
     if (!condition)
         throw std::runtime_error(message);
 }
+// The scalar sweep remains an independent reference for single-point
+// contacts. Include speculative separation, friction and reversed motion.
+static void compare_circle_sweeps() {
+    World::Config cfg;
+    World buffered(cfg);
+    cfg.buffered_velocities = false;
+    World scalar(cfg);
+    auto populate = [](World &w) {
+        w.create_body().static_body().at(0, -.5f).box(12, .5f).build();
+        std::vector<Body *> bodies;
+        for (int i = 0; i < 30; ++i) {
+            const int row = i / 6;
+            auto &body = w.create_body().at((i % 6 - 2.5f) * .84f + (row % 2) * .14f, .42f + .83f * row)
+                             .circle(.4f).mass(1.f + i % 3).friction(.6f).restitution(.1f).build();
+            body.fixed_rotation = i % 7 == 0;
+            bodies.push_back(&body);
+        }
+        return bodies;
+    };
+    const auto a = populate(buffered), b = populate(scalar);
+    std::size_t warm = 0;
+    for (int f = 0; f < 150; ++f) {
+        if (f == 35 || f == 60) {
+            const Vec2 kick{f == 35 ? 3.f : -3.f, 1.f};
+            a[14]->velocity = b[14]->velocity = kick;
+            a[14]->wake();
+            b[14]->wake();
+        }
+        buffered.step();
+        scalar.step();
+        warm += buffered.step_statistics().warm_started_points;
+        require(buffered.step_statistics().warm_started_points == scalar.step_statistics().warm_started_points,
+                "contact warm start changed");
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            const auto &x = *a[i], &y = *b[i];
+            require((x.transform.position - y.transform.position).length() < 1e-5f &&
+                    std::abs(x.transform.angle - y.transform.angle) < 1e-5f &&
+                    (x.velocity - y.velocity).length() < 1e-5f &&
+                    std::abs(x.angular_velocity - y.angular_velocity) < 1e-5f &&
+                    x.sleeping == y.sleeping, "dynamic point sweep diverged from scalar solver");
+        }
+    }
+    require(warm > 0, "circle scene did not exercise warm starting");
+}
+
 int main() try {
+    compare_circle_sweeps();
     // Stack storage and the unbounded fallback must preserve the public vertex
     // conversion, including empty/degenerate polygons and capsule fallback.
     {

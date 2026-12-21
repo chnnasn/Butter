@@ -73,7 +73,8 @@ class World {
         std::size_t simd_packets{};
         std::size_t color_waves{};
         std::size_t translated_manifolds{};
-        std::size_t velocity_constraint_visits_saved{}; // Contact visits skipped after convergence.
+        std::size_t velocity_constraint_visits_saved{}; // Visits avoided by convergence or a direct solve.
+        std::size_t direct_stack_solves{}, direct_chain_solves{};
         // Per velocity pass, before iteration. Four scheduled contacts per packet.
         std::size_t color_builds{}, color_edges_reused{}, colored_contact_visits{}, mixed_packets{};
         std::size_t toi_refresh_windows{}, detection_passes{};
@@ -271,6 +272,11 @@ class World {
         // Automatically active when `adaptive.enabled == true`; off by default so
         // callers who do not use rendering interpolation pay zero per-step copy cost.
         bool render_interpolation{false};
+
+        // Direct normal and moment balance for rigid, axis-aligned support chains.
+        bool direct_stack_solver{true};
+        // Block elimination for ordered, contact-free open hinge chains in a single window.
+        bool direct_chain_solver{true};
 
         // Recommended configuration presets (hides 20+ low-level research knobs).
         // 1. Balanced real-time 2D game preset (Box2D 2.4.1 semantics & speed).
@@ -867,6 +873,7 @@ class World {
 #include "butter/physics2d/detail/world_step.h"
 #include "butter/physics2d/detail/world_contacts.h"
 #include "butter/physics2d/detail/world_solver.h"
+#include "butter/physics2d/detail/world_direct.h"
 #include "butter/physics2d/detail/world_broadphase.h"
 #include "butter/physics2d/detail/world_adaptive.h"
 #include "butter/physics2d/detail/support_load.h"

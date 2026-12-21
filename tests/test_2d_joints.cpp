@@ -126,6 +126,57 @@ static void chain() {
               "chain link order broke");
 }
 
+// Compare the coupled solve to a converged iterative reference. Off-axis
+// anchors exercise the nonsymmetric coupling between neighbouring blocks.
+static void bent_chain() {
+    auto run = [](bool direct) {
+        auto cfg = config({0, -9.81f});
+        cfg.solver_iterations = direct ? 1 : 512;
+        // Hold the nonlinear position budget fixed while varying the velocity solve.
+        cfg.position_iterations = 8;
+        cfg.direct_chain_solver = direct;
+        World world(cfg);
+        auto &pin = world.create_body().static_body().at(0, 0).circle(.05f).build();
+        auto &a = world.create_body().at(.4f, -.3f).circle(.1f).mass(2).velocity(.4f, .3f).build();
+        auto &b = world.create_body().at(.9f, -.8f).circle(.1f).mass(3).velocity(-.3f, .2f).build();
+        auto &c = world.create_body().at(.6f, -1.3f).circle(.1f).mass(1).velocity(.1f, -.6f).build();
+        auto &first = world.add_hinge_joint_at(pin, a, {0, 0});
+        auto &middle = world.add_hinge_joint_at(a, b, {.8f, -.5f});
+        auto &last = world.add_hinge_joint_at(b, c, {.9f, -1.2f});
+        world.step(kDt);
+        check(world.step_statistics().direct_chain_solves == std::size_t(direct),
+              "unexpected chain solver selection");
+        std::vector<Vec2> result{a.velocity, b.velocity, c.velocity, first.impulse, middle.impulse,
+                                 last.impulse, {a.angular_velocity, b.angular_velocity}, {c.angular_velocity, 0}};
+        for (int i = 0; i < 120; ++i) {
+            world.step(kDt);
+            check(std::max({anchor_gap(first), anchor_gap(middle), anchor_gap(last)}) < .01f,
+                  "swinging chain separated");
+        }
+        if (direct) {
+            middle.motor(1, 20);
+            world.step(kDt);
+            check(!world.step_statistics().direct_chain_solves, "motor skipped iterative constraints");
+        }
+        return result;
+    };
+    const auto reference = run(false), actual = run(true);
+    for (std::size_t i = 0; i < reference.size(); ++i)
+        check((reference[i] - actual[i]).length() < .0001f, "coupled hinge solution mismatch");
+}
+
+static void closed_chain() {
+    World world(config({0, 0}));
+    auto &a = world.create_body().at(0, 0).circle(.1f).build();
+    auto &b = world.create_body().at(1, 0).circle(.1f).build();
+    auto &c = world.create_body().at(0, 1).circle(.1f).build();
+    world.add_hinge_joint_at(a, b, {.5f, 0});
+    world.add_hinge_joint_at(b, c, {.5f, .5f});
+    world.add_hinge_joint_at(c, a, {0, .5f});
+    world.step(kDt);
+    check(!world.step_statistics().direct_chain_solves, "loop treated as an open chain");
+}
+
 // Warm starting and the 2x2 block have to make a heavily loaded hinge rigid.
 // A radial-only joint lets a load like this slide along the tangent.
 static void loaded_hinge() {
@@ -259,6 +310,8 @@ static void distance_regression() {
 int main() try {
     pendulum();
     chain();
+    bent_chain();
+    closed_chain();
     loaded_hinge();
     motor();
     limits();

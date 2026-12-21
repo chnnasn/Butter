@@ -407,23 +407,8 @@
     }
 
     void apply_warm_start_for_islands(const std::vector<std::size_t> &indices) {
-        for (std::size_t idx : indices) {
-            const auto &island = solver_islands_[idx];
-            for (std::size_t k = island.constraint_begin; k < island.constraint_end; ++k) {
-                auto &c = constraints_[island_constraints_[k]];
-                if (!c.a->is_dynamic() && !c.b->is_dynamic()) continue;
-                const Rot rot_a = contact_rotation(*c.a), rot_b = contact_rotation(*c.b);
-                for (int p = 0; p < c.count; ++p) {
-                    auto pt = points_.at(std::size_t(c.point_begin + p));
-                    Vec2 ra = rotate(pt.local_a, rot_a), rb = rotate(pt.local_b, rot_b);
-                    if (pt.normal_impulse > 0)
-                        ++step_statistics_.warm_started_points;
-                    apply(c, ra, rb,
-                          c.normal * pt.normal_impulse +
-                              Vec2{-c.normal.y, c.normal.x} * pt.tangent_impulse);
-                }
-            }
-        }
+        for (std::size_t idx : indices)
+            apply_island_warm_start(solver_islands_[idx]);
     }
 
     void solve_joint_velocities_for_islands(const std::vector<std::size_t> &indices, float dt,
@@ -614,8 +599,7 @@
                 any_dynamic_awake_this_step_ = true;
         }
 
-        // Fix #1: Decouple build_constraints from apply_warm_start so each bucket
-        // applies warm-start at its own window scale without 2.0x clamp loss.
+        // Each bucket applies warm-start at its own window scale.
         build_constraints(fast_window, /*warm=*/false);
         build_solver_islands();
         populate_adaptive_island_bodies();
@@ -654,7 +638,7 @@
         }
 
         // Apply substep-0 warm-start for Fast islands before force integration
-        // (matching advance_lightweight's build_constraints(window, true) order).
+        // (matching the order in advance_lightweight).
         if (!fast_island_indices_.empty())
             apply_warm_start_for_islands(fast_island_indices_);
 

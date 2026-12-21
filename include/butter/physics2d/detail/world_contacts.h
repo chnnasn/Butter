@@ -861,7 +861,7 @@
             p.target = source.target;
             p.feature = source.feature;
         };
-        auto remember = [&](Constraint c, const ConstraintPoint *source, int count) {
+        auto remember = [&](Constraint &c, const ConstraintPoint *source, int count) {
             // Sleeping contacts do not need bounds work. If island
             // propagation wakes them below, -1 uses the full guard.
             c.projection_radius_a =
@@ -1248,7 +1248,7 @@
             packets_.reserve((n + packet_width - 1) / packet_width);
         }
     }
-    void finish_contact_build(Clock::time_point start, double cache_before, float dt, bool warm) {
+    void finish_contact_build(Clock::time_point start, double cache_before, float dt) {
         ccd_supports_dirty_ = true;
         auto wake_start = detail_clock();
         wake_connected();
@@ -1261,8 +1261,6 @@
             if (constraints_[i].a->is_dynamic() || constraints_[i].b->is_dynamic())
                 active_constraints_.push_back(i);
         step_statistics_.active_constraints = active_constraints_.size();
-        if (warm)
-            apply_warm_start();
         step_statistics_.constraints = constraints_.size();
         step_statistics_.detection_ms +=
             milliseconds(start) - wake_ms - (step_statistics_.cache_ms - cache_before);
@@ -1278,13 +1276,6 @@
             ++step_statistics_.unchanged_contact_steps;
             step_statistics_.constraints = constraints_.size();
             step_statistics_.active_constraints = active_constraints_.size();
-            // The manifolds, filter answers and accumulated impulses are all
-            // still right, but the warm start is a *per-step* application: the
-            // solver expects gravity to have been absorbed before it runs, so
-            // the retained impulses have to be pushed into the velocities here
-            // exactly as a rebuild would have.
-            if (warm)
-                apply_warm_start();
             return;
         }
         // A lightweight window may have synchronized several intermediate
@@ -1339,14 +1330,14 @@
             constraints_.resize(persistent_count_);
             if (config_.adaptive.enabled && config_.adaptive.motion_gated_detection)
                 capture_detect_transforms_all();
-            finish_contact_build(start, cache_before, dt, warm);
+            finish_contact_build(start, cache_before, dt);
             return;
         }
         if (!full_refresh && refresh_moved_contacts(dt, warm)) {
             ++step_statistics_.refreshed_contact_steps;
             if (config_.adaptive.enabled && config_.adaptive.motion_gated_detection)
                 capture_detect_transforms_for(moved_bodies_);
-            finish_contact_build(start, cache_before, dt, warm);
+            finish_contact_build(start, cache_before, dt);
             return;
         }
         constraints_.clear();
@@ -1364,28 +1355,30 @@
         points_live_ = points_.size();
         if (config_.adaptive.enabled && config_.adaptive.motion_gated_detection)
             capture_detect_transforms_all();
-        finish_contact_build(start, cache_before, dt, warm);
+        finish_contact_build(start, cache_before, dt);
     }
     // Re-apply the impulses accumulated by the previous solve to the velocities.
     // This is what lets a resting contact absorb gravity before CCD sees it, so
     // the resting fast path has to run it as well: skipping it would leave the
     // solver to rediscover the whole support impulse from scratch.
-    void apply_warm_start() {
-        for (auto i : active_constraints_) {
-            auto &c = constraints_[i];
-            if (!c.a->is_dynamic() && !c.b->is_dynamic())
-                continue;
-            const Rot rot_a = contact_rotation(*c.a), rot_b = contact_rotation(*c.b);
-            for (int k = 0; k < c.count; ++k) {
-                auto p = points_.at(std::size_t(c.point_begin + k));
-                Vec2 ra = rotate(p.local_a, rot_a), rb = rotate(p.local_b, rot_b);
-                if (p.normal_impulse > 0)
-                    ++step_statistics_.warm_started_points;
-                apply(c, ra, rb,
-                      c.normal * p.normal_impulse +
-                          Vec2{-c.normal.y, c.normal.x} * p.tangent_impulse);
-            }
+    void warm_start_contact(std::size_t i) {
+        auto &c = constraints_[i];
+        if (!c.a->is_dynamic() && !c.b->is_dynamic())
+            return;
+        const Rot rot_a = contact_rotation(*c.a), rot_b = contact_rotation(*c.b);
+        for (int k = 0; k < c.count; ++k) {
+            auto p = points_.at(std::size_t(c.point_begin + k));
+            Vec2 ra = rotate(p.local_a, rot_a), rb = rotate(p.local_b, rot_b);
+            if (p.normal_impulse > 0)
+                ++step_statistics_.warm_started_points;
+            apply(c, ra, rb,
+                  c.normal * p.normal_impulse +
+                      Vec2{-c.normal.y, c.normal.x} * p.tangent_impulse);
         }
+    }
+    void apply_warm_start() {
+        for (auto i : active_constraints_)
+            warm_start_contact(i);
     }
     // Sequential-impulse pass over every joint, run once per step before the
     // position integration. Springs settle in a single pass because their

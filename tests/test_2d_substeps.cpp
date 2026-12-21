@@ -66,9 +66,11 @@ struct ColumnResult {
     int asleep{};
 };
 
-static ColumnResult column(int iterations, int substeps, bool keep_awake) {
+static ColumnResult column(int iterations, int substeps, bool keep_awake, bool direct = true) {
     constexpr int layers = 20;
-    World world(config(iterations, substeps));
+    auto cfg = config(iterations, substeps);
+    cfg.direct_stack_solver = direct;
+    World world(cfg);
     add_ground(world);
     std::vector<Body *> boxes;
     for (int i = 0; i < layers; ++i)
@@ -139,8 +141,12 @@ static void mass_ratio_holds_at_default_and_substepped_budgets() {
 }
 
 static void column_stands_at_both_budgets() {
-    const ColumnResult single = column(8, 1, true);
-    const ColumnResult windows = column(8, 2, true);
+    // Compare substep budgets within the same iterative solver. The direct
+    // path already reaches contact height in one window.
+    const ColumnResult single = column(8, 1, true, false);
+    const ColumnResult windows = column(8, 2, true, false);
+    const ColumnResult direct = column(8, 1, true);
+    check(std::abs(direct.top_y - 19.5f) < .001f, "direct column lost contact height");
     const float contact_height = 0.5f + 19.0f;
     std::cout << "column top_y: iter8/sub1=" << single.top_y << " iter8/sub2=" << windows.top_y
               << " (contact height " << contact_height << ")\n";

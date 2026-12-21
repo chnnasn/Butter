@@ -232,7 +232,14 @@ struct Transform {
 struct Rot {
     float c{1}, s{0};
     Rot() = default;
-    inline explicit Rot(float angle) : c(std::cos(angle)), s(std::sin(angle)) {}
+    explicit Rot(float angle) {
+        // Rotations are rebuilt for each contact and joint projection. The
+        // identity is common for stacks, static scenery and fixed rotation.
+        if (angle != 0) {
+            c = std::cos(angle);
+            s = std::sin(angle);
+        }
+    }
     inline Rot(float cosine, float sine) : c(cosine), s(sine) {}
 };
 

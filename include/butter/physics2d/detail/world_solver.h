@@ -201,25 +201,30 @@
         const int iters = iteration_override > 0 ? iteration_override : config_.solver_iterations;
         const float inv_dt = dt > 0.0f ? 1.0f / dt : 0.0f;
         const bool has_non_hinge = prepare_hinge_velocities();
-        if (!has_non_hinge && config_.buffered_velocities) {
-            begin_joint_velocity_buffer();
-            for (const SolverIsland &island : solver_islands_)
-                for (int iteration = 0; iteration < iters; ++iteration)
-                    for (std::size_t k = island.joint_begin; k < island.joint_end; ++k)
-                        solve_hinge_buffered(prepared_hinges_[island_joints_[k]], dt, inv_dt);
-            end_velocity_buffer();
-        } else {
-            for (const SolverIsland &island : solver_islands_)
-                for (int iteration = 0; iteration < iters; ++iteration)
-                    for (std::size_t k = island.joint_begin; k < island.joint_end; ++k) {
-                        const std::size_t ji = island_joints_[k];
-                        auto &joint = *joints_[ji];
-                        if (joint.kind == JointKind::Hinge)
-                            solve_hinge_direct(prepared_hinges_[ji], dt, inv_dt);
-                        else if (joint.spring_stiffness <= 0 || iteration == 0)
-                            joint.solve(dt);
-                    }
+        bool iterative = false;
+        for (auto &island : solver_islands_) {
+            // Keep multiple windows consistent with the adaptive substep solver.
+            island.direct_chain = config_.direct_chain_solver && config_.substeps == 1 &&
+                                  iters > 0 && solve_hinge_chain(island);
+            iterative |= !island.direct_chain && island.joint_begin != island.joint_end;
         }
+        const bool buffered = iterative && !has_non_hinge && config_.buffered_velocities;
+        if (buffered) begin_joint_velocity_buffer();
+        for (const SolverIsland &island : solver_islands_) {
+            if (island.direct_chain || island.joint_begin == island.joint_end) continue;
+            for (int iteration = 0; iteration < iters; ++iteration)
+                for (std::size_t k = island.joint_begin; k < island.joint_end; ++k) {
+                    const std::size_t ji = island_joints_[k];
+                    auto &joint = *joints_[ji];
+                    if (buffered)
+                        solve_hinge_buffered(prepared_hinges_[ji], dt, inv_dt);
+                    else if (joint.kind == JointKind::Hinge)
+                        solve_hinge_direct(prepared_hinges_[ji], dt, inv_dt);
+                    else if (joint.spring_stiffness <= 0 || iteration == 0)
+                        joint.solve(dt);
+                }
+        }
+        if (buffered) end_velocity_buffer();
         step_statistics_.velocity_ms += milliseconds(start);
     }
     // Islands of mutually touching awake bodies. Two islands share no body, so
@@ -230,6 +235,7 @@
         std::size_t constraint_begin{}, constraint_end{};
         std::size_t joint_begin{}, joint_end{};
         std::size_t body_begin{}, body_end{};
+        bool direct_stack{}, direct_chain{};
     };
     // Negative roots store component sizes. The solver and sleep passes use
     // this scratch at different times; neither retains a parent after grouping.
@@ -633,8 +639,15 @@
         }
         return contacts_converged(color_overflow_.data(), color_overflow_.size());
     }
-    void solve_velocities(float dt, bool use_bias = true, bool post_integration = false,
-                          int iteration_override = 0) {
+    void apply_island_warm_start(const SolverIsland &island) {
+        for (auto k = island.constraint_begin; k < island.constraint_end; ++k)
+            warm_start_contact(island_constraints_[k]);
+    }
+
+    enum class VelocityPass { Initial, Substep, PostIntegration, Relaxation };
+    void solve_velocities(float dt, VelocityPass pass, int iteration_override = 0) {
+        const bool use_bias = pass == VelocityPass::Initial || pass == VelocityPass::Substep;
+        const bool post_integration = pass == VelocityPass::PostIntegration;
         auto start = detail_clock();
         const int iters = iteration_override > 0 ? iteration_override : config_.solver_iterations;
         soft_bias_ = use_bias && config_.contact_hertz > 0;
@@ -683,6 +696,12 @@
             }
         }
         build_velocity_geometry(dt);
+        const auto direct = pass == VelocityPass::Initial ? prepare_rigid_stacks(iters) : 0;
+        if (direct && direct == active_constraints_.size() && (!config_.interleave_joints || joints_.empty())) {
+            step_statistics_.contact_visits += direct;
+            step_statistics_.velocity_ms += milliseconds(start);
+            return;
+        }
         if (config_.interleave_joints && !joints_.empty())
             prepare_hinge_velocities();
         const float inv_dt = dt > 0.0f ? 1.0f / dt : 0.0f;
@@ -711,12 +730,19 @@
             return false;
         };
         auto solve_island = [&](std::size_t index) {
-            if (!island_active_in_pass(index))
+            if ((direct && solver_islands_[index].direct_stack) || !island_active_in_pass(index))
                 return;
             const auto &island = solver_islands_[index];
             for (int iteration = 0; iteration < iters; ++iteration) {
-                for (std::size_t k = island.constraint_begin; k < island.constraint_end; ++k)
-                    solve_velocity(order[k]);
+                for (std::size_t k = island.constraint_begin; k < island.constraint_end; ++k) {
+                    const auto ci = order[k];
+                    const auto &g = velocity_geometry_[ci];
+                    if (velocity_buffer_active_ && !soft_bias_ && g.count == 1 &&
+                        g.inv_mass_a > 0 && g.inv_mass_b > 0)
+                        solve_dynamic_point(g);
+                    else
+                        solve_velocity(ci);
+                }
                 if (check_residual(iteration) && island.joint_begin == island.joint_end &&
                     contacts_converged(order.data() + island.constraint_begin,
                                        island.constraint_end - island.constraint_begin)) {
@@ -858,7 +884,7 @@
             for (auto v : saved_island_visits_) s += v;
             return s;
         }();
-        const std::size_t planned_visits = order.size() * std::size_t(iters);
+        const std::size_t planned_visits = (order.size() - direct) * std::size_t(iters) + direct;
         step_statistics_.contact_visits +=
             planned_visits > total_saved_this_pass ? planned_visits - total_saved_this_pass : 0;
         step_statistics_.iteration_count += std::size_t(iters);
@@ -974,7 +1000,7 @@
         step_statistics_.velocity_ms += milliseconds(start);
         (void)post_integration;
     }
-    void build_velocity_geometry_for(std::size_t index, float dt, float gamma) {
+    void build_velocity_geometry_for(std::size_t index, float dt, float gamma, bool adaptive_subset) {
         auto &c = constraints_[index];
         auto &g = velocity_geometry_[index];
         float ma = inv_mass(*c.a), mb = inv_mass(*c.b), ia = inv_inertia(*c.a),
@@ -994,15 +1020,17 @@
         g.point_begin = c.point_begin;
         g.count = c.count;
         const Rot rot_a = contact_rotation(*c.a), rot_b = contact_rotation(*c.b);
+        const bool needs_bias = soft_bias_ || config_.lightweight_substeps ||
+                                config_.single_detect || adaptive_subset;
+        const Vec2 center_a = needs_bias ? c.a->center_of_mass(rot_a) : Vec2{};
+        const Vec2 center_b = needs_bias ? c.b->center_of_mass(rot_b) : Vec2{};
         for (int k = 0; k < c.count; ++k) {
             const auto point = points_.at(std::size_t(c.point_begin + k));
             g.ra[k] = rotate(point.local_a, rot_a);
             g.rb[k] = rotate(point.local_b, rot_b);
             g.bias[k] = 0;
-            if (soft_bias_ || config_.lightweight_substeps || config_.single_detect ||
-                config_.adaptive.enabled) {
-                const float separation = (c.b->center_of_mass(rot_b) + g.rb[k] -
-                                          c.a->center_of_mass(rot_a) - g.ra[k]).dot(c.normal);
+            if (needs_bias) {
+                const float separation = (center_b + g.rb[k] - center_a - g.ra[k]).dot(c.normal);
                 if (separation > 0) {
                     g.bias[k] = separation / dt;
                 } else if (soft_bias_) {
@@ -1040,7 +1068,7 @@
         for (std::size_t idx : island_indices) {
             const auto &island = solver_islands_[idx];
             for (std::size_t k = island.constraint_begin; k < island.constraint_end; ++k)
-                build_velocity_geometry_for(island_constraints_[k], dt, gamma);
+                build_velocity_geometry_for(island_constraints_[k], dt, gamma, config_.adaptive.enabled);
         }
     }
     void build_velocity_geometry(float dt) {
@@ -1067,64 +1095,42 @@
             return;
         }
         velocity_geometry_.resize(constraints_.size());
-        for (auto index : active_constraints_) {
-            auto &c = constraints_[index];
-            auto &g = velocity_geometry_[index];
-            float ma = inv_mass(*c.a), mb = inv_mass(*c.b), ia = inv_inertia(*c.a),
-                  ib = inv_inertia(*c.b);
-            g.movable = ma + mb > 0;
-            g.tangent = {-c.normal.y, c.normal.x};
-            g.normal = c.normal;
-            g.a = c.a;
-            g.b = c.b;
-            g.slot_a = c.a->slot;
-            g.slot_b = c.b->slot;
-            g.inv_mass_a = ma;
-            g.inv_inertia_a = ia;
-            g.inv_mass_b = mb;
-            g.inv_inertia_b = ib;
-            g.friction = c.friction;
-            g.point_begin = c.point_begin;
-            g.count = c.count;
-            const Rot rot_a = contact_rotation(*c.a), rot_b = contact_rotation(*c.b);
-            for (int k = 0; k < c.count; ++k) {
-                const auto point = points_.at(std::size_t(c.point_begin + k));
-                g.ra[k] = rotate(point.local_a, rot_a);
-                g.rb[k] = rotate(point.local_b, rot_b);
-                g.bias[k] = 0;
-                if (soft_bias_ || config_.lightweight_substeps || config_.single_detect) {
-                    const float separation = (c.b->center_of_mass(rot_b) + g.rb[k] -
-                                              c.a->center_of_mass(rot_a) - g.ra[k]).dot(c.normal);
-                    if (separation > 0) {
-                        g.bias[k] = separation / dt;
-                    } else if (soft_bias_) {
-                        const auto &soft = (ma == 0 || mb == 0) ? static_softness_ : softness_;
-                        g.bias[k] = std::max(-config_.max_position_correction / dt,
-                                             soft.bias_rate * std::min(0.0f, separation + .001f));
-                    }
-                }
-                float na = g.ra[k].cross(c.normal), nb = g.rb[k].cross(c.normal),
-                      sa = g.ra[k].cross(g.tangent), sb = g.rb[k].cross(g.tangent);
-                g.normal_mass[k] = ma + mb + ia * na * na + ib * nb * nb + gamma;
-                const float tangent_mass = ma + mb + ia * sa * sa + ib * sb * sb + gamma;
-                // The denominators are strictly positive whenever the
-                // constraint is movable (they are a sum of inverse masses and
-                // non-negative terms); zero only where `movable` already
-                // stops the sweep, and 1/0 must not be written either way.
-                g.normal_inv[k] = g.normal_mass[k] > 0 ? 1.0f / g.normal_mass[k] : 0.0f;
-                g.tangent_inv[k] = tangent_mass > 0 ? 1.0f / tangent_mass : 0.0f;
-            }
-            if (c.count == 2) {
-                float a0 = g.ra[0].cross(c.normal), a1 = g.ra[1].cross(c.normal),
-                      b0 = g.rb[0].cross(c.normal), b1 = g.rb[1].cross(c.normal);
-                g.k01 = ma + mb + ia * a0 * a1 + ib * b0 * b1;
-                g.determinant = g.normal_mass[0] * g.normal_mass[1] - g.k01 * g.k01;
-                // The sweep only uses the reciprocal behind the same gate it
-                // used to divide behind: `det > 1e-8f`.
-                g.inv_determinant = g.determinant > 1e-8f ? 1.0f / g.determinant : 0.0f;
-            }
-        }
+        for (auto index : active_constraints_)
+            build_velocity_geometry_for(index, dt, gamma, false);
     }
+    // A single rigid contact between writable endpoints needs neither the
+    // two-point block nor the soft-constraint terms. Keep the order of the
+    // normal and friction updates identical to the general buffered solver.
+    void solve_dynamic_point(const VelocityGeometry &g) {
+        auto &a = solver_bodies_[g.slot_a];
+        auto &b = solver_bodies_[g.slot_b];
+        auto &p = points_.hot[g.point_begin];
+        const Vec2 ra = g.ra[0], rb = g.rb[0];
+        auto relative = [&] {
+            return (b.velocity + Vec2{-b.angular_velocity * rb.y, b.angular_velocity * rb.x}) -
+                   (a.velocity + Vec2{-a.angular_velocity * ra.y, a.angular_velocity * ra.x});
+        };
+        auto push = [&](Vec2 impulse) {
+            a.velocity -= impulse * g.inv_mass_a;
+            a.angular_velocity -= ra.cross(impulse) * g.inv_inertia_a;
+            b.velocity += impulse * g.inv_mass_b;
+            b.angular_velocity += rb.cross(impulse) * g.inv_inertia_b;
+        };
+        const float old_normal = p.normal_impulse;
+        const float delta = (p.target - relative().dot(g.normal) - g.bias[0]) * g.normal_inv[0];
+        p.normal_impulse = std::max(0.0f, old_normal + delta);
+        // A separating speculative point with no cached impulse cannot exert
+        // friction. Never skip unwinding a previous normal or tangent impulse.
+        if (p.normal_impulse == 0 && old_normal == 0 && p.tangent_impulse == 0)
+            return;
+        push(g.normal * (p.normal_impulse - old_normal));
+        const float old_tangent = p.tangent_impulse;
+        const float limit = g.friction * p.normal_impulse;
+        p.tangent_impulse = std::clamp(old_tangent - relative().dot(g.tangent) * g.tangent_inv[0],
+                                       -limit, limit);
+        push(g.tangent * (p.tangent_impulse - old_tangent));
+    }
+
     // One constraint, one solver iteration. `index` addresses `constraints_`
     // and the cached velocity geometry directly, so the island lists stay
     // plain integer arrays. The sweep itself reads only the geometry cache:
@@ -1711,8 +1717,9 @@
         const Body *ignore{};
         void correct(Vec2 delta, float turn, const Body *obstacle) {
             center += delta;
-            if (turn != 0) {
-                angle += turn;
+            const float next_angle = angle + turn;
+            if (next_angle != angle) {
+                angle = next_angle;
                 rotation = Rot(angle);
             }
             if (!corrected) ignore = obstacle;
@@ -1807,7 +1814,7 @@
         const auto reference = (Buffered || config_.substeps <= 1 || config_.lightweight_substeps || config_.single_detect)
                                    ? c.manifold.reference : ReferenceFace::None;
         for (int k = 0; k < c.count; ++k) {
-            const auto p = points_.at(std::size_t(c.point_begin + k));
+            const auto point_index = std::size_t(c.point_begin + k);
             Vec2 normal = c.normal;
             if (reference == ReferenceFace::A &&
                 (Buffered ? a->angle : c.a->transform.angle) != c.detected_a.angle)
@@ -1817,7 +1824,7 @@
                 normal = rotate(c.local_normal, rot_b);
             // Lever arms are measured from the centroids, so the world contact
             // points have to be reconstructed from them.
-            Vec2 ra = rotate(p.local_a, rot_a), rb = rotate(p.local_b, rot_b);
+            Vec2 ra = rotate(points_.local_a[point_index], rot_a), rb = rotate(points_.local_b[point_index], rot_b);
             float separation = (center_b + rb - center_a - ra).dot(normal);
             float correction =
                 std::clamp(-separation - position_slop, 0.0f, config_.max_position_correction);
@@ -1839,8 +1846,8 @@
             // A singular block or a corner that would have to pull retains
             // the unilateral point solve and refreshes the second lever arm.
             if (k == 0 && c.count == 2) {
-                const auto other = points_.at(std::size_t(c.point_begin + 1));
-                const Vec2 ra1 = rotate(other.local_a, rot_a), rb1 = rotate(other.local_b, rot_b);
+                const Vec2 ra1 = rotate(points_.local_a[point_index + 1], rot_a);
+                const Vec2 rb1 = rotate(points_.local_b[point_index + 1], rot_b);
                 const float separation1 = (center_b + rb1 - center_a - ra1).dot(normal);
                 const float correction1 =
                     std::clamp(-separation1 - position_slop, 0.0f, config_.max_position_correction);
