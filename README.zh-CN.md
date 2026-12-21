@@ -344,6 +344,13 @@ Windows 下若 `E:/Github/glfw` 存在，CMake 会自动检测；否则显式传
 - 软体 FEM
 - 可视化调试器与编辑器
 
+## 文档与 V1.0 模块导航
+
+- [快速入门](docs/quickstart/README.md) · [架构总览](docs/architecture/README.md) · [Butter 2D 指南](docs/physics2d/README.md) · [Butter 3D 指南](docs/physics3d/README.md)
+- [角色控制器](docs/character/README.md) · [碰撞过滤与材质](docs/collision/README.md) · [约束与可破坏关节](docs/constraints/README.md) · [空间查询](docs/queries/README.md)
+- [性能与内存](docs/performance/README.md) · [多线程流水线](docs/multithreading/README.md) · [快照与确定性](docs/determinism/README.md) · [高级物理扩展（浮力/绳索/布娃娃/车辆）](docs/extensions/README.md)
+- [引擎集成（C++/C ABI/C#/TomCat）](docs/integration/README.md) · [迁移指南（Box2D/Jolt/Unity）](docs/migration/README.md) · [示例说明](examples/README.zh-CN.md)
+
 ## 许可证
 
 本项目使用 [MIT License](LICENSE)。

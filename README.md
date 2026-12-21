@@ -394,6 +394,13 @@ dependency and is never vendored into Butter.
 - Soft-body FEM
 - Visual debugger and editor
 
+## Documentation & V1.0 Modules
+
+- [Quickstart](docs/quickstart/README.md) · [Architecture](docs/architecture/README.md) · [2D Physics](docs/physics2d/README.md) · [3D Physics](docs/physics3d/README.md)
+- [Character Controllers](docs/character/README.md) · [Collision & Materials](docs/collision/README.md) · [Constraints & Breakable Joints](docs/constraints/README.md) · [Spatial Queries](docs/queries/README.md)
+- [Performance & Memory](docs/performance/README.md) · [Multithreading](docs/multithreading/README.md) · [Snapshots & Determinism](docs/determinism/README.md) · [Extensions (Buoyancy/Rope/Ragdoll/Vehicle)](docs/extensions/README.md)
+- [Engine Integration (C++/C ABI/C#/TomCat)](docs/integration/README.md) · [Migration Guides (Box2D/Jolt/Unity)](docs/migration/README.md) · [Examples](examples/README.md)
+
 ## License
 
 This project is licensed under the [MIT License](LICENSE).

@@ -11,6 +11,17 @@
 | `chain` | 3D 关节链 | 无 |
 | `playground` | 3D 控制台示例 | 无 |
 | `physics2d_playground` | 控制台 2D 箱体模拟 | 无 |
+| `platformer_2d` | 2D 平台角色控制器、瓦片合并与单向平台 | 无 |
+| `character_demo_3d` | 3D 角色控制器（台阶、斜坡、推箱） | 无 |
+| `bullet_stress` | 2D/3D 高速 CCD 薄墙防穿透测试 | 无 |
+| `joint_gallery` | 2D/3D 关节与可破坏关节展示 | 无 |
+| `terrain_demo` | 3D 高度场地形碰撞 | 无 |
+| `vehicle_demo` | 3D 四轮 RaycastVehicle3D 与变速箱 | 无 |
+| `ragdoll_demo` | 3D 11 骨骼布娃娃与受击冲量 | 无 |
+| `rope_bridge` | 3D XPBD 绳索桥梁与动态挂点 | 无 |
+| `water_demo` | 3D 浮力水域与水流阻力 | 无 |
+| `rollback_demo` | 确定性快照与 RollbackBuffer 回滚 | 无 |
+| `performance_lab` | 多线程物理岛 + Profiler + DebugDraw | 无 |
 | `exploding_crates` | 交互式 3D 爆炸与破碎 | GLFW 和 OpenGL |
 
 ```bash

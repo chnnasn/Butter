@@ -11,6 +11,17 @@ Run these commands from the repository root. The 2D examples use `butter::physic
 | `chain` | 3D joint chain | None |
 | `playground` | 3D console example | None |
 | `physics2d_playground` | Console 2D box simulation | None |
+| `platformer_2d` | 2D character controller, tilemap merger, one-way platform | None |
+| `character_demo_3d` | 3D character controller (steps, slopes, pushing) | None |
+| `bullet_stress` | 2D & 3D high-speed CCD bullets vs thin walls | None |
+| `joint_gallery` | 2D & 3D joints including breakable distance joint | None |
+| `terrain_demo` | 3D heightfield terrain collision | None |
+| `vehicle_demo` | 3D 4-wheel RaycastVehicle3D with gearbox | None |
+| `ragdoll_demo` | 3D 11-bone humanoid ragdoll with limits & hit impulse | None |
+| `rope_bridge` | 3D XPBD rope bridge with dynamic body attachment | None |
+| `water_demo` | 3D BuoyancyVolume3D with flow and drag | None |
+| `rollback_demo` | Deterministic RollbackBuffer rewind & resimulation | None |
+| `performance_lab` | Multithreaded islands + PhysicsProfiler + DebugDraw | None |
 | `exploding_crates` | Interactive 3D explosion and fracture | GLFW and OpenGL |
 
 ```bash
@@ -153,6 +164,7 @@ Visual Studio / Windows commands:
 .\build\benchmarks\Release\bench_2d.exe 1000 circles
 .\build\benchmarks\Release\bench_2d.exe 1000 boxes
 .\build\benchmarks\Release\bench_2d.exe 1000 boxes awake
+.\build\benchmarks\Release\bench_suite_80.exe --mode natural
 ```
 
 For single-configuration builds, omit `Release/` and `.exe`. The stack executable
@@ -160,6 +172,6 @@ takes body count, `circles`/`boxes`, then total steps (including the first 60 wa
 steps). The 3,600-step runs observe 60 seconds, checking floor geometry, time and
 CCD failures. Thin-wall tests also cover rotation, compound offsets and polygons with 4, 16, 17 and 64 vertices.
 
-`bench_2d` reports active and sleeping costs, active-body steps and allocations. Its `awake` option wakes all bodies each step to isolate the effect of sleeping.
+`bench_2d` reports active and sleeping costs, active-body steps and allocations. Its `awake` option wakes all bodies each step to isolate the effect of sleeping. `bench_suite_80` runs all 80 2D & 3D benchmark scenarios across `natural`, `awake`, and `quality` modes.
 
 Back to the main README: [../README.md](../README.md).

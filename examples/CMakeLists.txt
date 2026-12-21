@@ -1,9 +1,13 @@
-foreach(example_name hello_butter falling_boxes chain playground)
+foreach(example_name hello_butter falling_boxes chain playground character_demo_3d terrain_demo vehicle_demo ragdoll_demo water_demo)
     add_executable(${example_name} ${example_name}.cpp)
     target_link_libraries(${example_name} PRIVATE butter::physics3d)
 endforeach()
-add_executable(physics2d_playground physics2d_playground.cpp)
-target_link_libraries(physics2d_playground PRIVATE butter)
+
+find_package(Threads REQUIRED)
+foreach(example_name physics2d_playground platformer_2d bullet_stress joint_gallery rope_bridge rollback_demo performance_lab)
+    add_executable(${example_name} ${example_name}.cpp)
+    target_link_libraries(${example_name} PRIVATE butter Threads::Threads)
+endforeach()
 
 # Optional GLFW example. GLFW is treated as an external dependency and is never
 # vendored into Butter. Point BUTTER_GLFW_DIR at a GLFW source tree (for example
