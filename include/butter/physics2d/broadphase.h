@@ -80,20 +80,28 @@ class DynamicTree {
         --count_;
     }
 
-    // Refresh a proxy. The fat box is only rebuilt when the padded tight box
-    // escapes it, which is what makes resting bodies free. The padding keeps a
-    // full step of slack beyond the containment envelope, so a steadily moving
-    // body is re-filed every other step (as in Box2D) and a resting body never.
-    // Invariant: `box` always contains `tight` inflated by `margin`, so
-    // a query can filter leaves with the same predicate the caller uses.
+    // Keep the margin used by pair filtering on every side. Predict motion
+    // along each axis separately so a fast horizontal move does not expand
+    // the candidate set vertically. Bound predictions by the proxy size to
+    // avoid leaving a teleport-sized box in the tree.
     bool move_proxy(std::uint32_t id, const AABB &tight, Vec2 displacement, float margin) {
         Node &node = nodes_[id];
         node.tight = tight;
-        if (contains(node.box, fatten(tight, margin)))
+        const AABB padded = fatten(tight, margin);
+        if (contains(node.box, padded))
             return false;
         remove_leaf(id);
-        const float padding = margin + 2.0f * std::max(std::abs(displacement.x), std::abs(displacement.y));
-        node.box = fatten(tight, padding);
+        node.box = padded;
+        // Stagger the prediction horizon across leaves so a group moving
+        // at the same speed does not reinsert all its proxies in one frame.
+        const float horizon = 16.0f + float((id >> 1) & 15u);
+        for (int axis = 0; axis < 2; ++axis) {
+            const float extent = (padded.max[axis] - padded.min[axis]) * .5f;
+            const float ahead = std::clamp(horizon * displacement[axis], -extent, extent);
+            const float past = std::clamp(-displacement[axis], -extent, extent);
+            node.box.min[axis] += std::min(ahead, past);
+            node.box.max[axis] += std::max(ahead, past);
+        }
         insert_leaf(id);
         return true;
     }
@@ -189,79 +197,65 @@ class DynamicTree {
         const bool parallel_y = std::abs(direction.y) < 1.0e-8f;
         const float inv_x = parallel_x ? 0.0f : 1.0f / direction.x;
         const float inv_y = parallel_y ? 0.0f : 1.0f / direction.y;
-        const float inf = std::numeric_limits<float>::max();
-        auto ray_box_fast = [&](const AABB &box, float limit) -> float {
-            float lower = 0.0f, upper = limit;
+        // A miss must be distinct from the public default (max float).
+        auto entry_distance = [&](const AABB &box) {
+            float lower = 0, upper = max_distance;
             if (parallel_x) {
-                if (origin.x < box.min.x || origin.x > box.max.x)
-                    return inf;
+                if (origin.x < box.min.x || origin.x > box.max.x) return -1.0f;
             } else {
-                float t1 = (box.min.x - origin.x) * inv_x;
-                float t2 = (box.max.x - origin.x) * inv_x;
-                if (t1 > t2)
-                    std::swap(t1, t2);
-                lower = std::max(lower, t1);
-                upper = std::min(upper, t2);
-                if (lower > upper)
-                    return inf;
+                const float min_x = (box.min.x - origin.x) * inv_x;
+                const float max_x = (box.max.x - origin.x) * inv_x;
+                lower = std::max(lower, std::min(min_x, max_x));
+                upper = std::min(upper, std::max(min_x, max_x));
             }
             if (parallel_y) {
-                if (origin.y < box.min.y || origin.y > box.max.y)
-                    return inf;
+                if (origin.y < box.min.y || origin.y > box.max.y) return -1.0f;
             } else {
-                float t1 = (box.min.y - origin.y) * inv_y;
-                float t2 = (box.max.y - origin.y) * inv_y;
-                if (t1 > t2)
-                    std::swap(t1, t2);
-                lower = std::max(lower, t1);
-                upper = std::min(upper, t2);
-                if (lower > upper)
-                    return inf;
+                const float min_y = (box.min.y - origin.y) * inv_y;
+                const float max_y = (box.max.y - origin.y) * inv_y;
+                lower = std::max(lower, std::min(min_y, max_y));
+                upper = std::min(upper, std::max(min_y, max_y));
             }
-            return lower;
+            return lower <= upper ? lower : -1.0f;
         };
-        const float root_d = ray_box_fast(nodes_[root_].box, max_distance);
-        if (root_d > max_distance)
-            return;
-        auto &stack = ray_stack_;
-        stack.clear();
-        stack.push_back({root_, root_d});
-        while (!stack.empty()) {
-            const RayStackEntry entry = stack.back();
-            stack.pop_back();
-            if (entry.distance > max_distance)
-                continue;
+        RayStackEntry entry{root_, entry_distance(nodes_[root_].box)};
+        if (entry.distance < 0) return;
+
+        // Descend directly to the near child. At most one deferred sibling
+        // per level is needed. Local storage also permits nested ray filters.
+        std::array<RayStackEntry, 64> local;
+        std::vector<RayStackEntry> overflow;
+        const auto depth = static_cast<std::size_t>(height());
+        if (depth > local.size()) overflow.resize(depth);
+        auto *stack = overflow.empty() ? local.data() : overflow.data();
+        std::size_t pending = 0;
+        for (;;) {
             const Node &node = nodes_[entry.node];
             if (node.leaf()) {
                 const float limit = visit(node.payload, entry.distance);
-                if (limit < 0.0f)
-                    return;
+                if (limit < 0) return;
                 max_distance = std::min(max_distance, limit);
-                continue;
-            }
-            const std::uint32_t child1 = node.child1, child2 = node.child2;
-            const float d1 = ray_box_fast(nodes_[child1].box, max_distance);
-            const float d2 = ray_box_fast(nodes_[child2].box, max_distance);
-            const bool hit1 = d1 <= max_distance;
-            const bool hit2 = d2 <= max_distance;
-            // Push the farther child first so the nearer one is popped first.
-            if (hit1 && hit2) {
-                if (d1 > d2) {
-                    stack.push_back({child1, d1});
-                    stack.push_back({child2, d2});
-                } else {
-                    stack.push_back({child2, d2});
-                    stack.push_back({child1, d1});
+            } else {
+                const float d1 = entry_distance(nodes_[node.child1].box);
+                const float d2 = entry_distance(nodes_[node.child2].box);
+                if (d1 >= 0 && (d2 < 0 || d1 <= d2)) {
+                    if (d2 >= 0) stack[pending++] = {node.child2, d2};
+                    entry = {node.child1, d1};
+                    continue;
                 }
-            } else if (hit1) {
-                stack.push_back({child1, d1});
-            } else if (hit2) {
-                stack.push_back({child2, d2});
+                if (d2 >= 0) {
+                    if (d1 >= 0) stack[pending++] = {node.child1, d1};
+                    entry = {node.child2, d2};
+                    continue;
+                }
             }
+            do {
+                if (!pending) return;
+                entry = stack[--pending];
+            } while (entry.distance > max_distance);
         }
     }
 
-    // Entry distance of a ray into a box, or +inf when it misses.
     static float ray_box(Vec2 origin, Vec2 direction, const AABB &box) {
         float lower = 0, upper = std::numeric_limits<float>::max();
         for (int axis = 0; axis < 2; ++axis) {
@@ -498,7 +492,6 @@ class DynamicTree {
     std::size_t count_{};
     // Query scratch. Kept on the tree so repeated queries do not allocate.
     mutable std::vector<std::uint32_t> query_stack_;
-    mutable std::vector<RayStackEntry> ray_stack_;
 };
 
 } // namespace butter::physics2d

@@ -251,10 +251,7 @@
     mutable std::vector<std::vector<std::size_t>> fat_neighbors_;
     mutable std::vector<std::size_t> edited_bodies_, fresh_neighbors_, pair_removed_,
         pair_added_;
-    // Parallel to `edited_bodies_`: whether that body's proxies have to be
-    // re-filed, whether its partner list has to be re-derived, and whether its
-    // type changed (which requires refreshing fat-box partners).
-    mutable std::vector<char> edited_relist_, edited_refile_, edited_type_changed_;
+    // Mark partners already found during the current fat-box query.
     mutable std::vector<std::uint32_t> pair_stamp_;
     mutable std::size_t pair_stamp_value_{0};
     // Same idea for "is this body in the list I am currently rebuilding".
@@ -340,6 +337,7 @@
         bool relist() const { return moved || geometry || type_changed; }
         bool any() const { return refile() || type_changed || activity; }
     };
+    mutable std::vector<EditFlags> edit_flags_; // Parallel to edited_bodies_.
     EditFlags classify_edit(std::size_t index) const {
         EditFlags flags;
         const Body &body = *bodies_[index];
@@ -353,7 +351,9 @@
             return flags;
         }
         if (body.use_default_shape) {
-            flags.geometry = snapshot.size() != 1 || snapshot.front().hash != body_hash(body);
+            // The default shape hash is contiguous across bodies. Avoid
+            // chasing each synthetic fixture during every query and step.
+            flags.geometry = sync_hash_[index] != body_hash(body);
             if (flags.geometry)
                 invalidate_shape_index(body.shape);
             return flags;
@@ -397,7 +397,7 @@
             if (snapshot.empty())
                 snapshot.emplace_back();
             snapshot.resize(1);
-            snapshot[0] = state_of(body, body_hash(body));
+            snapshot[0] = state_of(body, sync_hash_[index]);
             return;
         }
         snapshot.resize(body.fixtures.size());
@@ -458,7 +458,7 @@
     // Re-file the proxies of one edited body. `move_proxy` keeps the fat box
     // when the tight box still fits inside it, so a slowly moving body is not
     // re-inserted every step. Returns true when at least one proxy was.
-    bool refresh_body_proxies(std::size_t index, float margin) const {
+    bool refresh_body_proxies(std::size_t index, float margin, bool geometry_changed) const {
         bool refiled = false;
         for (std::uint32_t p = body_first_proxy_[index]; p != kNoFixture; p = proxies_[p].next) {
             Proxy &proxy = proxies_[p];
@@ -471,7 +471,12 @@
             proxy.tight = tight;
             refiled |= tree_.move_proxy(proxy.node, tight, displacement, margin);
         }
-        snapshot_body(index);
+        // classify_edit already checked the outline and local fixture offsets.
+        // A pose change alone leaves that geometry snapshot valid.
+        if (geometry_changed)
+            snapshot_body(index);
+        else
+            sync_transform_[index] = bodies_[index]->transform;
         body_bounds_[index] = union_bounds(index, margin);
         body_radius_[index] = compute_body_radius(index);
         return refiled;
@@ -650,9 +655,7 @@
             rebuild_broadphase(margin);
             // Everything was re-filed, so no body can be reported as unchanged.
             edited_bodies_.clear();
-            edited_relist_.clear();
-            edited_refile_.clear();
-            edited_type_changed_.clear();
+            edit_flags_.clear();
             // Body slots may have moved as well, so every cached per-body view
             // that is indexed by slot is stale -- the CCD collider lists
             // included, since they hold pointers to Fixtures.
@@ -670,17 +673,13 @@
         synced_motion_ = motion_epoch_;
         ++broadphase_revision_;
         edited_bodies_.clear();
-        edited_relist_.clear();
-        edited_refile_.clear();
-        edited_type_changed_.clear();
+        edit_flags_.clear();
         auto inspect_slot = [&](std::size_t i) {
             const EditFlags flags = classify_edit(i);
             if (!flags.any())
                 return;
             edited_bodies_.push_back(i);
-            edited_relist_.push_back(char(flags.relist()));
-            edited_refile_.push_back(char(flags.refile()));
-            edited_type_changed_.push_back(char(flags.type_changed));
+            edit_flags_.push_back(flags);
             sync_sleeping_[i] = char(bodies_[i]->sleeping);
             if (flags.type_changed) {
                 obstacles_dirty_ = true;
@@ -711,18 +710,17 @@
         // body's stale box.
         for (std::size_t k = 0; k < edited_bodies_.size(); ++k) {
             const std::size_t idx = edited_bodies_[k];
-            bool need_fat = edited_type_changed_[k] != 0;
-            if (edited_refile_[k] && refresh_body_proxies(idx, margin)) {
-                edited_relist_[k] = 1;
-                need_fat = true;
-            }
-            if (need_fat && config_.enable_broadphase)
+            const auto &flags = edit_flags_[k];
+            const bool refiled = flags.refile() && refresh_body_proxies(idx, margin, flags.geometry);
+            if (flags.type_changed)
+                sync_type_[idx] = bodies_[idx]->type;
+            if ((refiled || flags.type_changed) && config_.enable_broadphase)
                 refresh_fat_neighbors(idx);
         }
         bool changed = false;
         auto relist_start = detail_clock();
         for (std::size_t k = 0; k < edited_bodies_.size(); ++k)
-            if (edited_relist_[k])
+            if (edit_flags_[k].relist())
                 changed |= refresh_pairs(edited_bodies_[k], margin);
         step_statistics_.broadphase_ms += milliseconds(relist_start);
         broadphase_changed_ = changed;

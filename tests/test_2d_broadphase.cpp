@@ -230,10 +230,67 @@ static void tree_behaviour() {
     check(std::abs(first_entry - 70.0f) < 0.05f, "ray entry distance wrong");
 }
 
+static void steady_proxy_motion() {
+    DynamicTree tree;
+    constexpr float margin = .05f;
+    const AABB start{{0, 0}, {1, 1}};
+    const auto id = tree.create_proxy(start, 1, margin);
+    int reinserts = 0;
+    for (int i = 1; i <= 120; ++i) {
+        const Vec2 offset{.01f * i, 0};
+        const AABB box{start.min + offset, start.max + offset};
+        reinserts += tree.move_proxy(id, box, {.01f, 0}, margin);
+        const auto &fat = tree.fat_box(id);
+        check(contains(fat, fatten(box, margin)), "proxy lost its padded bounds");
+        check(fat.min.y == -margin && fat.max.y == 1 + margin, "sideways proxy growth");
+    }
+    check(reinserts > 0 && reinserts <= 9, "steady movement caused excessive refiling");
+    const Vec2 jump{1000, -1000};
+    const AABB distant{start.min + jump, start.max + jump};
+    tree.move_proxy(id, distant, jump, margin);
+    const auto &fat = tree.fat_box(id);
+    check(contains(fat, distant) && !fat.overlaps(start), "teleport left a world-sized proxy");
+}
+
+static void nested_rays() {
+    DynamicTree tree;
+    for (unsigned i = 0; i < 64; ++i)
+        tree.create_proxy({{2.f * i, -1}, {2.f * i + 1, 1}}, i, 0);
+    const float unlimited = std::numeric_limits<float>::max();
+    int visits = 0;
+    tree.raycast({-2, 2}, {1, 0}, unlimited, [&](unsigned, float) {
+        ++visits;
+        return true;
+    });
+    check(visits == 0, "unbounded miss reported as a hit");
+    tree.raycast({-2, 0}, {1, 0}, unlimited, [&](unsigned id, float) {
+        check(id == unsigned(visits), "nested ray disturbed outer traversal");
+        ++visits;
+        int nested = 0;
+        tree.raycast_clipped({130, 0}, {-1, 0}, unlimited, [&](unsigned inner, float entry) {
+            ++nested;
+            check(inner == 63 && entry == 3, "reverse ray missed closest box");
+            return entry;
+        });
+        check(nested == 1, "nested clip failed to prune siblings");
+        return true;
+    });
+    check(visits == 64, "outer ray lost deferred siblings");
+    visits = 0;
+    tree.raycast_clipped({0, 0}, {0, 1}, 0, [&](unsigned id, float entry) {
+        check(id == 0 && entry == 0, "origin hit lost at zero limit");
+        ++visits;
+        return -1.f;
+    });
+    check(visits == 1, "zero distance ray missed its origin");
+}
+
 int main() try {
+    steady_proxy_motion();
     parity_against_bruteforce();
     structural_churn();
     tree_behaviour();
+    nested_rays();
     std::cout << checks << " broadphase checks passed\n";
     return 0;
 } catch (const std::exception &e) {
