@@ -1,0 +1,14 @@
+base all
+compiler=MSVC-19.50.35724.0 config=Release box2d=3.2.0 source_sha256=19fd325b3800134acd91bdd38d076c9c01e7088800d5f279f99c320bb6774d94 butter_sha256=de30a4b9d266b837c9c2c5ec614d0107ed17339a6268591d015a810b9d02c9ee dt=1/60 warmup=60 (sleep_stack=300)
+Butter position iterations depend on mode and joint budget; Box2D iterations=0 means N/A, native substeps=4, workers=1.
+cpp_new excludes aligned allocation, malloc and Box2D C allocations; CCD limits unavailable for Box2D.
+Quality gates: floor<=25mm, fast wall<=1mm, joint<=50mm, stack height error<=0.5m.
+base 3d
+Jolt 5.7.0 cf16769bb0ede9c45d57d06068ff0689e9702f5c, Butter 8a41e95e93f5c2ec2c0a1cc97ae53abcc19e615863518b5caf4e8304c623ef33, MSVC-19.50.35724.0 Release, dt=1/60, 15 warmup + 180 samples per trial
+new all
+compiler=MSVC-19.50.35724.0 config=Release box2d=3.2.0 source_sha256=19fd325b3800134acd91bdd38d076c9c01e7088800d5f279f99c320bb6774d94 butter_sha256=68b11effe0c6ce5dc1ad22d1613fe56fbc4c68642d26969ac49a977f42389895 dt=1/60 warmup=60 (sleep_stack=300)
+Butter position iterations depend on mode and joint budget; Box2D iterations=0 means N/A, native substeps=4, workers=1.
+cpp_new excludes aligned allocation, malloc and Box2D C allocations; CCD limits unavailable for Box2D.
+Quality gates: floor<=25mm, fast wall<=1mm, joint<=50mm, stack height error<=0.5m.
+new 3d
+Jolt 5.7.0 cf16769bb0ede9c45d57d06068ff0689e9702f5c, Butter 11e5cfd4f77c5011e02b94282ce053a6158548e1fc4ca18295a9ac1f0f8a631d, MSVC-19.50.35724.0 Release, dt=1/60, 15 warmup + 180 samples per trial

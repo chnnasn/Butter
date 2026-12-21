@@ -1,0 +1,7 @@
+version,scenario,round,max_floor_m,max_dynamic_pair_m
+base,circle_pile,0,0.000134796,0.030965259
+base,circle_pile,1,0.000134796,0.030965259
+base,circle_pile,2,0.000134796,0.030965259
+candidate,circle_pile,0,0.000134796,0.030965259
+candidate,circle_pile,1,0.000134796,0.030965259
+candidate,circle_pile,2,0.000134796,0.030965259

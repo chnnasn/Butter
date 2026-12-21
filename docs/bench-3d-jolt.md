@@ -1,6 +1,6 @@
 # Butter 3D and Jolt baseline
 
-The opt-in target `bench_3d_compare` runs eight identical scene descriptions through the public Butter 3D and Jolt APIs. Jolt 5.0.0 is pinned to commit `f2d1175432f8225450dea252322ba2dbaa83a370`. CMake verifies the normalized source fingerprint for an offline checkout as well as a download.
+The opt-in target `bench_3d_compare` runs eight identical scene descriptions through the public Butter 3D and Jolt APIs. [Jolt 5.7.0](https://github.com/jrouwe/JoltPhysics/releases/tag/v5.7.0) is pinned to commit `cf16769bb0ede9c45d57d06068ff0689e9702f5c`. CMake verifies the normalized source fingerprint for an offline checkout as well as a download.
 
 ```sh
 cmake -S . -B build/compare3d -DBUTTER_BUILD_BENCHMARKS=ON -DBUTTER_COMPARE_JOLT=ON
@@ -31,9 +31,11 @@ The gate uses the worst geometric error across both trials, including warmup. A 
 
 ## Current README measurements
 
-The 2026-12-05 README figures use three fresh runs at Butter `f0c1469`. The median run-level P95 for 256 closest-hit rays was 31.9 µs for Butter and 49.7 µs for Jolt. For 32 high-speed spheres it was 20.1 µs and 45.0 µs, respectively. [Chart](benchmarks/2026-12-05/3d-p95.svg) · [Raw runs and metadata](benchmarks/2026-12-05)
+The 2026-12-21 README figures use three fresh runs. The median run-level P95 for 256 closest-hit rays was 30.5 µs for Butter and 46.6 µs for Jolt 5.7.0. For 32 high-speed spheres it was 17.0 µs and 26.2 µs, respectively. Butter passed all eight geometric checks. Jolt exceeded the 0.20 m center displacement gate in `stack`, `mass_ratio` and `obstacles`. [Chart](benchmarks/2026-12-21/3d-p95.svg) · [Raw runs and metadata](benchmarks/2026-12-21)
 
-## Earlier five-run optimization comparison
+The [2026-12-05 archive](benchmarks/2026-12-05) used Box2D 2.4.1 and Jolt 5.0.0. Both the reference code and the 2D solver controls changed between runs.
+
+## Earlier five-run optimization comparison with Jolt 5.0.0
 
 Five paired runs used Windows x64, an Intel Core i7-14650HX and MSVC 19.50.35724.0 Release. Both executables were pinned to logical processor 2. Each pair ran the full benchmark before and after the optimization, alternating which executable went first. The Butter headers and benchmark driver had SHA-256 fingerprints `a7bb4dd7655d3c79ce34f6675033c8176d811c9c00becfbe5bb6b82d10999b3f` (before) and `12d9b0087b625b22242ce5fe794fb1473c142c887400528a4ca5b4f3ae62a5d9` (after). Both executables used the same Jolt revision and benchmark driver.
 

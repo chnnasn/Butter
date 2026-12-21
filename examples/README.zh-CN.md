@@ -74,20 +74,24 @@ build/examples/Release/exploding_crates.exe
 
 ## 复现实测与图表
 
-本轮数据来自独立的无渲染基准。每行是三轮 P95 的中位数，查询以整批射线为单位。2026-12-05 构建使用 Butter `f0c1469`，两次全量 CTest 均通过（Debug **41/41**，Release **41/41**）。
+[最新配对复测](../docs/benchmarks/2026-12-21/focus/README.md)覆盖 20 个场景，另列出 2D 公开字段检查的开销。可对照[上一轮动态树与求解器优化](../docs/benchmarks/2026-12-21/dual/README.md)。下方图表保留这两轮之前的数据。
+
+本轮数据来自独立的无渲染基准。每行是三轮 P95 的中位数，查询以整批射线为单位。2026-12-21 构建使用 Butter（源码指纹见运行记录），Release 回归 **42/42** 通过，七组 2D 专项测试也通过了 Debug 复测。
 
 | 场景 | Butter P95 (µs) | 对照 P95 (µs) |
 |---|---:|---:|
-| 2D · 200 个盒子堆叠 | 894.8 | 235.7 (Box2D-2.4.1) |
-| 2D · 网格中 100 条射线 | 73.6 | 48.2 (Box2D-2.4.1) |
-| 3D · 256 条最近命中射线 | 31.9 | 49.7 (Jolt) |
-| 3D · 32 个高速球撞墙 | 20.1 | 45.0 (Jolt) |
+| 2D · 200 个盒子堆叠 | 6.8 | 25.5 (Box2D 3.2.0) |
+| 2D · 网格中 100 条射线 | 27.9 | 18.0 (Box2D 3.2.0) |
+| 3D · 256 条最近命中射线 | 30.5 | 46.6 (Jolt 5.7.0) |
+| 3D · 32 个高速球撞墙 | 17.0 | 26.2 (Jolt 5.7.0) |
 
-[查看全部 20 个场景的图表](../README.zh-CN.md#2d-与-3d-基准) · [原始 CSV 与构建指纹](../docs/benchmarks/2026-12-05)
+[查看全部 20 个场景的图表](../README.zh-CN.md#2d-与-3d-基准) · [原始 CSV 与构建指纹](../docs/benchmarks/2026-12-21)
 
-2D 的 `all` 和 `extended` 分别覆盖 8 和 4 个场景。每个引擎每场景测三轮，每轮预热 60 步（`sleep_stack` 为 300 步），计时 300 步。两者均使用自然休眠、8 次速度迭代和 1 个子步。3D 每次启动按 Butter、Jolt、Jolt、Butter 的顺序运行，每个引擎合并两组样本计算 P95，每组预热 15 步、计时 180 步。重复启动三次。图中保留超过几何门槛的行，3D 程序会在输出完整 CSV 后返回 1。
+2D 的 `all` 和 `extended` 分别覆盖 8 和 4 个场景。每个引擎每场景测三轮，每轮预热 60 步（`sleep_stack` 为 300 步），计时 300 步。两者均使用自然休眠。Butter 使用 8 次速度迭代和 1 个子步。主图的 Box2D 3.2.0 使用单线程和 4 个原生子步（`box2d4`）。它没有单独的迭代参数，CSV 中 `iterations=0` 表示不适用。省略 `box2d4` 时两边使用相同子步数，附加结果保存为 `*-single.csv`。3D 每次启动按 Butter、Jolt、Jolt、Butter 的顺序运行，每个引擎合并两组样本计算 P95，每组预热 15 步、计时 180 步。重复启动三次。图中保留超过几何门槛的行，3D 程序会在输出完整 CSV 后返回 1。
 
-以下为 Windows PowerShell / Visual Studio 命令。绘图使用 Python 和 Matplotlib。离线构建可分别传入 `BUTTER_BOX2D_SOURCE_DIR` 和 `BUTTER_JOLT_SOURCE_DIR`。单配置生成器的程序路径省略 `Release/`。
+以下为 Windows PowerShell / Visual Studio 命令。绘图使用 Python 和 Matplotlib。Box2D 3.2.0 需要 CMake 3.22 或更高版本和 C 编译器。离线构建使用对应版本的源码，分别传入 `BUTTER_BOX2D_SOURCE_DIR` 和 `BUTTER_JOLT_SOURCE_DIR`。单配置生成器的程序路径省略 `Release/`。
+
+两项额外的强制唤醒测试都在每步计时前唤醒全部动态刚体。详见[直接求解的适用条件和配对结果](../docs/benchmarks/2026-12-21/README.md#2d-直接求解)。
 
 ~~~powershell
 cmake -S . -B build/readme-2d -DCMAKE_BUILD_TYPE=Release -DBUTTER_BUILD_BENCHMARKS=ON -DBUTTER_COMPARE_BOX2D=ON
@@ -101,8 +105,14 @@ $previous = $proc.ProcessorAffinity
 try {
     $proc.ProcessorAffinity = [IntPtr]4
     foreach ($set in 'all','extended') {
-        & ./build/readme-2d/benchmarks/Release/bench_2d_compare.exe $set 300 1000 8 1 natural optimized 2> "$out/2d-$set.metadata.txt" | Set-Content -Encoding ascii "$out/2d-$set.csv"
+        & ./build/readme-2d/benchmarks/Release/bench_2d_compare.exe $set 300 1000 8 1 natural optimized box2d4 2> "$out/2d-$set.metadata.txt" | Set-Content -Encoding ascii "$out/2d-$set.csv"
         if ($LASTEXITCODE -ne 0) { throw "Incomplete 2D run" }
+        & ./build/readme-2d/benchmarks/Release/bench_2d_compare.exe $set 300 1000 8 1 natural optimized 2> "$out/2d-$set-single.metadata.txt" | Set-Content -Encoding ascii "$out/2d-$set-single.csv"
+        if ($LASTEXITCODE -ne 0) { throw "Incomplete 2D run" }
+    }
+    foreach ($scene in 'chain','box_pile') {
+        & ./build/readme-2d/benchmarks/Release/bench_2d_compare.exe $scene 300 1000 8 1 awake optimized box2d4 2> "$out/2d-$scene-awake.metadata.txt" | Set-Content -Encoding ascii "$out/2d-$scene-awake.csv"
+        if ($LASTEXITCODE -ne 0) { throw "Incomplete forced-awake run" }
     }
     foreach ($i in 1..3) {
         & ./build/readme-3d/benchmarks/Release/bench_3d_compare.exe 2> "$out/3d-$i.metadata.txt" | Set-Content -Encoding ascii "$out/3d-$i.csv"
@@ -119,7 +129,7 @@ python benchmarks/plot_readme_results.py build/readme-results
 仅用已发布的 CSV 重绘两张图并生成汇总表：
 
 ~~~sh
-python benchmarks/plot_readme_results.py docs/benchmarks/2026-12-05
+python benchmarks/plot_readme_results.py docs/benchmarks/2026-12-21
 ~~~
 
 ## 2D 回归与基准

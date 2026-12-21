@@ -1,0 +1,4 @@
+compiler=MSVC-19.50.35724.0 config=Release box2d=3.2.0 source_sha256=19fd325b3800134acd91bdd38d076c9c01e7088800d5f279f99c320bb6774d94 butter_sha256=de30a4b9d266b837c9c2c5ec614d0107ed17339a6268591d015a810b9d02c9ee dt=1/60 warmup=60 (sleep_stack=300)
+Butter position iterations depend on mode and joint budget; Box2D iterations=0 means N/A, native substeps=1, workers=1.
+cpp_new excludes aligned allocation, malloc and Box2D C allocations; CCD limits unavailable for Box2D.
+Quality gates: floor<=25mm, fast wall<=1mm, joint<=50mm, stack height error<=0.5m.

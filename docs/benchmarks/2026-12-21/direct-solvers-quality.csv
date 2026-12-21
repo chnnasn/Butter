@@ -1,0 +1,7 @@
+version,scenario,round,max_floor_m,max_dynamic_pair_m
+before,box_pile,0,0.000124872,0.024607382
+before,box_pile,1,0.000124872,0.024607382
+before,box_pile,2,0.000124872,0.024607382
+after,box_pile,0,0.000000000,0.000000358
+after,box_pile,1,0.000000000,0.000000358
+after,box_pile,2,0.000000000,0.000000358

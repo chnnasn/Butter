@@ -45,29 +45,31 @@ int main() {
 
 ## 2D and 3D benchmarks
 
-Butter `f0c1469` was measured on 2026-12-05 on Windows x64 with an Intel Core i7-14650HX and MSVC 19.50 Release. Both benchmarks ran serially on logical processor 2. Values are the median of three P95s in microseconds, lower is faster. A query sample times the whole ray batch. Other samples time one physics step. The references are Box2D 2.4.1 for 2D and Jolt 5.0.0 for 3D.
+[Latest paired results](docs/benchmarks/2026-12-21/focus/README.md) cover all 20 workloads and measure the cost of checking direct 2D field edits. See the [previous dynamic tree and solver results](docs/benchmarks/2026-12-21/dual/README.md) for comparison. The figures below predate both rounds.
+
+Butter was measured on 2026-12-21 on Windows x64 with an Intel Core i7-14650HX and MSVC 19.50 Release. Both benchmarks ran serially on logical processor 2. Values are the median of three P95s in microseconds, lower is faster. A query sample times the whole ray batch. Other samples time one physics step. The references are Box2D 3.2.0 for 2D and Jolt 5.7.0 for 3D.
 
 | Dimension | Workload | Butter P95 (µs) | Reference P95 (µs) |
 |---|---|---:|---:|
-| 2D | 100 identical rays through a row of boxes | 80.3 | 6,095.7 |
-| 2D | 100 rays across a grid, varying origins and angles | 73.6 | 48.2 |
-| 2D | 1,000 bullets at 100 m/s | 1,098.7 | 1,336.0 |
-| 3D | 256 closest-hit rays | 31.9 | 49.7 |
-| 3D | 32 spheres relaunched at 240 m/s each frame | 20.1 | 45.0 |
+| 2D | 100 identical rays through a row of boxes | 13.1 | 18.2 |
+| 2D | 100 rays across a grid, varying origins and angles | 27.9 | 18.0 |
+| 2D | 1,000 bullets at 100 m/s | 722.9 | 2225.5 |
+| 3D | 256 closest-hit rays | 30.5 | 46.6 |
+| 3D | 32 spheres relaunched at 240 m/s each frame | 17.0 | 26.2 |
 
-### 2D · Box2D 2.4.1
+### 2D · Box2D 3.2.0
 
-Both engines passed all 12 scene quality checks. Butter took less time on the repeated ray, while Box2D took less time on the multi-directional grid rays and the dense piles. In the 2D `fast` scene, the projectiles hit the wall once during the measured window, so the P95 includes approach and settling. The 3D scene relaunches them every frame. Bodies may sleep naturally. The 2D `sleep_stack` scene gets a longer, 300-step warmup.
+Butter (eight velocity iterations, one substep) and Box2D (one worker, four native substeps) passed all 12 checks. The 200 boxes form ten separate staggered columns. With natural sleep, Butter recorded 200 awake body-steps and Box2D recorded 7,000 after warmup. The hanging hinge chain also settles during warmup in Butter. See the [forced-awake timings and solver limits](docs/benchmarks/2026-12-21/README.md#2d-直接求解). In a separate [paired test](docs/benchmarks/2026-12-21/README.md#2d-单点接触与射线查询), Butter was faster on repeated rays. Box2D was faster on varied grid rays and the dense circle pile. The fast scene includes flight, one impact and settling. Its three-round P95 ranking reversed in the 24-round paired test, where Butter measured 635.65 µs and Box2D measured 390.50 µs. With one substep Box2D passed 4 of 12 checks. See the [supplemental results](docs/benchmarks/2026-12-21/summary-single.csv).
 
-![P95 time across 12 2D workloads on a log scale, with values for Butter and Box2D](docs/benchmarks/2026-12-05/2d-p95.svg)
+![P95 time across 12 2D workloads on a log scale, with values for Butter and Box2D](docs/benchmarks/2026-12-21/2d-p95.svg)
 
-### 3D · Jolt 5.0.0
+### 3D · Jolt 5.7.0
 
 Butter passed all eight geometry checks. Its maximum bullet position error was 0.50 mm, and every ray hit the expected body with zero distance error. Jolt passed five checks. Asterisks mark `stack`, `mass_ratio` and `obstacles`, where its maximum centre displacement exceeded the 0.20 m limit.
 
-![P95 time across eight 3D workloads. Asterisks flag results exceeding the geometric error limit.](docs/benchmarks/2026-12-05/3d-p95.svg)
+![P95 time across eight 3D workloads. Asterisks flag results exceeding the geometric error limit.](docs/benchmarks/2026-12-21/3d-p95.svg)
 
-[Summary CSV](docs/benchmarks/2026-12-05/summary.csv) · [Raw runs and build fingerprints](docs/benchmarks/2026-12-05) · [Reproduce the timings and charts](examples/README.md#reproduce-the-measurements-and-charts) · [Earlier 2D validation](docs/optimization-20261016.md) · [3D scene and error definitions](docs/bench-3d-jolt.md)
+[Retest and before/after measurements](docs/benchmarks/2026-12-21/README.md) · [Summary CSV](docs/benchmarks/2026-12-21/summary.csv) · [Raw runs and build fingerprints](docs/benchmarks/2026-12-21) · [Reproduce the timings and charts](examples/README.md#reproduce-the-measurements-and-charts) · [Earlier 2D validation](docs/optimization-20261016.md) · [3D scene and error definitions](docs/bench-3d-jolt.md)
 
 ## Build
 
@@ -95,6 +97,7 @@ Tests use lightweight assertions and do not depend on third-party frameworks.
 | `test_2d` | 2D bodies, collisions, queries and constraints |
 | `test_2d_ccd` | Thin walls, angular/offset sweeps, compound position corrections, 4–64 vertex polygons and failure isolation |
 | `test_2d_engine` | Explicit fixtures, engine integration and contact lifecycle |
+| `test_3d_motion` | Translation locks, character motion, fixture filters and materials, sparse queries with 10,000 static bodies |
 | `test_3d_namespace` | Standalone public 3D header |
 | `test_2d_stability` | Large landings, long resting stacks and connected wake/sleep |
 | `test_2d_tomcat_stack` | Original TomCat box parameters, time advancement and floor checks |
@@ -114,7 +117,7 @@ Tests use lightweight assertions and do not depend on third-party frameworks.
 | `test_2d_adaptive`, `test_2d_callbacks_queries`, `test_2d_extra_joints`, `test_2d_chain_and_presets` | Adaptive substeps, query callbacks, extra joints, chains and presets |
 | `test_3d_engine`, `test_3d_stability`, `test_3d_ccd`, `test_3d_mesh`, `test_3d_joints`, `test_3d_lifetime`, `test_3d_runtime`, `test_3d_solver`, `test_3d_geometry` | Engine integration, stability, CCD, meshes, joints, lifetime, runtime, solver and geometry |
 
-The full CTest suite passed **41/41 in Debug and 41/41 in Release** for this revision.
+Release passed **42/42** in a single run. Debug passed **42/42** across two builds. Two solver tests failed to launch in the Ninja build and passed separately after rebuilding with the Visual Studio generator.
 
 ## 3D API
 
@@ -128,6 +131,27 @@ World world(World::Config::game_default());
 world.on_trigger = [](Body& a, Body& b, bool entering) { /* handle transition */ };
 world.create_body().static_body().sphere(3.0f).trigger().build();
 ```
+
+### Translation locks and character motion
+
+`lock_translation(x, y, z)` locks the selected world axes of the center of mass. This slider can translate along X and still rotate. Call the method again to change locks at runtime. Explicit teleports with `set_position` remain possible. Contact islands with translation locks use the scalar solver.
+
+```cpp
+using namespace butter::physics3d;
+World world(World::Config::game_default());
+auto &slider = world.create_body().at(0, 2, 0).box(.5f, .5f, .5f)
+                    .lock_translation(false, true, true).build();
+slider.apply_impulse({1, 0, 0});
+
+CharacterController player;
+player.position = {3, 2, 0};
+auto result = player.move(world, {0.05f, -0.02f, 0});
+world.step(1.0f / 60);
+```
+
+`CharacterController` sweeps a virtual Y-up capsule from a non-penetrating center. Supply displacement per step, integrating gravity, jumps and velocity in the caller. The result reports actual displacement, ground normal, grounding, ceiling, side and stair contacts. Adjust `step_height`, `ground_snap` and `max_slope_radians`. Sweeps skip triggers and accept an optional body to ignore and a query filter. Initial deep overlap recovery, riding moving platforms and pushing dynamic bodies are outside this controller's scope.
+
+With `track_direct_field_writes` disabled, including `game_default()`, edit static geometry through setters such as `set_position` and `set_shape`. Broadphase sync can then check only nonstatic bodies and logged static edits. The default configuration still detects direct field writes. This optimization covers broadphase sync only. Structural changes can require a full scan.
 
 The 3D CTest targets cover stability, CCD, meshes, joints, lifetime, runtime, geometry and solver behavior. See the [Jolt comparison](docs/bench-3d-jolt.md) for benchmark reproduction and per-scene results.
 

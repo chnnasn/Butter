@@ -45,29 +45,31 @@ int main() {
 
 ## 2D 与 3D 基准
 
-2026-12-05 在 Windows x64、Intel Core i7-14650HX、MSVC 19.50 Release 上复测 Butter `f0c1469`。两个基准均固定在逻辑处理器 2 上串行运行。下表取三轮 P95 的中位数，单位为微秒，越低越快。查询按整批射线计时，其余场景按一个物理步计时。2D 对照为 Box2D 2.4.1，3D 对照为 Jolt 5.0.0。
+[最新配对复测](docs/benchmarks/2026-12-21/focus/README.md)覆盖 20 个场景，另列出 2D 公开字段检查的开销。可对照[上一轮动态树与求解器优化](docs/benchmarks/2026-12-21/dual/README.md)。下方图表保留这两轮之前的数据。
+
+2026-12-21 在 Windows x64、Intel Core i7-14650HX、MSVC 19.50 Release 上复测 Butter。两个基准均固定在逻辑处理器 2 上串行运行。下表取三轮 P95 的中位数，单位为微秒，越低越快。查询按整批射线计时，其余场景按一个物理步计时。2D 对照为 Box2D 3.2.0，3D 对照为 Jolt 5.7.0。
 
 | 维度 | 场景 | Butter P95 (µs) | 对照 P95 (µs) |
 |---|---|---:|---:|
-| 2D | 沿一排盒子重复投射同一条射线 100 次 | 80.3 | 6,095.7 |
-| 2D | 网格中变换起点和角度的 100 条射线 | 73.6 | 48.2 |
-| 2D | 1,000 个 100 m/s 的高速刚体 | 1,098.7 | 1,336.0 |
-| 3D | 256 条最近命中射线 | 31.9 | 49.7 |
-| 3D | 每帧重新发射 32 个 240 m/s 的球 | 20.1 | 45.0 |
+| 2D | 沿一排盒子重复投射同一条射线 100 次 | 13.1 | 18.2 |
+| 2D | 网格中变换起点和角度的 100 条射线 | 27.9 | 18.0 |
+| 2D | 1,000 个 100 m/s 的高速刚体 | 722.9 | 2225.5 |
+| 3D | 256 条最近命中射线 | 30.5 | 46.6 |
+| 3D | 每帧重新发射 32 个 240 m/s 的球 | 17.0 | 26.2 |
 
-### 2D · Box2D 2.4.1
+### 2D · Box2D 3.2.0
 
-Butter 和 Box2D 均通过全部 12 个场景的质量检查。Butter 在重复射线场景耗时较低，Box2D 在网格变向射线和密集堆叠场景耗时较低。2D 的 `fast` 在计时窗口内撞墙一次，P95 包含接近和停稳阶段；3D 高速球则每帧重新发射。测试允许自然休眠，2D 的 `sleep_stack` 预热 300 步。
+Butter（8 次速度迭代、1 子步）和 Box2D（1 个工作线程、4 个原生子步）均通过 12/12 项检查。200 个箱子组成 10 列相互独立的错位箱柱。允许自然休眠时，预热后 Butter 和 Box2D 分别累计 200 和 7,000 个活跃刚体步。Butter 的悬挂铰链也在预热期间停稳，详见[强制唤醒耗时与求解条件](docs/benchmarks/2026-12-21/README.md#2d-直接求解)。在独立的[配对测试](docs/benchmarks/2026-12-21/README.md#2d-单点接触与射线查询)中，Butter 的重复射线更快，Box2D 在网格射线和密集圆堆中更快。高速场景只撞墙一次，计时包括飞行和停稳。该项三轮数据波动大，24 轮配对复测中 Butter 为 635.65 µs，Box2D 为 390.50 µs，排名与主表相反。Box2D 改用单子步后通过 4/12 项检查，详见[补充数据](docs/benchmarks/2026-12-21/summary-single.csv)。
 
-![12 个 2D 场景的 P95 耗时，对数刻度，两列数字分别为 Butter 和 Box2D](docs/benchmarks/2026-12-05/2d-p95.svg)
+![12 个 2D 场景的 P95 耗时，对数刻度，两列数字分别为 Butter 和 Box2D](docs/benchmarks/2026-12-21/2d-p95.svg)
 
-### 3D · Jolt 5.0.0
+### 3D · Jolt 5.7.0
 
-Butter 通过 8/8 项几何检查。高速球撞墙的最大位置误差为 0.50 mm，256 条射线全部命中预期刚体，距离误差为零。Jolt 通过 5/8 项；图中星号标出 `stack`、`mass_ratio` 和 `obstacles`，这三项的最大中心位移超过了 0.20 m 门槛。
+Butter 通过 8/8 项几何检查。高速球撞墙的最大位置误差为 0.50 mm，256 条射线全部命中预期刚体，距离误差为零。Jolt 通过 5/8 项。图中星号标出 `stack`、`mass_ratio` 和 `obstacles`，这三项的最大中心位移超过了 0.20 m 门槛。
 
-![8 个 3D 场景的 P95 耗时，星号表示该引擎超过场景误差门槛](docs/benchmarks/2026-12-05/3d-p95.svg)
+![8 个 3D 场景的 P95 耗时，星号表示该引擎超过场景误差门槛](docs/benchmarks/2026-12-21/3d-p95.svg)
 
-[本轮汇总 CSV](docs/benchmarks/2026-12-05/summary.csv) · [逐轮原始数据与构建指纹](docs/benchmarks/2026-12-05) · [测试与重绘命令](examples/README.zh-CN.md#复现实测与图表) · [历次 2D 验证](docs/optimization-20261016.md) · [3D 场景和误差定义](docs/bench-3d-jolt.md)
+[复测报告与优化前后对照](docs/benchmarks/2026-12-21/README.md) · [本轮汇总 CSV](docs/benchmarks/2026-12-21/summary.csv) · [逐轮原始数据与构建指纹](docs/benchmarks/2026-12-21) · [测试与重绘命令](examples/README.zh-CN.md#复现实测与图表) · [历次 2D 验证](docs/optimization-20261016.md) · [3D 场景和误差定义](docs/bench-3d-jolt.md)
 
 ## 构建
 
@@ -95,6 +97,7 @@ ctest --test-dir build -C Release --output-on-failure
 | `test_2d` | 2D 刚体、碰撞、查询与约束 |
 | `test_2d_ccd` | 薄墙、旋转/偏移扫掠、复合刚体位置修正、4–64 顶点多边形与失败隔离 |
 | `test_2d_engine` | 显式 fixture、引擎接入与接触生命周期 |
+| `test_3d_motion` | 位置轴冻结、角色移动、复合碰撞体过滤和材质、万级静态物体增量查询 |
 | `test_3d_namespace` | 独立 3D 公共头文件 |
 | `test_2d_stability` | 大规模落地、箱堆长期静置与关联唤醒/休眠 |
 | `test_2d_tomcat_stack` | TomCat 原始箱体参数、实际时间推进与地板检查 |
@@ -114,7 +117,7 @@ ctest --test-dir build -C Release --output-on-failure
 | `test_2d_adaptive`, `test_2d_callbacks_queries`, `test_2d_extra_joints`, `test_2d_chain_and_presets` | 自适应子步、回调与查询、扩展关节、链条和预设 |
 | `test_3d_engine`, `test_3d_stability`, `test_3d_ccd`, `test_3d_mesh`, `test_3d_joints`, `test_3d_lifetime`, `test_3d_runtime`, `test_3d_solver`, `test_3d_geometry` | 引擎、稳定性、CCD、网格、关节、生命周期、运行时、求解器和几何 |
 
-本轮重新构建并运行全部 CTest，Debug 和 Release 均为 **41/41 通过**。
+Release 一次通过 **42/42**。Debug 共通过 **42/42**，其中 Ninja 构建的两个求解器程序未能启动，改用 Visual Studio 生成器重建并单独通过。
 
 ## 3D 接口
 
@@ -128,6 +131,27 @@ World world(World::Config::game_default());
 world.on_trigger = [](Body& a, Body& b, bool entering) { /* 处理进入或退出 */ };
 world.create_body().static_body().sphere(3.0f).trigger().build();
 ```
+
+### 位置约束与角色移动
+
+`lock_translation(x, y, z)` 在世界坐标系中锁定质心的指定轴。示例中的滑块只能沿 X 轴平移，仍可旋转。刚体创建后可再次调用此方法，也可用 `set_position` 显式传送。带平移约束的接触岛使用标量求解。
+
+```cpp
+using namespace butter::physics3d;
+World world(World::Config::game_default());
+auto &slider = world.create_body().at(0, 2, 0).box(.5f, .5f, .5f)
+                    .lock_translation(false, true, true).build();
+slider.apply_impulse({1, 0, 0});
+
+CharacterController player;
+player.position = {3, 2, 0};
+auto result = player.move(world, {0.05f, -0.02f, 0});
+world.step(1.0f / 60);
+```
+
+`CharacterController` 是 Y 轴朝上的虚拟胶囊。以无穿透的胶囊中心为起点，每步传入位移，调用方负责重力、跳跃和速度积分。返回值包含实际位移、地面法线、接地、撞顶、侧碰和上台阶状态。可设置 `step_height`、`ground_snap` 和 `max_slope_radians`。扫描跳过触发器，可额外传入要忽略的刚体和查询过滤器。它尚不处理初始深度穿透、移动平台跟随或向动态刚体施加推力。
+
+使用 `game_default()` 等关闭 `track_direct_field_writes` 的配置时，请通过 `set_position`、`set_shape` 等方法更新静态几何。宽相同步可只检查非静态刚体和修改记录中的静态刚体。默认配置保留直接字段写入检测。此优化仅涉及宽相同步，增删刚体等结构变化仍可能触发全量扫描。
 
 3D 专项 CTest 覆盖稳定性、CCD、网格、关节、生命周期、运行时、几何和求解器。[Jolt 对标报告](docs/bench-3d-jolt.md) 提供复现步骤和各场景的数据。
 
