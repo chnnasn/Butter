@@ -3,6 +3,10 @@ foreach(bench_name bench_collision bench_solver bench_2d bench_2d_solver_quality
     target_link_libraries(${bench_name} PRIVATE butter)
 endforeach()
 
+find_package(Threads REQUIRED)
+add_executable(bench_suite_80 bench_suite_80.cpp)
+target_link_libraries(bench_suite_80 PRIVATE butter Threads::Threads)
+
 if(POLICY CMP0135)
     cmake_policy(SET CMP0135 NEW)
 endif()
