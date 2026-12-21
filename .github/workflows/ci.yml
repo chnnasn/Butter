@@ -1,26 +1,72 @@
-name: C++ regression tests
+name: Butter CI (Build, Regression, SIMD Parity, Sanitizers, Benchmarks)
 on: [push, pull_request]
 jobs:
-  test:
+  build-and-test:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
         config: [Debug, Release]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=${{ matrix.config }} -DBUTTER_BUILD_EXAMPLES=OFF
-      - run: cmake --build build --config ${{ matrix.config }} --parallel 2
-      - run: ctest --test-dir build -C ${{ matrix.config }} --output-on-failure
+      - name: Configure
+        run: >-
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=${{ matrix.config }}
+          -DBUTTER_BUILD_TESTS=ON
+          -DBUTTER_BUILD_EXAMPLES=ON
+          -DBUTTER_BUILD_C_API=ON
+          -DBUTTER_ENABLE_SIMD=ON
+      - name: Build
+        run: cmake --build build --config ${{ matrix.config }} --parallel 4
+      - name: Test
+        run: ctest --test-dir build -C ${{ matrix.config }} --output-on-failure --parallel 4
+
+  scalar-fallback:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure Scalar Reference
+        run: >-
+          cmake -S . -B build-scalar
+          -DCMAKE_BUILD_TYPE=Release
+          -DBUTTER_ENABLE_SIMD=OFF
+          -DBUTTER_BUILD_TESTS=ON
+          -DBUTTER_BUILD_EXAMPLES=OFF
+      - name: Build & Test Scalar
+        run: >-
+          cmake --build build-scalar --parallel 4 &&
+          ctest --test-dir build-scalar --output-on-failure --parallel 4
+
   sanitizers:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: >-
-          cmake -S . -B build -DCMAKE_CXX_COMPILER=clang++
-          -DCMAKE_BUILD_TYPE=Debug -DBUTTER_BUILD_EXAMPLES=OFF
+      - name: Configure ASan + UBSan
+        run: >-
+          cmake -S . -B build-san
+          -DCMAKE_CXX_COMPILER=clang++
+          -DCMAKE_BUILD_TYPE=Debug
+          -DBUTTER_BUILD_EXAMPLES=OFF
           -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
           -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
-      - run: cmake --build build --parallel 2
-      - run: ctest --test-dir build --output-on-failure
+      - name: Build & Test Sanitizers
+        run: >-
+          cmake --build build-san --parallel 4 &&
+          ctest --test-dir build-san --output-on-failure --parallel 4
+
+  benchmarks-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Benchmarks
+        run: >-
+          cmake -S . -B build-bench
+          -DCMAKE_BUILD_TYPE=Release
+          -DBUTTER_BUILD_TESTS=OFF
+          -DBUTTER_BUILD_EXAMPLES=OFF
+          -DBUTTER_BUILD_BENCHMARKS=ON &&
+          cmake --build build-bench --target bench_suite_80 --parallel 4
+      - name: Run 80-Scenario Benchmark Smoke Check
+        run: ./build-bench/benchmarks/bench_suite_80 --quick
