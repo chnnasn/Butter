@@ -300,61 +300,133 @@ float solve_scalar_constraint(std::size_t ci, bool use_bias) {
     const auto &c = constraints_[ci];
     SolverBody &ba = solver_bodies_[c.body_a];
     SolverBody &bb = solver_bodies_[c.body_b];
+    const bool mov_a = ba.inv_mass > 0.0f;
+    const bool mov_b = bb.inv_mass > 0.0f;
+    Vec3 va{ba.vx, ba.vy, ba.vz}, wa{ba.wx, ba.wy, ba.wz};
+    Vec3 vb{bb.vx, bb.vy, bb.vz}, wb{bb.wx, bb.wy, bb.wz};
+    const Vec3 normal = c.normal, tangent1 = c.tangent1, tangent2 = c.tangent2;
+    const float friction = c.friction;
     float max_dv = 0.0f;
 
-    for (int k = 0; k < c.count; ++k) {
-        auto &hp = points_.hot[c.point_begin + static_cast<std::size_t>(k)];
+    auto apply_local = [&](const Vec3 &ra, const Vec3 &rb, const Vec3 &impulse) {
+        if (mov_a) {
+            va.x -= impulse.x * ba.linear_inv_mass.x;
+            va.y -= impulse.y * ba.linear_inv_mass.y;
+            va.z -= impulse.z * ba.linear_inv_mass.z;
+            const float tx = ra.y * impulse.z - ra.z * impulse.y;
+            const float ty = ra.z * impulse.x - ra.x * impulse.z;
+            const float tz = ra.x * impulse.y - ra.y * impulse.x;
+            wa.x -= ba.i00 * tx + ba.i01 * ty + ba.i02 * tz;
+            wa.y -= ba.i01 * tx + ba.i11 * ty + ba.i12 * tz;
+            wa.z -= ba.i02 * tx + ba.i12 * ty + ba.i22 * tz;
+        }
+        if (mov_b) {
+            vb.x += impulse.x * bb.linear_inv_mass.x;
+            vb.y += impulse.y * bb.linear_inv_mass.y;
+            vb.z += impulse.z * bb.linear_inv_mass.z;
+            const float tx = rb.y * impulse.z - rb.z * impulse.y;
+            const float ty = rb.z * impulse.x - rb.x * impulse.z;
+            const float tz = rb.x * impulse.y - rb.y * impulse.x;
+            wb.x += bb.i00 * tx + bb.i01 * ty + bb.i02 * tz;
+            wb.y += bb.i01 * tx + bb.i11 * ty + bb.i12 * tz;
+            wb.z += bb.i02 * tx + bb.i12 * ty + bb.i22 * tz;
+        }
+    };
 
-        const Vec3 va{ba.vx, ba.vy, ba.vz};
-        const Vec3 wa{ba.wx, ba.wy, ba.wz};
-        const Vec3 vb{bb.vx, bb.vy, bb.vz};
-        const Vec3 wb{bb.wx, bb.wy, bb.wz};
-
-        // 1. Normal impulse with clamped accumulated impulse
-        const Vec3 rv = (vb + wb.cross(hp.rb)) - (va + wa.cross(hp.ra));
-        const float vn = rv.dot(c.normal);
+    if (c.sphere_sphere) {
+        // Sphere-sphere normal passes through both centers: ra x n == 0, rb x n == 0.
+        auto &hp = points_.hot[c.point_begin];
+        const float vn = (vb - va).dot(normal);
         const float bias = use_bias ? hp.bias : 0.0f;
         float dn = -hp.normal_mass * hp.mass_scale * (vn - bias) - hp.impulse_scale * hp.normal_impulse;
         const float old_jn = hp.normal_impulse;
         const float new_jn = std::max(old_jn + dn, 0.0f);
         dn = new_jn - old_jn;
         hp.normal_impulse = new_jn;
-
         if (dn != 0.0f) {
-            apply_solver_impulse(ba, bb, hp.ra, hp.rb, c.normal * dn);
-            max_dv = std::max(max_dv, std::abs(dn) * (ba.inv_mass + bb.inv_mass));
+            const Vec3 imp = normal * dn;
+            if (mov_a) {
+                va.x -= imp.x * ba.linear_inv_mass.x;
+                va.y -= imp.y * ba.linear_inv_mass.y;
+                va.z -= imp.z * ba.linear_inv_mass.z;
+            }
+            if (mov_b) {
+                vb.x += imp.x * bb.linear_inv_mass.x;
+                vb.y += imp.y * bb.linear_inv_mass.y;
+                vb.z += imp.z * bb.linear_inv_mass.z;
+            }
+            max_dv = std::abs(dn) * (ba.inv_mass + bb.inv_mass);
         }
-
-        // With a zero cone and no cached tangential impulse, the friction
-        // update is exactly zero. Cached sliding impulses must still unwind.
-        if ((new_jn == 0 || c.friction == 0) && hp.t1_impulse == 0 && hp.t2_impulse == 0)
-            continue;
-        // 2. Dual-tangent Coulomb friction cone
-        const Vec3 va2{ba.vx, ba.vy, ba.vz};
-        const Vec3 wa2{ba.wx, ba.wy, ba.wz};
-        const Vec3 vb2{bb.vx, bb.vy, bb.vz};
-        const Vec3 wb2{bb.wx, bb.wy, bb.wz};
-        const Vec3 rv2 = (vb2 + wb2.cross(hp.rb)) - (va2 + wa2.cross(hp.ra));
-        const float vt1 = rv2.dot(c.tangent1);
-        const float vt2 = rv2.dot(c.tangent2);
-
-        float new_jt1 = hp.t1_impulse - hp.t1_mass * vt1;
-        float new_jt2 = hp.t2_impulse - hp.t2_mass * vt2;
-        const float max_f = c.friction * new_jn;
-        const float f_sq = new_jt1 * new_jt1 + new_jt2 * new_jt2;
-        if (f_sq > max_f * max_f) {
-            const float scale = max_f / std::max(std::sqrt(f_sq), 1.0e-12f);
-            new_jt1 *= scale;
-            new_jt2 *= scale;
+        if ((new_jn != 0.0f && friction != 0.0f) || hp.t1_impulse != 0.0f || hp.t2_impulse != 0.0f) {
+            const Vec3 rv2 = (vb + wb.cross(hp.rb)) - (va + wa.cross(hp.ra));
+            const float vt1 = rv2.dot(tangent1);
+            const float vt2 = rv2.dot(tangent2);
+            float new_jt1 = hp.t1_impulse - hp.t1_mass * vt1;
+            float new_jt2 = hp.t2_impulse - hp.t2_mass * vt2;
+            const float max_f = friction * new_jn;
+            const float f_sq = new_jt1 * new_jt1 + new_jt2 * new_jt2;
+            if (f_sq > max_f * max_f) {
+                const float scale = max_f / std::max(std::sqrt(f_sq), 1.0e-12f);
+                new_jt1 *= scale;
+                new_jt2 *= scale;
+            }
+            const float dt1 = new_jt1 - hp.t1_impulse;
+            const float dt2 = new_jt2 - hp.t2_impulse;
+            hp.t1_impulse = new_jt1;
+            hp.t2_impulse = new_jt2;
+            if (dt1 != 0.0f || dt2 != 0.0f)
+                apply_local(hp.ra, hp.rb, tangent1 * dt1 + tangent2 * dt2);
         }
-        const float dt1 = new_jt1 - hp.t1_impulse;
-        const float dt2 = new_jt2 - hp.t2_impulse;
-        hp.t1_impulse = new_jt1;
-        hp.t2_impulse = new_jt2;
+    } else {
+        for (int k = 0; k < c.count; ++k) {
+            auto &hp = points_.hot[c.point_begin + static_cast<std::size_t>(k)];
+            const Vec3 rv = (vb + wb.cross(hp.rb)) - (va + wa.cross(hp.ra));
+            const float vn = rv.dot(normal);
+            const float bias = use_bias ? hp.bias : 0.0f;
+            float dn = -hp.normal_mass * hp.mass_scale * (vn - bias) - hp.impulse_scale * hp.normal_impulse;
+            const float old_jn = hp.normal_impulse;
+            const float new_jn = std::max(old_jn + dn, 0.0f);
+            dn = new_jn - old_jn;
+            hp.normal_impulse = new_jn;
 
-        if (dt1 != 0.0f || dt2 != 0.0f) {
-            apply_solver_impulse(ba, bb, hp.ra, hp.rb, c.tangent1 * dt1 + c.tangent2 * dt2);
+            if (dn != 0.0f) {
+                apply_local(hp.ra, hp.rb, normal * dn);
+                max_dv = std::max(max_dv, std::abs(dn) * (ba.inv_mass + bb.inv_mass));
+            }
+
+            if ((new_jn == 0.0f || friction == 0.0f) && hp.t1_impulse == 0.0f && hp.t2_impulse == 0.0f)
+                continue;
+            const Vec3 rv2 = (vb + wb.cross(hp.rb)) - (va + wa.cross(hp.ra));
+            const float vt1 = rv2.dot(tangent1);
+            const float vt2 = rv2.dot(tangent2);
+
+            float new_jt1 = hp.t1_impulse - hp.t1_mass * vt1;
+            float new_jt2 = hp.t2_impulse - hp.t2_mass * vt2;
+            const float max_f = friction * new_jn;
+            const float f_sq = new_jt1 * new_jt1 + new_jt2 * new_jt2;
+            if (f_sq > max_f * max_f) {
+                const float scale = max_f / std::max(std::sqrt(f_sq), 1.0e-12f);
+                new_jt1 *= scale;
+                new_jt2 *= scale;
+            }
+            const float dt1 = new_jt1 - hp.t1_impulse;
+            const float dt2 = new_jt2 - hp.t2_impulse;
+            hp.t1_impulse = new_jt1;
+            hp.t2_impulse = new_jt2;
+
+            if (dt1 != 0.0f || dt2 != 0.0f) {
+                apply_local(hp.ra, hp.rb, tangent1 * dt1 + tangent2 * dt2);
+            }
         }
+    }
+
+    if (mov_a) {
+        ba.vx = va.x; ba.vy = va.y; ba.vz = va.z;
+        ba.wx = wa.x; ba.wy = wa.y; ba.wz = wa.z;
+    }
+    if (mov_b) {
+        bb.vx = vb.x; bb.vy = vb.y; bb.vz = vb.z;
+        bb.wx = wb.x; bb.wy = wb.y; bb.wz = wb.z;
     }
     return max_dv;
 }

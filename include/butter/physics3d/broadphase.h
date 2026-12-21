@@ -447,4 +447,235 @@ class DynamicTree {
     }
 };
 
+// Compact SAH-built 3D static BVH for large static worlds and fast queries.
+class StaticBvh3D {
+  public:
+    struct Leaf {
+        AABB bounds{};
+        Vec3 center{};
+        std::uint32_t body{0};
+        std::uint32_t fixture{0xffffffffu};
+    };
+    struct Node {
+        AABB bounds{};
+        std::uint32_t first{0};
+        std::uint32_t second{0};
+        std::uint32_t count{0};
+    };
+
+    void clear() {
+        nodes_.clear();
+        leaves_.clear();
+    }
+    bool empty() const { return nodes_.empty(); }
+    std::size_t leaf_count() const { return leaves_.size(); }
+    std::size_t node_count() const { return nodes_.size(); }
+
+    void build(std::vector<Leaf> leaves) {
+        nodes_.clear();
+        leaves_ = std::move(leaves);
+        if (leaves_.empty())
+            return;
+        nodes_.reserve(leaves_.size() * 2);
+        build_recursive(0, static_cast<std::uint32_t>(leaves_.size()));
+    }
+
+    template <class Callback>
+    void query(const AABB &area, Callback &&callback) const {
+        if (nodes_.empty())
+            return;
+        std::uint32_t stack[64];
+        std::vector<std::uint32_t> spill;
+        std::size_t top = 0;
+        stack[top++] = 0;
+        while (top > 0 || !spill.empty()) {
+            const std::uint32_t idx = !spill.empty() ? spill.back() : stack[--top];
+            if (!spill.empty()) spill.pop_back();
+            const Node &n = nodes_[idx];
+            if (!n.bounds.overlaps(area))
+                continue;
+            if (n.count > 0) {
+                for (std::uint32_t k = 0; k < n.count; ++k) {
+                    const Leaf &leaf = leaves_[n.first + k];
+                    if (leaf.bounds.overlaps(area))
+                        callback(leaf.body, leaf.fixture);
+                }
+                continue;
+            }
+            if (top + 2 <= 64) {
+                stack[top++] = n.second;
+                stack[top++] = n.first;
+            } else {
+                spill.push_back(n.second);
+                spill.push_back(n.first);
+            }
+        }
+    }
+
+    template <class Callback>
+    void raycast_clipped(Vec3 origin, Vec3 dir, float limit, Callback &&callback) const {
+        if (nodes_.empty() || limit < 0.0f)
+            return;
+        Vec3 inv{};
+        bool par[3]{};
+        for (int a = 0; a < 3; ++a) {
+            par[a] = std::abs(dir[a]) <= 1.0e-12f;
+            inv[a] = par[a] ? 0.0f : 1.0f / dir[a];
+        }
+        auto entry = [&](const AABB &b) -> float {
+            float lo = 0.0f, hi = limit;
+            for (int a = 0; a < 3; ++a) {
+                if (par[a]) {
+                    if (origin[a] < b.min[a] || origin[a] > b.max[a]) return -1.0f;
+                } else {
+                    const float t0 = (b.min[a] - origin[a]) * inv[a];
+                    const float t1 = (b.max[a] - origin[a]) * inv[a];
+                    lo = std::max(lo, std::min(t0, t1));
+                    hi = std::min(hi, std::max(t0, t1));
+                    if (lo > hi) return -1.0f;
+                }
+            }
+            return lo;
+        };
+        const float root_t = entry(nodes_[0].bounds);
+        if (root_t < 0.0f)
+            return;
+        struct Pending { std::uint32_t id; float t; };
+        Pending stack[64];
+        std::vector<Pending> spill;
+        std::size_t count = 0;
+        Pending cur{0, root_t};
+        for (;;) {
+            if (cur.t <= limit) {
+                const Node &n = nodes_[cur.id];
+                if (n.count > 0) {
+                    for (std::uint32_t k = 0; k < n.count; ++k) {
+                        const Leaf &leaf = leaves_[n.first + k];
+                        const float lt = entry(leaf.bounds);
+                        if (lt < 0.0f || lt > limit) continue;
+                        limit = std::min(limit, callback(leaf.body, leaf.fixture, lt));
+                    }
+                } else {
+                    const float l = entry(nodes_[n.first].bounds);
+                    const float r = entry(nodes_[n.second].bounds);
+                    if (l >= 0.0f && (r < 0.0f || l <= r)) {
+                        if (r >= 0.0f) {
+                            if (count < 64) stack[count++] = {n.second, r};
+                            else spill.push_back({n.second, r});
+                        }
+                        cur = {n.first, l};
+                        continue;
+                    }
+                    if (r >= 0.0f) {
+                        if (l >= 0.0f) {
+                            if (count < 64) stack[count++] = {n.first, l};
+                            else spill.push_back({n.first, l});
+                        }
+                        cur = {n.second, r};
+                        continue;
+                    }
+                }
+            }
+            if (!spill.empty()) {
+                cur = spill.back();
+                spill.pop_back();
+            } else if (count > 0) {
+                cur = stack[--count];
+            } else {
+                return;
+            }
+        }
+    }
+
+  private:
+    static constexpr std::uint32_t kLeafMax = 2;
+
+    std::uint32_t build_recursive(std::uint32_t begin, std::uint32_t end) {
+        const std::uint32_t idx = static_cast<std::uint32_t>(nodes_.size());
+        nodes_.emplace_back();
+        AABB bounds = leaves_[begin].bounds;
+        AABB cbounds{leaves_[begin].center, leaves_[begin].center};
+        for (std::uint32_t i = begin + 1; i < end; ++i) {
+            bounds = merged(bounds, leaves_[i].bounds);
+            cbounds.encapsulate(leaves_[i].center);
+        }
+        nodes_[idx].bounds = bounds;
+        const std::uint32_t count = end - begin;
+        if (count <= kLeafMax) {
+            nodes_[idx].first = begin;
+            nodes_[idx].count = count;
+            return idx;
+        }
+        const Vec3 ext = cbounds.max - cbounds.min;
+        int axis = ext.y > ext.x ? 1 : 0;
+        if (ext.z > ext[axis]) axis = 2;
+        std::uint32_t mid = begin + count / 2;
+        if (ext[axis] > 1.0e-6f) {
+            constexpr int kBins = 8;
+            struct Bin {
+                AABB box = AABB::empty();
+                std::uint32_t count{0};
+            };
+            Bin bins[kBins]{};
+            const float scale = float(kBins) / ext[axis];
+            const float base = cbounds.min[axis];
+            for (std::uint32_t i = begin; i < end; ++i) {
+                int b = std::clamp(int((leaves_[i].center[axis] - base) * scale), 0, kBins - 1);
+                bins[b].box = bins[b].count ? merged(bins[b].box, leaves_[i].bounds) : leaves_[i].bounds;
+                ++bins[b].count;
+            }
+            float left_area[kBins - 1]{};
+            std::uint32_t left_count[kBins - 1]{};
+            AABB acc = AABB::empty();
+            std::uint32_t acc_n = 0;
+            for (int i = 0; i < kBins - 1; ++i) {
+                if (bins[i].count) {
+                    acc = acc_n ? merged(acc, bins[i].box) : bins[i].box;
+                    acc_n += bins[i].count;
+                }
+                left_area[i] = acc_n ? surface_area(acc) : 0.0f;
+                left_count[i] = acc_n;
+            }
+            float best_cost = std::numeric_limits<float>::max();
+            int best_split = -1;
+            acc = AABB::empty();
+            acc_n = 0;
+            for (int i = kBins - 1; i >= 1; --i) {
+                if (bins[i].count) {
+                    acc = acc_n ? merged(acc, bins[i].box) : bins[i].box;
+                    acc_n += bins[i].count;
+                }
+                if (left_count[i - 1] > 0 && acc_n > 0) {
+                    const float cost = left_area[i - 1] * float(left_count[i - 1]) +
+                                       surface_area(acc) * float(acc_n);
+                    if (cost < best_cost) {
+                        best_cost = cost;
+                        best_split = i;
+                    }
+                }
+            }
+            if (best_split > 0) {
+                const float pos = base + ext[axis] * (float(best_split) / float(kBins));
+                auto it = std::partition(leaves_.begin() + begin, leaves_.begin() + end,
+                                         [&](const Leaf &l) { return l.center[axis] < pos; });
+                mid = static_cast<std::uint32_t>(it - leaves_.begin());
+            }
+            if (mid == begin || mid == end) {
+                mid = begin + count / 2;
+                std::nth_element(leaves_.begin() + begin, leaves_.begin() + mid, leaves_.begin() + end,
+                                 [axis](const Leaf &a, const Leaf &b) { return a.center[axis] < b.center[axis]; });
+            }
+        }
+        const std::uint32_t left = build_recursive(begin, mid);
+        const std::uint32_t right = build_recursive(mid, end);
+        nodes_[idx].first = left;
+        nodes_[idx].second = right;
+        nodes_[idx].count = 0;
+        return idx;
+    }
+
+    std::vector<Node> nodes_;
+    std::vector<Leaf> leaves_;
+};
+
 } // namespace butter::physics3d

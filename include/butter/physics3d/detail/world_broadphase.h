@@ -75,6 +75,7 @@ struct Constraint {
     int count{0};
     std::size_t point_begin{0};
     bool active{true};
+    bool sphere_sphere{false};
 };
 
 struct SolverIsland {

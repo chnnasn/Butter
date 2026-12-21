@@ -5,7 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace butter::physics3d {
@@ -87,44 +87,60 @@ struct CachedContact {
     std::uint64_t last_epoch{0};
 };
 
+// Open-addressed flat contact cache matching physics2d::detail::FlatContactCache:
+// eliminates per-entry heap node allocations and pointer chasing in dense 3D scenes.
 class ContactCache {
   public:
+    enum : std::uint8_t { Empty = 0, Tombstone = 1, Occupied = 2 };
+    struct Slot {
+        ContactKey key{};
+        CachedContact value{};
+        std::uint8_t state{Empty};
+    };
+
     void clear() {
-        map_.clear();
-        recycled_.clear();
+        slots_.clear();
+        size_ = 0;
+        tombstones_ = 0;
     }
-    std::size_t size() const { return map_.size(); }
+    std::size_t size() const { return size_; }
 
     CachedContact *find(const ContactKey &key) {
-        const auto it = map_.find(key);
-        return it == map_.end() ? nullptr : &it->second;
+        auto *slot = find_slot(key);
+        return slot ? &slot->value : nullptr;
     }
     const CachedContact *find(const ContactKey &key) const {
-        const auto it = map_.find(key);
-        return it == map_.end() ? nullptr : &it->second;
+        return const_cast<ContactCache *>(this)->find(key);
     }
 
     CachedContact &upsert(const ContactKey &key) {
-        if (recycled_.empty()) return map_[key];
-        const auto existing = map_.find(key);
-        if (existing != map_.end()) return existing->second;
-        auto node = std::move(recycled_.back());
-        recycled_.pop_back();
-        node.key() = key;
-        node.mapped() = {};
-        return map_.insert(std::move(node)).position->second;
+        if (auto *slot = find_slot(key))
+            return slot->value;
+        if (slots_.empty())
+            grow(64);
+        else if ((size_ + tombstones_ + 1) * 10 >= slots_.size() * 7)
+            grow((size_ + 1) * 10 >= slots_.size() * 7 ? slots_.size() * 2 : slots_.size());
+        return insert(key).value;
     }
 
     void erase(const ContactKey &key) {
-        const auto it = map_.find(key);
-        if (it != map_.end()) recycled_.push_back(map_.extract(it));
+        if (auto *slot = find_slot(key)) {
+            slot->state = Tombstone;
+            slot->value = CachedContact{};
+            --size_;
+            ++tombstones_;
+        }
     }
 
     template <class Pred>
     void erase_if(Pred &&pred) {
-        for (auto it = map_.begin(); it != map_.end();) {
-            auto entry = it++;
-            if (pred(entry->first, entry->second)) recycled_.push_back(map_.extract(entry));
+        for (Slot &slot : slots_) {
+            if (slot.state == Occupied && pred(slot.key, slot.value)) {
+                slot.state = Tombstone;
+                slot.value = CachedContact{};
+                --size_;
+                ++tombstones_;
+            }
         }
     }
 
@@ -133,9 +149,83 @@ class ContactCache {
     }
 
   private:
-    using Map = std::unordered_map<ContactKey, CachedContact, ContactKeyHash>;
-    Map map_;
-    std::vector<Map::node_type> recycled_;
+    static std::uint64_t hash_key(const ContactKey &k) noexcept {
+        std::uint64_t h = 1469598103934665603ull;
+        for (auto v : k) {
+            h ^= static_cast<std::uint64_t>(v);
+            h *= 1099511628211ull;
+        }
+        h ^= h >> 29;
+        h *= 0xbf58476d1ce4e5b9ull;
+        h ^= h >> 32;
+        return h;
+    }
+    std::size_t slot_of(const ContactKey &k) const noexcept {
+        return static_cast<std::size_t>(hash_key(k) & (slots_.size() - 1));
+    }
+    Slot *find_slot(const ContactKey &key) {
+        if (slots_.empty())
+            return nullptr;
+        std::size_t idx = slot_of(key);
+        const std::size_t mask = slots_.size() - 1;
+        for (std::size_t probe = 0; probe < slots_.size(); ++probe) {
+            Slot &s = slots_[idx];
+            if (s.state == Empty)
+                return nullptr;
+            if (s.state == Occupied && s.key == key)
+                return &s;
+            idx = (idx + 1) & mask;
+        }
+        return nullptr;
+    }
+    Slot &insert(const ContactKey &key) {
+        std::size_t idx = slot_of(key);
+        const std::size_t mask = slots_.size() - 1;
+        Slot *reusable = nullptr;
+        for (;;) {
+            Slot &s = slots_[idx];
+            if (s.state == Occupied) {
+                if (s.key == key)
+                    return s;
+            } else if (s.state == Tombstone) {
+                if (!reusable)
+                    reusable = &s;
+            } else {
+                break;
+            }
+            idx = (idx + 1) & mask;
+        }
+        if (reusable) {
+            reusable->key = key;
+            reusable->value = CachedContact{};
+            reusable->state = Occupied;
+            --tombstones_;
+            ++size_;
+            return *reusable;
+        }
+        Slot &s = slots_[idx];
+        s.key = key;
+        s.value = CachedContact{};
+        s.state = Occupied;
+        ++size_;
+        return s;
+    }
+    void grow(std::size_t cap) {
+        std::vector<Slot> old = std::move(slots_);
+        slots_.assign(cap, Slot{});
+        size_ = 0;
+        tombstones_ = 0;
+        for (Slot &s : old) {
+            if (s.state == Occupied) {
+                Slot &dst = insert(s.key);
+                dst.value = std::move(s.value);
+            }
+        }
+    }
+
+    std::vector<Slot> slots_;
+    std::size_t size_{0};
+    std::size_t tombstones_{0};
 };
 
 } // namespace butter::physics3d

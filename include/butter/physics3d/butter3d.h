@@ -8,6 +8,7 @@
 #include "butter/physics3d/world.h"
 #include "butter/physics3d/constraints.h"
 #include "butter/physics3d/character.h"
+#include "butter/physics3d/query_ext.h"
 
 namespace butter::physics3d {
 using butter::Material;

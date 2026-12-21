@@ -37,11 +37,23 @@ void integrate_body_velocity(Body &b, float dt) {
 }
 
 void integrate_velocities(float dt) {
+    if (nonstatic_slots_valid_) {
+        for (std::size_t i : nonstatic_slots_)
+            integrate_body_velocity(*bodies_[i], dt);
+        return;
+    }
     for (auto &bp : bodies_)
         integrate_body_velocity(*bp, dt);
 }
 
 void clear_forces() {
+    if (nonstatic_slots_valid_) {
+        for (std::size_t i : nonstatic_slots_) {
+            bodies_[i]->force = {};
+            bodies_[i]->torque = {};
+        }
+        return;
+    }
     for (auto &bp : bodies_) {
         bp->force = {};
         bp->torque = {};
@@ -61,6 +73,11 @@ void integrate_body_position(Body &b, float dt) {
 }
 
 void integrate_positions(float dt) {
+    if (nonstatic_slots_valid_) {
+        for (std::size_t i : nonstatic_slots_)
+            integrate_body_position(*bodies_[i], dt);
+        return;
+    }
     for (auto &bp : bodies_)
         integrate_body_position(*bp, dt);
 }
@@ -711,11 +728,16 @@ void update_sleep() {
     constexpr float kAngSleepSq = 0.05f * 0.05f;
     constexpr int kSleepFrames = 30;
 
-    // Build connectivity across ALL bodies (including sleeping) via constraints + joints.
+    const bool use_sparse = nonstatic_slots_valid_ && nonstatic_slots_.size() * 2 < n;
     auto &parent = union_parents_;
-    parent.resize(n);
-    for (std::size_t i = 0; i < n; ++i)
-        parent[i] = static_cast<std::uint32_t>(i);
+    if (parent.size() < n) parent.resize(n);
+    if (use_sparse) {
+        for (std::size_t i : nonstatic_slots_)
+            parent[i] = static_cast<std::uint32_t>(i);
+    } else {
+        for (std::size_t i = 0; i < n; ++i)
+            parent[i] = static_cast<std::uint32_t>(i);
+    }
     auto find_root = [&](std::uint32_t x) {
         while (parent[x] != x) { parent[x] = parent[parent[x]]; x = parent[x]; }
         return x;
@@ -734,10 +756,23 @@ void update_sleep() {
             unite(j->a->slot, j->b->slot);
 
     auto &groups = sleep_groups_workspace_;
-    groups.assign(n, {});
-    for (std::size_t i = 0; i < n; ++i) {
+    if (use_sparse) {
+        if (groups.size() < n) groups.resize(n);
+        for (std::size_t i : nonstatic_slots_) groups[i] = {};
+    } else {
+        groups.assign(n, {});
+    }
+    auto visit_dynamic = [&](auto &&fn) {
+        if (use_sparse) {
+            for (std::size_t i : nonstatic_slots_)
+                if (bodies_[i]->type == BodyType::Dynamic) fn(i);
+        } else {
+            for (std::size_t i = 0; i < n; ++i)
+                if (bodies_[i]->type == BodyType::Dynamic) fn(i);
+        }
+    };
+    visit_dynamic([&](std::size_t i) {
         Body &b = *bodies_[i];
-        if (b.type != BodyType::Dynamic) continue;
         const auto root = find_root(static_cast<std::uint32_t>(i));
         parent[i] = root;
         auto &g = groups[root];
@@ -753,18 +788,27 @@ void update_sleep() {
             if (!b.sleeping) ++b.sleep_counter;
             g.min_counter = std::min(g.min_counter, b.sleep_counter);
         }
-    }
+    });
 
     std::size_t awake_count = 0, sleep_groups = 0, moving_groups = 0;
-    for (const auto &g : groups) {
-        if (!g.count) continue;
-        if (!g.all_quiet) { ++moving_groups; awake_count += g.count; }
-        else if (!g.any_awake || g.min_counter >= kSleepFrames) ++sleep_groups;
-        else { ++step_statistics_.settling_groups; awake_count += g.count; }
+    if (use_sparse) {
+        for (std::size_t i : nonstatic_slots_) {
+            const auto &g = groups[i];
+            if (!g.count) continue;
+            if (!g.all_quiet) { ++moving_groups; awake_count += g.count; }
+            else if (!g.any_awake || g.min_counter >= kSleepFrames) ++sleep_groups;
+            else { ++step_statistics_.settling_groups; awake_count += g.count; }
+        }
+    } else {
+        for (const auto &g : groups) {
+            if (!g.count) continue;
+            if (!g.all_quiet) { ++moving_groups; awake_count += g.count; }
+            else if (!g.any_awake || g.min_counter >= kSleepFrames) ++sleep_groups;
+            else { ++step_statistics_.settling_groups; awake_count += g.count; }
+        }
     }
-    for (std::size_t i = 0; i < n; ++i) {
+    visit_dynamic([&](std::size_t i) {
         Body &b = *bodies_[i];
-        if (b.type != BodyType::Dynamic) continue;
         const auto &g = groups[parent[i]];
         if (!g.all_quiet) {
             b.sleeping = false;
@@ -774,7 +818,7 @@ void update_sleep() {
             b.velocity = {};
             b.angular_velocity = {};
         }
-    }
+    });
 
     step_statistics_.awake_bodies = awake_count;
     step_statistics_.sleep_groups = sleep_groups;

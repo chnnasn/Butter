@@ -112,8 +112,8 @@ void assemble_constraint_from_manifold(std::size_t ia, std::size_t ib,
     const float rest_thresh = std::min(fa ? fa->restitution_threshold : 1.0f,
                                        fb ? fb->restitution_threshold : 1.0f);
 
-    float friction = std::sqrt(std::max(0.0f, ma.friction * mb.friction));
-    float restitution = std::max(ma.restitution, mb.restitution);
+    float friction = Material::combine_friction(ma, mb);
+    float restitution = Material::combine_restitution(ma, mb);
 
     if (on_pre_solve) {
         PreSolveContact pre{};
@@ -151,6 +151,15 @@ void assemble_constraint_from_manifold(std::size_t ia, std::size_t ib,
     c.count = manifold.count;
     c.point_begin = points_.hot.size();
     c.active = (a.is_dynamic() || b.is_dynamic());
+    {
+        const Shape &sa = fa ? fa->shape : a.shape;
+        const Shape &sb = fb ? fb->shape : b.shape;
+        const bool zero_off = a.local_center == Vec3{} && b.local_center == Vec3{} &&
+                              (!fa || fa->local.position == Vec3{}) &&
+                              (!fb || fb->local.position == Vec3{});
+        c.sphere_sphere = zero_off && manifold.count == 1 &&
+                          std::holds_alternative<Sphere>(sa) && std::holds_alternative<Sphere>(sb);
+    }
 
     const ContactSoftness soft = ContactSoftness::make(config_.contact_hertz, config_.contact_damping_ratio, dt);
     const Vec3 com_a = a.center_of_mass();
@@ -295,12 +304,29 @@ void build_contacts(float dt, bool emit_events, bool reuse_topology = true) {
     if (empty_graph) {
         unchanged = false;
     } else if (reusable) {
+        const bool sparse_stamps = !config_.track_direct_field_writes && nonstatic_slots_valid_ &&
+                                   contact_stamps_valid_ && contact_body_stamps_.size() == bodies_.size();
         contact_body_stamps_.resize(bodies_.size());
-        for (std::size_t i = 0; i < bodies_.size(); ++i) {
-            const auto hash = contact_properties(i);
-            auto &stamp = contact_body_stamps_[i];
-            unchanged = unchanged && same_transform(stamp.pose, bodies_[i]->transform) && stamp.properties == hash;
-            stamp = {bodies_[i]->transform, hash};
+        if (sparse_stamps) {
+            auto check_slot = [&](std::size_t i) {
+                const auto hash = contact_properties(i);
+                auto &stamp = contact_body_stamps_[i];
+                unchanged = unchanged && same_transform(stamp.pose, bodies_[i]->transform) && stamp.properties == hash;
+                stamp = {bodies_[i]->transform, hash};
+            };
+            for (std::size_t i : nonstatic_slots_) check_slot(i);
+            if (external_mutations_) {
+                for (std::uint32_t s : external_mutations_->slots)
+                    if (s < bodies_.size() && bodies_[s]->is_static())
+                        check_slot(s);
+            }
+        } else {
+            for (std::size_t i = 0; i < bodies_.size(); ++i) {
+                const auto hash = contact_properties(i);
+                auto &stamp = contact_body_stamps_[i];
+                unchanged = unchanged && same_transform(stamp.pose, bodies_[i]->transform) && stamp.properties == hash;
+                stamp = {bodies_[i]->transform, hash};
+            }
         }
     }
     contact_stamps_valid_ = reusable && !empty_graph;
@@ -350,8 +376,27 @@ void build_contacts(float dt, bool emit_events, bool reuse_topology = true) {
             ++step_statistics_.fixture_pairs;
             if ((ma & gb) == 0 || (mb & ga) == 0)
                 return;
-            if (contact_filter && fa && fb && !contact_filter(*fa, *fb))
-                return;
+            if (contact_filter) {
+                Fixture view_a, view_b;
+                const Fixture *efa = fa;
+                const Fixture *efb = fb;
+                if (!efa) {
+                    view_a.body = &a;
+                    view_a.collision_group = ga;
+                    view_a.collision_mask = ma;
+                    view_a.trigger = trig_a;
+                    efa = &view_a;
+                }
+                if (!efb) {
+                    view_b.body = &b;
+                    view_b.collision_group = gb;
+                    view_b.collision_mask = mb;
+                    view_b.trigger = trig_b;
+                    efb = &view_b;
+                }
+                if (!contact_filter(*efa, *efb))
+                    return;
+            }
             // AABB corners can overlap even when the spheres have a
             // positive gap. Cull these pairs before cache lookup and GJK,
             // retaining the speculative band and its existing warm start.

@@ -136,6 +136,24 @@ struct DistanceJoint {
     float damping_ratio{0.7f};
     bool collide_connected{true};
     bool enabled{true};
+    std::uint64_t user_data{};
+    // Breakable joint state & thresholds (0 = unbreakable).
+    float break_force{0.0f};
+    float break_torque{0.0f};
+    float damage{0.0f};
+    float max_damage{0.0f};
+    bool broken{false};
+    float last_torque_impulse{0.0f};
+
+    DistanceJoint &set_break_force(float f) noexcept { break_force = std::max(0.0f, f); return *this; }
+    DistanceJoint &set_break_torque(float t) noexcept { break_torque = std::max(0.0f, t); return *this; }
+    DistanceJoint &set_max_damage(float d) noexcept { max_damage = std::max(0.0f, d); return *this; }
+    virtual float reaction_force(float dt) const noexcept {
+        return dt > 0.0f ? std::abs(accumulated_impulse) / dt : 0.0f;
+    }
+    virtual float reaction_torque(float dt) const noexcept {
+        return dt > 0.0f ? std::abs(last_torque_impulse) / dt : 0.0f;
+    }
 
     // Cached solver state
     float accumulated_impulse{0.0f};

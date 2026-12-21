@@ -2,6 +2,7 @@
 
 #include <span>
 
+#include "butter/core/collision_matrix.h"
 #include "butter/material.h"
 #include "butter/physics3d/broadphase.h"
 #include "butter/physics3d/ccd.h"
@@ -173,12 +174,27 @@ class World {
         }
     };
 
+    struct JointBreakEvent {
+        DistanceJoint *joint{};
+        Body *body_a{};
+        Body *body_b{};
+        float force{0.0f};
+        float torque{0.0f};
+    };
+
     // Callbacks (exact parity with physics2d::World)
     std::function<void(PreSolveContact &)> on_pre_solve;
     std::function<void(const PostSolveContact &)> on_post_solve;
     std::function<bool(const Fixture &, const Fixture &)> contact_filter;
     std::function<void(Fixture &, Fixture &, bool)> on_contact;
     std::function<void(Body &, Body &, bool)> on_trigger;
+    std::function<void(const JointBreakEvent &)> on_joint_break;
+
+    core::CollisionMatrix &collision_matrix() noexcept { return collision_matrix_; }
+    const core::CollisionMatrix &collision_matrix() const noexcept { return collision_matrix_; }
+    void enable_collision_matrix_filter() {
+        contact_filter = collision_matrix_.as_contact_filter<Fixture>();
+    }
 
     World() : World(Config{}) {}
     explicit World(const Config &config)
@@ -194,8 +210,28 @@ class World {
     const StepStatistics &step_statistics() const { return step_statistics_; }
     const CcdStatistics &ccd_statistics() const { return ccd_statistics_; }
     double simulation_time() const { return simulation_time_; }
+    void set_simulation_time(double t) noexcept { simulation_time_ = t; }
     std::size_t body_count() const { return bodies_.size(); }
     std::size_t joint_count() const { return joints_.size(); }
+    template <class Fn> void for_each_body(Fn &&fn) {
+        for (auto &b : bodies_) fn(*b);
+    }
+    template <class Fn> void for_each_body(Fn &&fn) const {
+        for (const auto &b : bodies_) fn(*b);
+    }
+    template <class Fn> void for_each_joint(Fn &&fn) const {
+        for (const auto &j : joints_) if (j) fn(*j);
+    }
+    void invalidate_cached_contacts_for_restore() {
+        contact_cache_.clear();
+        constraints_.clear();
+        active_constraints_.clear();
+        points_.clear();
+        contacts_stale_ = true;
+        broadphase_dirty_ = true;
+        solver_islands_valid_ = false;
+        all_sleeping_ = false;
+    }
     std::size_t broadphase_candidate_count() const { return broadphase_candidate_count_; }
 
     double total_active_normal_impulse() const {
@@ -235,6 +271,18 @@ class World {
     }
     const Body *body(BodyId handle) const {
         return alive(handle) ? identities_[handle.index].body : nullptr;
+    }
+    Body *body_by_identity(std::uint32_t identity_slot) {
+        return identity_slot < identities_.size() ? identities_[identity_slot].body : nullptr;
+    }
+    const Body *body_by_identity(std::uint32_t identity_slot) const {
+        return identity_slot < identities_.size() ? identities_[identity_slot].body : nullptr;
+    }
+    Body *body_at(std::size_t slot) {
+        return slot < bodies_.size() ? bodies_[slot].get() : nullptr;
+    }
+    const Body *body_at(std::size_t slot) const {
+        return slot < bodies_.size() ? bodies_[slot].get() : nullptr;
     }
 
     bool alive(BodyId handle) const {
@@ -613,18 +661,27 @@ class World {
             sleep_body_count_ == bodies_.size() && sleep_constraint_count_ == constraints_.size() &&
             sleep_joint_count_ == 0 && window == built_dt_ && !built_with_filter_) {
             bool still_stationary = true;
-            for (const auto &p : bodies_) {
-                if (p->type == BodyType::Dynamic) {
-                    if (!p->sleeping || p->force.length_squared() != 0.0f || p->torque.length_squared() != 0.0f ||
-                        p->velocity.length_squared() != 0.0f || p->angular_velocity.length_squared() != 0.0f) {
+            auto check_stationary = [&](const Body &b) {
+                if (b.type == BodyType::Dynamic) {
+                    if (!b.sleeping || b.force.length_squared() != 0.0f || b.torque.length_squared() != 0.0f ||
+                        b.velocity.length_squared() != 0.0f || b.angular_velocity.length_squared() != 0.0f) {
                         still_stationary = false;
-                        break;
                     }
-                } else if (p->type == BodyType::Kinematic) {
-                    if (p->velocity.length_squared() != 0.0f || p->angular_velocity.length_squared() != 0.0f) {
+                } else if (b.type == BodyType::Kinematic) {
+                    if (b.velocity.length_squared() != 0.0f || b.angular_velocity.length_squared() != 0.0f) {
                         still_stationary = false;
-                        break;
                     }
+                }
+            };
+            if (nonstatic_slots_valid_) {
+                for (std::size_t idx : nonstatic_slots_) {
+                    check_stationary(*bodies_[idx]);
+                    if (!still_stationary) break;
+                }
+            } else {
+                for (const auto &p : bodies_) {
+                    check_stationary(*p);
+                    if (!still_stationary) break;
                 }
             }
             if (still_stationary) {
@@ -654,6 +711,8 @@ class World {
 
         if (on_post_solve)
             dispatch_post_solve();
+
+        evaluate_breakable_joints(window);
 
         const auto sleep_start = detail_clock();
         update_sleep();
@@ -746,6 +805,28 @@ class World {
         return overlap_shape_impl(shape, transform, true, filter);
     }
 
+    struct BodySets {
+        std::vector<std::uint32_t> active;
+        std::vector<std::uint32_t> sleeping;
+        std::vector<std::uint32_t> kinematic;
+        std::vector<std::uint32_t> static_bodies;
+        std::vector<std::uint32_t> dirty;
+    };
+    BodySets body_sets() const {
+        BodySets sets;
+        for (std::size_t i = 0; i < bodies_.size(); ++i) {
+            const Body &b = *bodies_[i];
+            const auto slot = static_cast<std::uint32_t>(i);
+            if (b.type == BodyType::Static) sets.static_bodies.push_back(slot);
+            else if (b.type == BodyType::Kinematic) sets.kinematic.push_back(slot);
+            else if (b.sleeping) sets.sleeping.push_back(slot);
+            else sets.active.push_back(slot);
+        }
+        for (std::size_t s : dirty_bodies_)
+            sets.dirty.push_back(static_cast<std::uint32_t>(s));
+        return sets;
+    }
+
     // Read-only rendering interpolation between previous and current step poses (position Lerp + Quat Slerp).
     Transform sample_transform(const Body &body, float alpha) const {
         const float t = std::clamp(alpha, 0.0f, 1.0f);
@@ -782,6 +863,7 @@ class World {
         }
         Body &ref = *body;
         bodies_.push_back(std::move(body));
+        nonstatic_slots_valid_ = false;
         broadphase_dirty_ = true;
         all_sleeping_ = false;
         solver_islands_valid_ = false;
@@ -799,6 +881,43 @@ class World {
 #undef BUTTER_PHYSICS3D_WORLD_IMPL
 
     Config config_{};
+    core::CollisionMatrix collision_matrix_{};
+    void evaluate_breakable_joints(float dt) {
+        if (joints_.empty() || dt <= 0.0f)
+            return;
+        bool any_broken = false;
+        for (auto &jp : joints_) {
+            if (!jp || !jp->enabled || jp->broken) continue;
+            if (jp->break_force <= 0.0f && jp->break_torque <= 0.0f) continue;
+            const float rf = jp->reaction_force(dt);
+            const float rt = jp->reaction_torque(dt);
+            const float excess_f = (jp->break_force > 0.0f && rf > jp->break_force) ? (rf - jp->break_force) : 0.0f;
+            const float excess_t = (jp->break_torque > 0.0f && rt > jp->break_torque) ? (rt - jp->break_torque) : 0.0f;
+            if (excess_f > 0.0f || excess_t > 0.0f) {
+                if (jp->max_damage > 0.0f) {
+                    jp->damage += (excess_f + excess_t) * dt;
+                    if (jp->damage < jp->max_damage) continue;
+                }
+                jp->broken = true;
+                jp->enabled = false;
+                any_broken = true;
+                if (on_joint_break)
+                    on_joint_break(JointBreakEvent{jp.get(), jp->a, jp->b, rf, rt});
+            }
+        }
+        if (any_broken) {
+            for (auto &jp : joints_) {
+                if (jp && jp->broken) {
+                    if (jp->a) wake_neighbors(*jp->a);
+                    if (jp->b) wake_neighbors(*jp->b);
+                }
+            }
+            std::erase_if(joints_, [](const auto &p) { return !p || p->broken; });
+            joint_filter_dirty_ = true;
+            solver_islands_valid_ = false;
+            all_sleeping_ = false;
+        }
+    }
     std::shared_ptr<std::uint64_t> world_identity_;
     std::unique_ptr<MutationLog> external_mutations_;
     std::vector<std::unique_ptr<Body>> bodies_;
