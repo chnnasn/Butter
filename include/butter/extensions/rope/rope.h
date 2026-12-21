@@ -12,10 +12,25 @@
 
 namespace butter::extensions {
 
+struct Rope2DConfig {
+    int substeps{4};
+    int constraint_iterations{8};
+    float stretch_compliance{0.0f};
+    float bend_compliance{0.01f};
+    float damping{0.01f};
+    float thickness{0.05f};
+    float max_tension{0.0f}; // 0 = unbreakable
+    bool world_collision{false};
+    bool self_collision{false};
+    math::Vec2 gravity{0.0f, -9.81f};
+};
+
 // XPBD 2D Rope supporting stretch, bending, dynamic body attachments, world collision,
 // self-collision, tension limits / breaking, and dynamic reel-in / reel-out.
 class Rope2D {
   public:
+    using Config = Rope2DConfig;
+
     struct Particle {
         math::Vec2 position{};
         math::Vec2 prev_position{};
@@ -32,19 +47,6 @@ class Rope2D {
         float rest_length{0.25f};
         float last_tension{0.0f};
         bool broken{false};
-    };
-
-    struct Config {
-        int substeps{4};
-        int constraint_iterations{8};
-        float stretch_compliance{0.0f};
-        float bend_compliance{0.01f};
-        float damping{0.01f};
-        float thickness{0.05f};
-        float max_tension{0.0f}; // 0 = unbreakable
-        bool world_collision{false};
-        bool self_collision{false};
-        math::Vec2 gravity{0.0f, -9.81f};
     };
 
     Config config{};
@@ -286,10 +288,25 @@ class Rope2D {
     }
 };
 
+struct Rope3DConfig {
+    int substeps{4};
+    int constraint_iterations{8};
+    float stretch_compliance{0.0f};
+    float bend_compliance{0.01f};
+    float damping{0.01f};
+    float thickness{0.05f};
+    float max_tension{0.0f};
+    bool world_collision{false};
+    bool self_collision{false};
+    math::Vec3 gravity{0.0f, -9.81f, 0.0f};
+};
+
 // XPBD 3D Rope supporting stretch, bending, dynamic body attachments, world collision,
 // self-collision, tension breaking, and dynamic reel-in / reel-out.
 class Rope3D {
   public:
+    using Config = Rope3DConfig;
+
     struct Particle {
         math::Vec3 position{};
         math::Vec3 prev_position{};
@@ -306,19 +323,6 @@ class Rope3D {
         float rest_length{0.25f};
         float last_tension{0.0f};
         bool broken{false};
-    };
-
-    struct Config {
-        int substeps{4};
-        int constraint_iterations{8};
-        float stretch_compliance{0.0f};
-        float bend_compliance{0.01f};
-        float damping{0.01f};
-        float thickness{0.05f};
-        float max_tension{0.0f};
-        bool world_collision{false};
-        bool self_collision{false};
-        math::Vec3 gravity{0.0f, -9.81f, 0.0f};
     };
 
     Config config{};
