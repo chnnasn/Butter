@@ -493,6 +493,23 @@ static void test_trigger_only_motion_and_static_scan() {
 }
 
 // A projectile may reverse within the segment its proxy has just crossed.
+static void steady_proxy_motion() {
+    DynamicTree tree;
+    constexpr float margin = .05f;
+    const AABB start{{0, 0, 0}, {1, 1, 1}};
+    const auto id = tree.create_proxy(start, 1, margin);
+    int reinserts = 0;
+    for (int i = 1; i <= 120; ++i) {
+        const Vec3 offset{.01f * i, 0, 0};
+        const AABB box{start.min + offset, start.max + offset};
+        reinserts += tree.move_proxy(id, box, {.01f, 0, 0}, margin);
+        const auto &fat = tree.fat_bounds(id);
+        assert(contains(fat, box));
+        assert(fat.min.y == -margin && fat.max.y == 1 + margin);
+    }
+    assert(reinserts > 0 && reinserts <= 9);
+}
+
 static void test_reversing_proxy_reuses_tree_leaf() {
     DynamicTree tree;
     const AABB start{{-.2f,-.2f,-.2f},{.2f,.2f,.2f}};
@@ -512,6 +529,7 @@ static void test_reversing_proxy_reuses_tree_leaf() {
 }
 
 int main() {
+    steady_proxy_motion();
     test_reversing_proxy_reuses_tree_leaf();
     test_trigger_only_motion_and_static_scan();
     test_translating_sphere_box_features();

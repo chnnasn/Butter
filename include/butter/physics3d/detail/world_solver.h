@@ -20,9 +20,16 @@ void pack_solver_body(std::size_t i) {
     }
 }
 
-void pack_solver_bodies() {
-    solver_bodies_.resize(bodies_.size());
-    for (std::size_t i = 0; i < bodies_.size(); ++i) pack_solver_body(i);
+// Only contact islands use the packed velocities. Prepare shared static
+// and kinematic endpoints before dispatching any workers.
+void pack_contact_island(const SolverIsland &isl) {
+    if (isl.constraints.empty()) return;
+    for (const auto slot : isl.bodies) pack_solver_body(slot);
+    for (const auto ci : isl.constraints) {
+        const auto &c = constraints_[ci];
+        if (!c.a->is_dynamic()) pack_solver_body(c.body_a);
+        if (!c.b->is_dynamic()) pack_solver_body(c.body_b);
+    }
 }
 
 void unpack_solver_bodies(std::span<const std::uint32_t> indices) {
@@ -53,8 +60,9 @@ void build_solver_islands() {
     ++step_statistics_.solver_island_builds;
     std::size_t island_count = 0;
     const std::size_t n = bodies_.size();
-    if (n == 0) {
+    if (n == 0 || (active_constraints_.empty() && joints_.empty())) {
         solver_islands_ = {};
+        step_statistics_.solver_islands = 0;
         solver_islands_valid_ = true;
         return;
     }
@@ -317,6 +325,10 @@ float solve_scalar_constraint(std::size_t ci, bool use_bias) {
             max_dv = std::max(max_dv, std::abs(dn) * (ba.inv_mass + bb.inv_mass));
         }
 
+        // With a zero cone and no cached tangential impulse, the friction
+        // update is exactly zero. Cached sliding impulses must still unwind.
+        if ((new_jn == 0 || c.friction == 0) && hp.t1_impulse == 0 && hp.t2_impulse == 0)
+            continue;
         // 2. Dual-tangent Coulomb friction cone
         const Vec3 va2{ba.vx, ba.vy, ba.vz};
         const Vec3 wa2{ba.wx, ba.wy, ba.wz};
@@ -348,6 +360,14 @@ float solve_scalar_constraint(std::size_t ci, bool use_bias) {
 }
 
 void solve_island_velocities(SolverIsland &isl, float dt, int iterations, bool use_bias, bool warm_start) {
+    // Joints operate directly on Body. Without contacts there is no
+    // packed state to exchange between iterations, even when interleaved.
+    if (isl.constraints.empty()) {
+        for (auto ji : isl.joints) joints_[ji]->prepare_velocity(dt);
+        for (int iter = 0; iter < iterations; ++iter)
+            for (auto ji : isl.joints) joints_[ji]->solve_velocity(dt);
+        return;
+    }
     // Prepare joints in this island (operates directly on Body velocities).
     if (!isl.joints.empty()) {
         unpack_solver_bodies(isl.bodies);
@@ -452,7 +472,10 @@ void solve_velocities(float dt, int iterations, bool use_bias, bool warm_start) 
         return;
     }
 
-    pack_solver_bodies();
+    if (!active_constraints_.empty()) {
+        solver_bodies_.resize(bodies_.size());
+        for (const auto &isl : solver_islands_) pack_contact_island(isl);
+    }
 
     // Optional analytic support-load warm-start seeding for cold stacks.
     if (warm_start && config_.adaptive.analytic_load_warmstart) {
@@ -500,9 +523,10 @@ void solve_positions_subset(std::span<const std::size_t> constraint_indices,
             const float imb = b.is_dynamic() ? b.inverse_mass : 0.0f;
             if (ima + imb <= 0.0f)
                 continue;
-            const Mat3 inv_ia = cached_inverse_inertia(a);
-            const Mat3 inv_ib = cached_inverse_inertia(b);
-
+            // Fetch inertia only for a correction. All points in a
+            // manifold use the tensors from before its first correction.
+            Mat3 inv_ia, inv_ib;
+            bool have_inertia = false;
             for (int k = 0; k < c.count; ++k) {
                 const auto &cp = points_.cold[c.point_begin + static_cast<std::size_t>(k)];
                 const Vec3 wa = transform_point(a.transform, cp.local_a);
@@ -513,6 +537,11 @@ void solve_positions_subset(std::span<const std::size_t> constraint_indices,
                 if (pen <= kSlop)
                     continue;
 
+                if (!have_inertia) {
+                    inv_ia = cached_inverse_inertia(a);
+                    inv_ib = cached_inverse_inertia(b);
+                    have_inertia = true;
+                }
                 const float corr = std::min((pen - kSlop) * relax, max_corr);
                 if (corr >= max_corr)
                     ++step_statistics_.position_clamps;

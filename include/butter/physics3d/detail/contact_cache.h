@@ -95,6 +95,10 @@ class ContactCache {
     }
     std::size_t size() const { return map_.size(); }
 
+    CachedContact *find(const ContactKey &key) {
+        const auto it = map_.find(key);
+        return it == map_.end() ? nullptr : &it->second;
+    }
     const CachedContact *find(const ContactKey &key) const {
         const auto it = map_.find(key);
         return it == map_.end() ? nullptr : &it->second;

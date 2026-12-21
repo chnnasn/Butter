@@ -179,6 +179,59 @@ static void test_repeated_sphere_contacts_reuse_storage() {
     assert(allocation_count == before);
 }
 
+static void test_joint_island_alongside_changing_contacts() {
+    for (bool interleaved : {false, true}) {
+        World::Config cfg;
+        cfg.interleave_joints = interleaved;
+        cfg.ccd.enabled = false;
+        cfg.gravity = {};
+        World mixed(cfg), isolated(cfg);
+        auto pendulum = [](World &world) -> Body & {
+            auto &pivot = world.create_body().static_body().at(10, 0, 0).sphere(.1f).build();
+            auto &arm = world.create_body().at(11, 0, 0).sphere(.1f).velocity(0, 2, 0).build();
+            world.add_hinge_joint_at(pivot, arm, {10, 0, 0}, {0, 0, 1});
+            return arm;
+        };
+        auto &arm = pendulum(mixed);
+        auto &reference = pendulum(isolated);
+        mixed.create_body().static_body().sphere(.5f).build();
+        auto &ball = mixed.create_body().sphere(.5f).build();
+        for (int i = 0; i < 40; ++i) {
+            const bool touching = (i % 4 == 0);
+            ball.set_position({touching ? .999f : 4.f, 0, 0}).set_velocity({});
+            mixed.step();
+            isolated.step();
+            assert(mixed.step_statistics().constraints == (touching ? 1u : 0u));
+            assert(mixed.step_statistics().solver_islands == (touching ? 2u : 1u));
+            assert((arm.transform.position - reference.transform.position).length() < 1e-6f);
+            assert((arm.velocity - reference.velocity).length() < 1e-6f);
+        }
+        assert(arm.transform.position.y > .01f);
+    }
+}
+
+static void test_sphere_candidate_margin() {
+    for (bool reuse : {false, true}) {
+        World::Config cfg;
+        cfg.gravity = {};
+        cfg.ccd.enabled = false;
+        cfg.ccd.tolerance = .01f;
+        cfg.incremental_contacts = reuse;
+        World w(cfg);
+        w.create_body().static_body().sphere(.5f).build();
+        auto &ball = w.create_body().at(.9f, .9f, 0).sphere(.5f).build();
+        w.step();
+        assert(w.step_statistics().fixture_pairs > 0 && w.step_statistics().narrow_tests == 0);
+        assert(w.step_statistics().constraints == 0);
+        ball.set_position({1.005f, 0, 0});
+        w.step();
+        assert(w.step_statistics().constraints == 1);
+        ball.set_position({.9f, .9f, 0});
+        w.step();
+        assert(w.step_statistics().constraints == 0);
+    }
+}
+
 static void test_steady_allocations() {
     auto cfg = World::Config::game_default();
     cfg.gravity = {};
@@ -200,6 +253,8 @@ int main() {
     test_mixed_adaptive_rates();
     test_manifold_refresh();
     test_unchanged_geometry_with_edited_properties();
+    test_joint_island_alongside_changing_contacts();
+    test_sphere_candidate_margin();
     test_steady_allocations();
     test_repeated_sphere_contacts_reuse_storage();
 }

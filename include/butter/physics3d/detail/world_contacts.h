@@ -103,7 +103,8 @@ void refresh_contacts(std::span<const std::size_t> indices, float dt) {
 
 void assemble_constraint_from_manifold(std::size_t ia, std::size_t ib,
                                        Fixture *fa, Fixture *fb,
-                                       const Manifold &manifold, float dt) {
+                                       const Manifold &manifold, float dt,
+                                       const ContactKey &key, const CachedContact *cached) {
     Body &a = *bodies_[ia];
     Body &b = *bodies_[ib];
     const Material &ma = fa ? fa->material : a.material;
@@ -133,13 +134,6 @@ void assemble_constraint_from_manifold(std::size_t ia, std::size_t ib,
         restitution = std::clamp(pre.restitution, 0.0f, 1.0f);
     }
 
-    const ContactKey key{
-        reinterpret_cast<std::uintptr_t>(&a),
-        reinterpret_cast<std::uintptr_t>(&b),
-        reinterpret_cast<std::uintptr_t>(fa),
-        reinterpret_cast<std::uintptr_t>(fb),
-    };
-
     Constraint c{};
     c.impulse_dt = dt;
     c.key = key;
@@ -158,7 +152,6 @@ void assemble_constraint_from_manifold(std::size_t ia, std::size_t ib,
     c.point_begin = points_.hot.size();
     c.active = (a.is_dynamic() || b.is_dynamic());
 
-    const CachedContact *cached = contact_cache_.find(key);
     const ContactSoftness soft = ContactSoftness::make(config_.contact_hertz, config_.contact_damping_ratio, dt);
     const Vec3 com_a = a.center_of_mass();
     const Vec3 com_b = b.center_of_mass();
@@ -295,7 +288,13 @@ void build_contacts(float dt, bool emit_events, bool reuse_topology = true) {
     const bool reusable = config_.incremental_contacts && !on_pre_solve && !contact_filter && !on_trigger && !on_contact;
     bool unchanged = reuse_topology && margin == detected_margin_ && reusable && contact_stamps_valid_ && !contacts_stale_ && !joint_filter_changed_ &&
                      contact_body_stamps_.size() == bodies_.size();
-    if (reusable) {
+    // With no broad-phase edges the contact set is known. Avoid hashing
+    // every material and pose, but keep the normal event/exit bookkeeping.
+    // Invalidate the old stamps so the first returning edge must be tested.
+    const bool empty_graph = config_.enable_broadphase && broadphase_candidate_count_ == 0;
+    if (empty_graph) {
+        unchanged = false;
+    } else if (reusable) {
         contact_body_stamps_.resize(bodies_.size());
         for (std::size_t i = 0; i < bodies_.size(); ++i) {
             const auto hash = contact_properties(i);
@@ -304,7 +303,7 @@ void build_contacts(float dt, bool emit_events, bool reuse_topology = true) {
             stamp = {bodies_[i]->transform, hash};
         }
     }
-    contact_stamps_valid_ = reusable;
+    contact_stamps_valid_ = reusable && !empty_graph;
     detected_margin_ = margin;
     if (unchanged) {
         refresh_contacts(active_constraints_, dt);
@@ -353,10 +352,19 @@ void build_contacts(float dt, bool emit_events, bool reuse_topology = true) {
                 return;
             if (contact_filter && fa && fb && !contact_filter(*fa, *fb))
                 return;
+            // AABB corners can overlap even when the spheres have a
+            // positive gap. Cull these pairs before cache lookup and GJK,
+            // retaining the speculative band and its existing warm start.
+            if (const auto *sphere_a = std::get_if<Sphere>(&sa)) {
+                if (const auto *sphere_b = std::get_if<Sphere>(&sb)) {
+                    const float reach = sphere_a->radius + sphere_b->radius + margin;
+                    if ((tb.position - ta.position).length_squared() > reach * reach) return;
+                }
+            }
             const ContactKey key{reinterpret_cast<std::uintptr_t>(&a), reinterpret_cast<std::uintptr_t>(&b),
                                  reinterpret_cast<std::uintptr_t>(fa), reinterpret_cast<std::uintptr_t>(fb)};
             const bool cache_geometry = config_.incremental_contacts && !trig_a && !trig_b;
-            const auto *cached = cache_geometry ? contact_cache_.find(key) : nullptr;
+            auto *cached = cache_geometry ? contact_cache_.find(key) : nullptr;
             const auto geometry = [&](std::size_t slot) {
                 return config_.enable_broadphase ? sync_geom_hash_[slot] : body_geometry_hash(*bodies_[slot]);
             };
@@ -375,7 +383,8 @@ void build_contacts(float dt, bool emit_events, bool reuse_topology = true) {
                 ++step_statistics_.narrow_tests;
                 m = solver_manifold(sa, ta, sb, tb, trig_a || trig_b ? 0.0f : margin);
                 if (cache_geometry && m.count > 0) {
-                    auto &entry = contact_cache_.upsert(key);
+                    if (!cached) cached = &contact_cache_.upsert(key);
+                    auto &entry = *cached;
                     entry.detected = m;
                     entry.detected_margin = margin;
                     entry.detected_a = ta;
@@ -403,7 +412,9 @@ void build_contacts(float dt, bool emit_events, bool reuse_topology = true) {
                     reinterpret_cast<std::uintptr_t>(fb),
                 });
             }
-            assemble_constraint_from_manifold(ia, ib, fa, fb, m, dt);
+            // Even without manifold reuse, the impulse cache still applies.
+            if (!cache_geometry) cached = contact_cache_.find(key);
+            assemble_constraint_from_manifold(ia, ib, fa, fb, m, dt, key, cached);
         };
 
         if (a.use_default_shape && b.use_default_shape) {
@@ -435,7 +446,7 @@ void build_contacts(float dt, bool emit_events, bool reuse_topology = true) {
     };
 
     if (config_.enable_broadphase) {
-        for (std::size_t i = 0; i < n; ++i) {
+        for (std::size_t i = 0; !empty_graph && i < n; ++i) {
             for (std::size_t j : neighbors_[i]) {
                 if (j <= i) continue;
                 ++step_statistics_.candidate_pairs;

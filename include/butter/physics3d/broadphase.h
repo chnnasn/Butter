@@ -77,18 +77,31 @@ class DynamicTree {
     bool move_proxy(std::uint32_t id, const AABB &bounds, Vec3 displacement, float margin) {
         if (id >= nodes_.size() || !nodes_[id].leaf)
             return false;
+        const auto &old = nodes_[id].bounds;
+        const bool inside = contains(old, bounds);
         AABB swept = fatten(bounds, margin);
-        // For a moving proxy retain the just-traversed region as well as a
-        // short prediction. Reversal or interpolation within that segment need
-        // not reinsert the leaf and rediscover all its neighbours.
+        // The swept box only grows below. Most leaves already fit the
+        // shrink tolerance without computing a predicted sweep.
+        if (inside && contains(fatten(swept, margin * 4), old))
+            return false;
+        // Keep the previous segment for reversals. A bounded lookahead
+        // amortizes reinsertion for steady movers without growing the box
+        // perpendicular to their motion. Retire oversized boxes after stops.
+        // Stagger the prediction horizon across leaves so a group moving
+        // at the same speed does not reinsert all its proxies in one frame.
+        const float horizon = 12.0f + float((id >> 1) & 7u);
         for (int axis = 0; axis < 3; ++axis) {
             const float width = bounds.max[axis] - bounds.min[axis] + 2 * margin;
             const float past = std::clamp(-displacement[axis], -4 * width, 4 * width);
-            const float ahead = std::clamp(2 * displacement[axis], -margin, margin);
+            // Keep fast reversals within the shrink tolerance.
+            const float extent = std::min(.5f * width, 4 * margin);
+            const float ahead = std::abs(displacement[axis]) > .25f * margin
+                                    ? std::copysign(margin, displacement[axis])
+                                    : std::clamp(horizon * displacement[axis], -extent, extent);
             swept.min[axis] += std::min({0.0f, past, ahead});
             swept.max[axis] += std::max({0.0f, past, ahead});
         }
-        if (contains(nodes_[id].bounds, bounds) && contains(fatten(swept, margin * 4), nodes_[id].bounds))
+        if (inside && contains(fatten(swept, margin * 4), old))
             return false;
         remove_leaf(id);
         nodes_[id].bounds = swept;

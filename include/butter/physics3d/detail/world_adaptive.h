@@ -143,15 +143,8 @@ void advance_adaptive(float dt) {
             if (due.empty()) return;
             const auto start = detail_clock();
             solver_bodies_.resize(bodies_.size());
-            for (const auto idx : due) {
-                const auto &isl = solver_islands_[idx];
-                for (const auto slot : isl.bodies) pack_solver_body(slot);
-                for (const auto ci : isl.constraints) {
-                    const auto &c = constraints_[ci];
-                    if (!bodies_[c.body_a]->is_dynamic()) pack_solver_body(c.body_a);
-                    if (!bodies_[c.body_b]->is_dynamic()) pack_solver_body(c.body_b);
-                }
-            }
+            for (const auto idx : due)
+                pack_contact_island(solver_islands_[idx]);
             auto solve = [&](std::size_t i) {
                 const auto idx = due[i];
                 solve_island_velocities(solver_islands_[idx], adaptive_states_[idx].fast ? fast_h : slow_h,
