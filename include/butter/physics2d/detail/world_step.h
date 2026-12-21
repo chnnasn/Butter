@@ -2,6 +2,75 @@
 #error "Internal header: include <butter/physics2d/world.h> instead."
 #endif
 
+    struct IdleMover {
+        std::uint32_t slot;
+        Transform end;
+    };
+    std::vector<IdleMover> idle_movers_;
+
+    bool idle_possible_{};
+    bool collect_idle_motion(const Body &b) {
+        if (b.type == BodyType::Static) return true;
+        const bool moving = b.velocity.x != 0 || b.velocity.y != 0 || b.angular_velocity != 0;
+        if (b.type == BodyType::Dynamic)
+            return b.sleeping && !moving && b.force.x == 0 && b.force.y == 0 && b.torque == 0;
+        if (!moving) return true;
+        if (!b.use_default_shape || b.local_center != Vec2{} || b.angular_velocity != 0)
+            return false;
+        idle_movers_.push_back({b.slot, b.transform});
+        return true;
+    }
+
+    // A moving platform need not wake the full contact pipeline. Prove
+    // separation over the entire step before committing any transforms.
+    bool advance_sleeping_world(float dt, int substeps) {
+        if (!idle_possible_) return false;
+        if (!config_.track_direct_field_writes) {
+            for (const auto &p : bodies_)
+                if (!collect_idle_motion(*p)) return false;
+        }
+        if (idle_movers_.empty()) return true;
+        if (substeps != 1 || config_.adaptive.enabled || !config_.enable_broadphase ||
+            on_pre_solve || on_post_solve)
+            return false;
+        if (detected_revision_ != broadphase_revision_) return false;
+        const float margin = fat_margin();
+        AABB previous{};
+        bool first = true;
+        for (auto &m : idle_movers_) {
+            const Body &b = *bodies_[m.slot];
+            m.end.position += b.velocity * dt;
+            if (!neighbors_[m.slot].empty()) return false;
+            const AABB sweep = ccd_detail::tight_swept_bounds(
+                b.shape, {b.transform, m.end}, std::max(margin, config_.ccd.tolerance));
+            // Start poses alone cannot rule out two paths crossing. A union
+            // of prior sweeps is conservative and keeps this test linear.
+            if (!first && previous.overlaps(sweep)) return false;
+            previous = first ? sweep : merged(previous, sweep);
+            first = false;
+            bool blocked = false;
+            tree_.query_fat(sweep, [&](std::uint32_t proxy) {
+                blocked |= proxies_[proxy].body != m.slot;
+            });
+            if (blocked) return false;
+        }
+        for (const auto &m : idle_movers_) {
+            bodies_[m.slot]->transform = m.end;
+            if (config_.track_direct_field_writes) edit_states_[m.slot].transform = m.end;
+            if (refresh_body_proxies(m.slot, margin, false)) refresh_fat_neighbors(m.slot);
+        }
+        // The sweeps prove no tight pair changed. Keep both query trees
+        // current, including the obstacles used by later position solves.
+        synced_motion_ = ++motion_epoch_;
+        detected_revision_ = ++broadphase_revision_;
+        broadphase_changed_ = false;
+        edited_bodies_.clear();
+        edit_flags_.clear();
+        sync_obstacles(true);
+        step_statistics_.isolated_kinematics = idle_movers_.size();
+        return true;
+    }
+
     // One integration/solve window of `step()`.
     //
     // Forces remain constant over the frame and are integrated using each
@@ -138,6 +207,14 @@
                 integrated_without_detection = true;
                 contacts_stale_ = true;
             }
+        }
+        // Check the post-integration pose before event queries can consume
+        // the mover list. Without this proof the next step must rebuild.
+        if (last && integrated_without_detection && !any_dynamic_awake_this_step_ &&
+            any_moving_kinematic && joints_.empty() && active_constraints_.empty() &&
+            config_.enable_broadphase && !on_pre_solve && contacts_unchanged(dt)) {
+            contacts_stale_ = false;
+            note_build(dt);
         }
         // Transitions are a frame-level report: they are published once, from
         // the pose the frame ended in. With a single window this is the same

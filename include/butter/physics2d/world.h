@@ -44,6 +44,7 @@ class World {
         std::size_t awake_bodies{}, sleep_groups{}, moving_groups{}, settling_groups{};
         std::size_t solver_islands{};
         std::size_t stationary_steps{};
+        std::size_t isolated_kinematics{};
         float max_speed{}, max_angular_speed{}, max_penetration{}, max_correction{};
         // Contact-management breakdown. A step walks the candidate pairs up to
         // three times (velocity build, post-integration build, event
@@ -626,10 +627,7 @@ class World {
         move_slot(sync_default_, index, last);
         move_slot(sync_sleeping_, index, last);
         move_slot(sync_fixtures_, index, last);
-        move_slot(edit_transform_, index, last);
-        move_slot(edit_type_, index, last);
-        move_slot(edit_transform_version_, index, last);
-        move_slot(edit_geometry_version_, index, last);
+        move_slot(edit_states_, index, last);
         move_slot(edit_fixtures_, index, last);
         move_slot(dirty_stamp_, index, last);
         move_slot(neighbors_, index, last);
@@ -721,25 +719,10 @@ class World {
             built_joint_count_ == 0 && sleep_body_count_ == bodies_.size() &&
             sleep_constraint_count_ == constraints_.size() && sleep_joint_count_ == 0 &&
             window == built_dt_ && !built_with_filter_) {
-            bool still_stationary = true;
-            for (const auto &p : bodies_) {
-                if (p->type == BodyType::Dynamic) {
-                    if (!p->sleeping || p->force.x != 0 || p->force.y != 0 || p->torque != 0 ||
-                        p->velocity.x != 0 || p->velocity.y != 0 || p->angular_velocity != 0) {
-                        still_stationary = false;
-                        break;
-                    }
-                } else if (p->type == BodyType::Kinematic) {
-                    if (p->velocity.x != 0 || p->velocity.y != 0 || p->angular_velocity != 0) {
-                        still_stationary = false;
-                        break;
-                    }
-                }
-            }
-            if (still_stationary) {
+            if (advance_sleeping_world(window, substeps)) {
                 step_statistics_.unchanged_contact_steps =
                     ((config_.lightweight_substeps || config_.single_detect) && substeps > 1) ? 1u : std::size_t(substeps);
-                step_statistics_.stationary_steps = std::size_t(substeps);
+                if (idle_movers_.empty()) step_statistics_.stationary_steps = std::size_t(substeps);
                 step_statistics_.constraints = constraints_.size();
                 step_statistics_.active_constraints = 0;
                 step_statistics_.solver_islands = 0;

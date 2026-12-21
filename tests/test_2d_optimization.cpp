@@ -52,8 +52,83 @@ static void compare_circle_sweeps() {
     require(warm > 0, "circle scene did not exercise warm starting");
 }
 
+static void test_isolated_kinematics() {
+    for (bool direct : {false, true}) {
+        World::Config cfg;
+        cfg.gravity = {};
+        cfg.track_direct_field_writes = direct;
+        World w(cfg);
+        auto &ball = w.create_body().at(0, 0).circle(.5f).build();
+        auto &platform = w.create_body().kinematic().at(-12, 0).box(.5f, .5f).velocity(3, 0).build();
+        auto &other = w.create_body().kinematic().at(2, 10).circle(.25f).velocity(0, 3).build();
+        for (int i = 0; i < 80; ++i) w.step();
+        require(ball.sleeping && w.step_statistics().isolated_kinematics == 2,
+                "isolated platforms did not reuse a sleeping world");
+        require(w.step_statistics().stationary_steps == 0 && w.step_statistics().detection_passes == 0,
+                "isolated movement performed a full detection pass");
+        require(std::abs(platform.transform.position.x + 8) < .001f &&
+                std::abs(other.transform.position.y - 14) < .001f, "isolated motion drifted");
+        require(w.query_aabb({{-8.1f, -.1f}, {-7.9f, .1f}}).size() == 1 &&
+                w.query_aabb({{-12.1f, -.1f}, {-11.9f, .1f}}).empty(), "isolated proxy was stale");
+        for (int i = 0; i < 4; ++i) w.step();
+        // The end pose is clear, but the swept path crosses the sleeper.
+        platform.velocity = {960, 0};
+        w.step();
+        require(w.step_statistics().isolated_kinematics == 0 &&
+                !ball.sleeping && ball.velocity.x > 0, "kinematic swept through a sleeping body");
+    }
+    World w;
+    auto &a = w.create_body().kinematic().at(-3, 0).circle(.25f).build();
+    auto &b = w.create_body().kinematic().at(0, -3).circle(.25f).build();
+    w.step();
+    a.velocity = {360, 0};
+    b.velocity = {0, 360};
+    w.step();
+    require(w.step_statistics().isolated_kinematics == 0 &&
+            w.step_statistics().detection_passes > 0, "crossing paths were treated as isolated");
+}
+
+static void test_sleeping_trigger_edit() {
+    World::Config cfg;
+    cfg.gravity = {};
+    World w(cfg);
+    // 2D candidate pairs require at least one dynamic body.
+    auto &sensor = w.create_body().dynamic().at(20, 0).box(.25f, .25f).trigger().build();
+    auto &mover = w.create_body().kinematic().velocity(3, 0).circle(.25f).build();
+    int enters = 0, exits = 0;
+    w.on_trigger = [&](Body &, Body &, bool entered) { ++(entered ? enters : exits); };
+    for (int i = 0; i < 60; ++i) w.step();
+    require(sensor.sleeping && w.step_statistics().isolated_kinematics == 1, "isolated trigger scene did not settle");
+    sensor.transform.position = mover.transform.position;
+    w.step();
+    require(enters == 1 && exits == 0, "direct trigger edit did not invalidate idle motion");
+    for (int i = 0; i < 30; ++i) w.step();
+    require(enters == 1 && exits == 1, "idle motion lost or repeated a trigger transition");
+}
+
+static void test_circle_candidate_margin() {
+    World::Config cfg;
+    cfg.gravity = {};
+    cfg.ccd.enabled = false;
+    World w(cfg);
+    w.create_body().circle(.5f).build();
+    auto &b = w.create_body().at(.9f, .9f).circle(.5f).build();
+    w.step();
+    require(w.step_statistics().candidate_pairs > 0 && w.step_statistics().fixture_pairs == 0,
+            "a separated circle pair reached contact assembly");
+    b.set_position({1.05f, 0});
+    w.step();
+    require(w.step_statistics().constraints == 1, "lost speculative circle contact");
+    b.set_position({.9f, .9f});
+    w.step();
+    require(w.step_statistics().constraints == 0, "separated circle pair retained a constraint");
+}
+
 int main() try {
     compare_circle_sweeps();
+    test_isolated_kinematics();
+    test_sleeping_trigger_edit();
+    test_circle_candidate_margin();
     // Stack storage and the unbounded fallback must preserve the public vertex
     // conversion, including empty/degenerate polygons and capsule fallback.
     {

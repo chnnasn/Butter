@@ -92,10 +92,7 @@
         sync_default_.resize(count, 0);
         sync_sleeping_.resize(count, 0);
         sync_fixtures_.resize(count);
-        edit_transform_.resize(count);
-        edit_type_.resize(count);
-        edit_transform_version_.resize(count, 0);
-        edit_geometry_version_.resize(count, 0);
+        edit_states_.resize(count);
         edit_fixtures_.resize(count);
         dirty_stamp_.resize(count, 0);
         neighbors_.resize(count);
@@ -466,9 +463,16 @@
         std::uint32_t mask{0xffffffffu};
         bool trigger{false};
     };
-    mutable std::vector<Transform> edit_transform_;
-    mutable std::vector<BodyType> edit_type_;
-    mutable std::vector<std::uint32_t> edit_transform_version_, edit_geometry_version_;
+    // A single contiguous snapshot per body avoids an allocation and a
+    // pointer chase for the common case of one default shape.
+    struct BodyEditState {
+        Transform transform{};
+        BodyType type{};
+        bool default_shape{};
+        std::uint32_t transform_version{}, geometry_version{};
+        FixtureState shape{};
+    };
+    mutable std::vector<BodyEditState> edit_states_;
     mutable std::vector<std::vector<FixtureState>> edit_fixtures_;
     mutable std::vector<std::uint32_t> dirty_stamp_;
     mutable std::size_t dirty_stamp_value_{0};
@@ -508,17 +512,15 @@
     }
     bool body_externally_edited(std::size_t index) const {
         const Body &body = *bodies_[index];
-        // A controlled edit is authoritative, so the field comparison is skipped.
-        if (body.transform_version != edit_transform_version_[index] ||
-            body.geometry_version != edit_geometry_version_[index])
+        const auto &state = edit_states_[index];
+        if (body.transform_version != state.transform_version ||
+            body.geometry_version != state.geometry_version ||
+            body.type != state.type || body.use_default_shape != state.default_shape ||
+            !same_transform(body.transform, state.transform))
             return true;
-        if (body.type != edit_type_[index] ||
-            !same_transform(body.transform, edit_transform_[index]))
-            return true;
-        const auto &snapshot = edit_fixtures_[index];
         if (body.use_default_shape)
-            return snapshot.empty() ||
-                   !state_matches(body, snapshot.front(), body_hash(body));
+            return !state_matches(body, state.shape, body_hash(body));
+        const auto &snapshot = edit_fixtures_[index];
         if (snapshot.size() != body.fixtures.size())
             return true;
         for (std::size_t k = 0; k < snapshot.size(); ++k)
@@ -528,25 +530,21 @@
     }
     void capture_edit_state() const {
         const std::size_t count = bodies_.size();
-        edit_transform_.resize(count);
-        edit_type_.resize(count);
-        edit_transform_version_.resize(count);
-        edit_geometry_version_.resize(count);
+        edit_states_.resize(count);
         edit_fixtures_.resize(count);
         for (std::size_t i = 0; i < count; ++i) {
             const Body &body = *bodies_[i];
-            edit_transform_[i] = body.transform;
-            edit_type_[i] = body.type;
-            edit_transform_version_[i] = body.transform_version;
-            edit_geometry_version_[i] = body.geometry_version;
-            auto &snapshot = edit_fixtures_[i];
+            auto &state = edit_states_[i];
+            state.transform = body.transform;
+            state.type = body.type;
+            state.default_shape = body.use_default_shape;
+            state.transform_version = body.transform_version;
+            state.geometry_version = body.geometry_version;
             if (body.use_default_shape) {
-                if (snapshot.empty())
-                    snapshot.emplace_back();
-                snapshot.resize(1);
-                snapshot[0] = state_of(body, body_hash(body));
+                state.shape = state_of(body, body_hash(body));
                 continue;
             }
+            auto &snapshot = edit_fixtures_[i];
             snapshot.resize(body.fixtures.size());
             for (std::size_t k = 0; k < body.fixtures.size(); ++k)
                 snapshot[k] = state_of(body, *body.fixtures[k], fixture_hash(*body.fixtures[k]));
@@ -555,7 +553,9 @@
     // Rebuild the dirty list for this step. Bodies the engine edited itself
     // (through integration or the position solve) happened after this snapshot,
     // so they are not reported here.
-    void refresh_edit_registry() const {
+    void refresh_edit_registry() {
+        idle_movers_.clear();
+        idle_possible_ = all_sleeping_;
         ++dirty_stamp_value_;
         const std::uint32_t stamp = std::uint32_t(dirty_stamp_value_);
         dirty_bodies_.clear();
@@ -577,7 +577,7 @@
             }
             return;
         }
-        if (edit_transform_.size() != count) {
+        if (edit_states_.size() != count) {
             dirty_stamp_.assign(count, stamp);
             for (std::size_t i = 0; i < count; ++i)
                 dirty_bodies_.push_back(i);
@@ -585,11 +585,15 @@
         }
         if (dirty_stamp_.size() != count)
             dirty_stamp_.assign(count, 0);
-        for (std::size_t i = 0; i < count; ++i)
+        for (std::size_t i = 0; i < count; ++i) {
             if (body_externally_edited(i)) {
                 dirty_stamp_[i] = stamp;
                 dirty_bodies_.push_back(i);
+            } else if (idle_possible_) {
+                // Inspect forces and velocity while this body's fields are hot.
+                idle_possible_ = collect_idle_motion(*bodies_[i]);
             }
+        }
     }
     bool dirty(std::size_t index) const {
         return index < dirty_stamp_.size() && dirty_stamp_[index] == dirty_stamp_value_;
@@ -1293,9 +1297,8 @@
         // where they are. When the contact *set* has to change instead, this
         // declines and the rebuild below does the job as before.
         if (config_.single_detect) {
-            // Candidate pairs persist in the broad-phase adjacency lists. Their
-            // fixture records survive separation until the broad-phase edge is
-            // removed. Only the solver's dense prefix contains live manifolds.
+            // Candidate pairs persist in the broad-phase adjacency lists.
+            // Only the solver's dense prefix contains live manifolds.
             sync_broadphase();
             ++cache_generation_;
             persistent_count_ = 0;
@@ -1308,6 +1311,22 @@
                 for (auto j : neighbors_[i]) {
                     if (j <= i) continue;
                     ++step_statistics_.candidate_pairs;
+                    // Diagonal neighbors in a circle pile often overlap only
+                    // at the corners of their AABBs. Use the same speculative
+                    // limit as the narrow phase before allocating a cache slot.
+                    // Filters must still see every eligible candidate.
+                    const Body &a_body = *bodies_[i], &b_body = *bodies_[j];
+                    if (!contact_filter && a_body.use_default_shape && b_body.use_default_shape) {
+                        const auto *ca = std::get_if<Circle>(&a_body.shape);
+                        const auto *cb = std::get_if<Circle>(&b_body.shape);
+                        if (ca && cb) {
+                            const bool dynamic_pair = a_body.type == BodyType::Dynamic &&
+                                                      b_body.type == BodyType::Dynamic;
+                            const float limit = ca->radius + cb->radius + speculative_margin(dynamic_pair);
+                            const Vec2 d = b_body.transform.position - a_body.transform.position;
+                            if (d.length_squared() > limit * limit) continue;
+                        }
+                    }
                     visit_pair_views(*bodies_[i], *bodies_[j], [&](const FixtureView &a, const FixtureView &b) {
                         if (cursor == hints.size()) {
                             reserve_neighbor_row(hints);
