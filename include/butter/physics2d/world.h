@@ -1,5 +1,6 @@
 #pragma once
 
+#include "butter/core/collision_matrix.h"
 #include "butter/material.h"
 #include "butter/physics2d/broadphase.h"
 #include "butter/physics2d/ccd.h"
@@ -121,10 +122,24 @@ class World {
         float normal_impulse{0};
         float tangent_impulse{0};
     };
+    struct JointBreakEvent {
+        DistanceJoint *joint{};
+        Body *body_a{};
+        Body *body_b{};
+        float force{0.0f};
+        float torque{0.0f};
+    };
     // Optional first-error trace at post-integration detection and position updates.
     std::function<void(const ContactDiagnostic &)> on_contact_diagnostic;
     std::function<void(PreSolveContact &)> on_pre_solve;
     std::function<void(const PostSolveContact &)> on_post_solve;
+    std::function<void(const JointBreakEvent &)> on_joint_break;
+
+    core::CollisionMatrix &collision_matrix() noexcept { return collision_matrix_; }
+    const core::CollisionMatrix &collision_matrix() const noexcept { return collision_matrix_; }
+    void enable_collision_matrix_filter() {
+        contact_filter = collision_matrix_.as_contact_filter<Fixture>();
+    }
     const StepStatistics &step_statistics() const { return step_statistics_; }
     // Read-only sum of active normal impulses currently stored in contact points
     // (always in `fast_window` units after step() when adaptive is enabled).
@@ -509,6 +524,18 @@ class World {
             return nullptr;
         return identities_[handle.index].body;
     }
+    Body *body_by_identity(std::uint32_t identity_slot) {
+        return identity_slot < identities_.size() ? identities_[identity_slot].body : nullptr;
+    }
+    const Body *body_by_identity(std::uint32_t identity_slot) const {
+        return identity_slot < identities_.size() ? identities_[identity_slot].body : nullptr;
+    }
+    Body *body_at(std::size_t slot) {
+        return slot < bodies_.size() ? bodies_[slot].get() : nullptr;
+    }
+    const Body *body_at(std::size_t slot) const {
+        return slot < bodies_.size() ? bodies_[slot].get() : nullptr;
+    }
     bool alive(BodyId handle) const {
         return world_identity_ && handle.world == *world_identity_ &&
                handle.index < identities_.size() && identities_[handle.index].body &&
@@ -658,7 +685,8 @@ class World {
             }
         }
         all_sleeping_ = false;
-        // Identity slots do not move with dense solver storage. Only the
+        static_bvh_dirty_ = true;
+        nonstatic_slots_valid_ = false;
         // destroyed body's handle expires; the survivor keeps its identity.
         compact_proxies_if_needed();
         // Slot-indexed views that are cheaper to invalidate than to move: the CCD
@@ -745,6 +773,7 @@ class World {
         }
         if (on_post_solve)
             dispatch_post_solve();
+        evaluate_breakable_joints(window);
         auto sleep_start = detail_clock();
         update_sleep();
         step_statistics_.sleeping_ms += milliseconds(sleep_start);
@@ -770,6 +799,27 @@ class World {
     const CcdStatistics &ccd_statistics() const { return ccd_statistics_; }
     std::size_t body_count() const { return bodies_.size(); }
     std::size_t joint_count() const { return joints_.size(); }
+    const Config &config() const { return config_; }
+    Config &mutable_config() { return config_; }
+    void set_simulation_time(double t) noexcept { simulation_time_ = t; }
+    template <class Fn> void for_each_body(Fn &&fn) {
+        for (auto &b : bodies_) fn(*b);
+    }
+    template <class Fn> void for_each_body(Fn &&fn) const {
+        for (const auto &b : bodies_) fn(*b);
+    }
+    template <class Fn> void for_each_joint(Fn &&fn) const {
+        for (const auto &j : joints_) if (j) fn(*j);
+    }
+    void invalidate_cached_contacts_for_restore() {
+        contact_cache_.clear();
+        constraints_.clear();
+        active_constraints_.clear();
+        points_.clear();
+        contacts_stale_ = true;
+        broadphase_dirty_ = true;
+        all_sleeping_ = false;
+    }
     std::size_t broadphase_candidate_count() const { return broadphase_candidate_count_; }    // Broad phase accelerated queries. Both refresh the tree first, so they see
     // public transform edits without requiring a step.
     // Optional query filter predicate: return true to include `(body, fixture)`
@@ -849,9 +899,67 @@ class World {
         return Transform{a.position + (b.position - a.position) * t, a.angle + diff * t};
     }
 
+    struct BodySets {
+        std::vector<std::uint32_t> active;
+        std::vector<std::uint32_t> sleeping;
+        std::vector<std::uint32_t> kinematic;
+        std::vector<std::uint32_t> static_bodies;
+        std::vector<std::uint32_t> dirty;
+    };
+    BodySets body_sets() const {
+        BodySets sets;
+        sets.active.reserve(bodies_.size());
+        for (std::size_t i = 0; i < bodies_.size(); ++i) {
+            const Body &b = *bodies_[i];
+            const auto slot = static_cast<std::uint32_t>(i);
+            if (b.type == BodyType::Static) sets.static_bodies.push_back(slot);
+            else if (b.type == BodyType::Kinematic) sets.kinematic.push_back(slot);
+            else if (b.sleeping) sets.sleeping.push_back(slot);
+            else sets.active.push_back(slot);
+        }
+        for (std::size_t s : dirty_bodies_)
+            sets.dirty.push_back(static_cast<std::uint32_t>(s));
+        return sets;
+    }
+
     std::function<void(Body &, Body &, bool)> on_trigger;
 
   private:
+    core::CollisionMatrix collision_matrix_{};
+    void evaluate_breakable_joints(float dt) {
+        if (joints_.empty() || dt <= 0.0f)
+            return;
+        bool any_broken = false;
+        for (auto &jp : joints_) {
+            if (!jp || jp->broken) continue;
+            if (jp->break_force <= 0.0f && jp->break_torque <= 0.0f) continue;
+            const float rf = jp->reaction_force(dt);
+            const float rt = jp->reaction_torque(dt);
+            const float excess_f = (jp->break_force > 0.0f && rf > jp->break_force) ? (rf - jp->break_force) : 0.0f;
+            const float excess_t = (jp->break_torque > 0.0f && rt > jp->break_torque) ? (rt - jp->break_torque) : 0.0f;
+            if (excess_f > 0.0f || excess_t > 0.0f) {
+                if (jp->max_damage > 0.0f) {
+                    jp->damage += (excess_f + excess_t) * dt;
+                    if (jp->damage < jp->max_damage) continue;
+                }
+                jp->broken = true;
+                any_broken = true;
+                if (on_joint_break)
+                    on_joint_break(JointBreakEvent{jp.get(), jp->a, jp->b, rf, rt});
+            }
+        }
+        if (any_broken) {
+            for (auto &jp : joints_) {
+                if (jp && jp->broken) {
+                    if (jp->a) wake_neighbors(*jp->a);
+                    if (jp->b) wake_neighbors(*jp->b);
+                }
+            }
+            std::erase_if(joints_, [](const auto &p) { return !p || p->broken; });
+            joint_filter_dirty_ = true;
+            all_sleeping_ = false;
+        }
+    }
 #define BUTTER_PHYSICS2D_WORLD_IMPL
 #include "butter/physics2d/detail/world_step.h"
 #include "butter/physics2d/detail/world_contacts.h"

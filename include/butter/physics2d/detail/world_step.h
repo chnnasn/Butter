@@ -26,8 +26,14 @@
     bool advance_sleeping_world(float dt, int substeps) {
         if (!idle_possible_) return false;
         if (!config_.track_direct_field_writes) {
-            for (const auto &p : bodies_)
-                if (!collect_idle_motion(*p)) return false;
+            if (nonstatic_slots_valid_) {
+                for (std::uint32_t slot : nonstatic_slots_)
+                    if (slot < bodies_.size() && !collect_idle_motion(*bodies_[slot]))
+                        return false;
+            } else {
+                for (const auto &p : bodies_)
+                    if (!collect_idle_motion(*p)) return false;
+            }
         }
         if (idle_movers_.empty()) return true;
         if (substeps != 1 || config_.adaptive.enabled || !config_.enable_broadphase ||
@@ -644,15 +650,24 @@
         direction = direction.normalized();
         if (direction.length_squared() == 0 || max_distance < 0)
             return std::nullopt;
+        const bool parallel_x = std::abs(direction.x) < 1.0e-8f;
+        const bool parallel_y = std::abs(direction.y) < 1.0e-8f;
+        const float inv_x = parallel_x ? 0.0f : 1.0f / direction.x;
+        const float inv_y = parallel_y ? 0.0f : 1.0f / direction.y;
         std::optional<RaycastHit> best;
         auto consider = [&](std::size_t index, const Shape &shape, const Transform &t,
                             const Fixture *fixture) {
             if (filter && !filter(*bodies_[index], fixture))
                 return;
             const float limit = best ? best->distance : max_distance;
-            if (auto hit = ray_shape_unit(origin, direction, limit, shape, t, index))
-                if (!best || hit->distance < best->distance)
-                    best = hit;
+            std::optional<RaycastHit> hit;
+            if (std::holds_alternative<Box>(shape) || std::holds_alternative<Circle>(shape))
+                hit = ray_shape_unit_fast(origin, direction, inv_x, inv_y, parallel_x, parallel_y,
+                                          limit, shape, t, index);
+            else
+                hit = ray_shape_unit(origin, direction, limit, shape, t, index);
+            if (hit && (!best || hit->distance < best->distance))
+                best = hit;
         };
         if (!config_.enable_broadphase) {
             for (std::size_t i = 0; i < bodies_.size(); ++i) {
@@ -668,24 +683,45 @@
         // Forced: a ray cast can arrive between steps, after a public write.
         if (synchronize)
             sync_broadphase(true);
-        tree_.raycast_clipped(origin, direction, max_distance, [&](std::uint32_t payload, float entry) {
-            // Everything behind the closest exact hit can be pruned. The tree's
-            // entry distance is measured on the fat box, so it never exceeds the
-            // exact distance of any fixture filed under that proxy.
-            if (best && entry > best->distance)
-                return best->distance;
-            const Proxy &proxy = proxies_[payload];
-            const std::size_t index = proxy.body;
-            if (index >= bodies_.size())
-                return max_distance;
-            if (proxy.fixture == kNoFixture)
-                consider(index, bodies_[index]->shape, bodies_[index]->transform, nullptr);
-            else {
-                const Fixture &fixture = *bodies_[index]->fixtures[proxy.fixture];
-                consider(index, fixture.shape, fixture_transform(fixture), &fixture);
-            }
-            return best ? best->distance : max_distance;
-        });
+        if (all_bodies_static_ && nonstatic_slots_valid_) {
+            ensure_static_bvh();
+            static_bvh_.raycast_clipped(
+                origin, inv_x, inv_y, parallel_x, parallel_y, max_distance,
+                [&](std::uint32_t index, std::uint32_t fixture_idx, float entry) {
+                    if (best && entry > best->distance)
+                        return best->distance;
+                    if (index >= bodies_.size())
+                        return max_distance;
+                    if (fixture_idx == kNoFixture)
+                        consider(index, bodies_[index]->shape, bodies_[index]->transform, nullptr);
+                    else {
+                        const Fixture &fixture = *bodies_[index]->fixtures[fixture_idx];
+                        consider(index, fixture.shape, fixture_transform(fixture), &fixture);
+                    }
+                    return best ? best->distance : max_distance;
+                });
+            return best;
+        }
+        tree_.raycast_clipped_precomputed(
+            origin, inv_x, inv_y, parallel_x, parallel_y, max_distance,
+            [&](std::uint32_t payload, float entry) {
+                // Everything behind the closest exact hit can be pruned. The tree's
+                // entry distance is measured on the fat box, so it never exceeds the
+                // exact distance of any fixture filed under that proxy.
+                if (best && entry > best->distance)
+                    return best->distance;
+                const Proxy &proxy = proxies_[payload];
+                const std::size_t index = proxy.body;
+                if (index >= bodies_.size())
+                    return max_distance;
+                if (proxy.fixture == kNoFixture)
+                    consider(index, bodies_[index]->shape, bodies_[index]->transform, nullptr);
+                else {
+                    const Fixture &fixture = *bodies_[index]->fixtures[proxy.fixture];
+                    consider(index, fixture.shape, fixture_transform(fixture), &fixture);
+                }
+                return best ? best->distance : max_distance;
+            });
         return best;
     }
     void dispatch_post_solve() {

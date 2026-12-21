@@ -165,22 +165,69 @@ inline std::optional<RaycastHit> ray_aabb(Vec2 origin, Vec2 direction, float max
     return RaycastHit{index, origin + direction * distance, normal, distance};
 }
 
-// Exact circle/box/convex raycast for an already-normalized unit direction.
+// Exact circle/box raycast for an already-normalized unit direction
+// with precomputed reciprocal direction (avoids per-box divisions on axis-aligned boxes).
 // Rays starting inside a shape are ignored.
-inline std::optional<RaycastHit> ray_shape_unit(Vec2 origin, Vec2 direction, float max_distance,
-                                                const Shape &shape, const Transform &transform,
-                                                std::size_t index = 0) {
+inline std::optional<RaycastHit> ray_shape_unit_fast(Vec2 origin, Vec2 direction, float inv_x,
+                                                     float inv_y, bool parallel_x, bool parallel_y,
+                                                     float max_distance, const Shape &shape,
+                                                     const Transform &transform,
+                                                     std::size_t index = 0) {
     if (const auto *box = std::get_if<Box>(&shape)) {
         const float hx = box->half_extents.x, hy = box->half_extents.y;
         Vec2 lo_o = origin - transform.position;
-        Vec2 lo_d = direction;
         const bool rotated = transform.angle != 0.0f;
-        Rot rot{};
-        if (rotated) {
-            rot = Rot(transform.angle);
-            lo_o = {lo_o.x * rot.c + lo_o.y * rot.s, -lo_o.x * rot.s + lo_o.y * rot.c};
-            lo_d = {lo_d.x * rot.c + lo_d.y * rot.s, -lo_d.x * rot.s + lo_d.y * rot.c};
+        if (!rotated) {
+            if (std::abs(lo_o.x) <= hx && std::abs(lo_o.y) <= hy)
+                return std::nullopt;
+            float tmin = 0.0f, tmax = max_distance;
+            Vec2 local_n{};
+            if (parallel_x) {
+                if (std::abs(lo_o.x) > hx)
+                    return std::nullopt;
+            } else {
+                float t1 = (-hx - lo_o.x) * inv_x;
+                float t2 = (hx - lo_o.x) * inv_x;
+                float nx = -1.0f;
+                if (t1 > t2) {
+                    std::swap(t1, t2);
+                    nx = 1.0f;
+                }
+                if (t1 >= tmin) {
+                    tmin = t1;
+                    local_n = {nx, 0.0f};
+                }
+                tmax = std::min(tmax, t2);
+                if (tmin > tmax)
+                    return std::nullopt;
+            }
+            if (parallel_y) {
+                if (std::abs(lo_o.y) > hy)
+                    return std::nullopt;
+            } else {
+                float t1 = (-hy - lo_o.y) * inv_y;
+                float t2 = (hy - lo_o.y) * inv_y;
+                float ny = -1.0f;
+                if (t1 > t2) {
+                    std::swap(t1, t2);
+                    ny = 1.0f;
+                }
+                if (t1 >= tmin) {
+                    tmin = t1;
+                    local_n = {0.0f, ny};
+                }
+                tmax = std::min(tmax, t2);
+                if (tmin > tmax)
+                    return std::nullopt;
+            }
+            if (tmin < 0.0f || tmin > max_distance)
+                return std::nullopt;
+            return RaycastHit{index, origin + direction * tmin, local_n, tmin};
         }
+        const Rot rot(transform.angle);
+        lo_o = {lo_o.x * rot.c + lo_o.y * rot.s, -lo_o.x * rot.s + lo_o.y * rot.c};
+        const Vec2 lo_d{direction.x * rot.c + direction.y * rot.s,
+                        -direction.x * rot.s + direction.y * rot.c};
         if (std::abs(lo_o.x) <= hx && std::abs(lo_o.y) <= hy)
             return std::nullopt;
         float tmin = 0.0f, tmax = max_distance;
@@ -189,9 +236,9 @@ inline std::optional<RaycastHit> ray_shape_unit(Vec2 origin, Vec2 direction, flo
             if (std::abs(lo_o.x) > hx)
                 return std::nullopt;
         } else {
-            const float inv_x = 1.0f / lo_d.x;
-            float t1 = (-hx - lo_o.x) * inv_x;
-            float t2 = (hx - lo_o.x) * inv_x;
+            const float lx = 1.0f / lo_d.x;
+            float t1 = (-hx - lo_o.x) * lx;
+            float t2 = (hx - lo_o.x) * lx;
             float nx = -1.0f;
             if (t1 > t2) {
                 std::swap(t1, t2);
@@ -209,9 +256,9 @@ inline std::optional<RaycastHit> ray_shape_unit(Vec2 origin, Vec2 direction, flo
             if (std::abs(lo_o.y) > hy)
                 return std::nullopt;
         } else {
-            const float inv_y = 1.0f / lo_d.y;
-            float t1 = (-hy - lo_o.y) * inv_y;
-            float t2 = (hy - lo_o.y) * inv_y;
+            const float ly = 1.0f / lo_d.y;
+            float t1 = (-hy - lo_o.y) * ly;
+            float t2 = (hy - lo_o.y) * ly;
             float ny = -1.0f;
             if (t1 > t2) {
                 std::swap(t1, t2);
@@ -227,8 +274,7 @@ inline std::optional<RaycastHit> ray_shape_unit(Vec2 origin, Vec2 direction, flo
         }
         if (tmin < 0.0f || tmin > max_distance)
             return std::nullopt;
-        const Vec2 world_n = rotated ? rotate(local_n, rot) : local_n;
-        return RaycastHit{index, origin + direction * tmin, world_n, tmin};
+        return RaycastHit{index, origin + direction * tmin, rotate(local_n, rot), tmin};
     }
     if (const auto *circle = std::get_if<Circle>(&shape)) {
         const Vec2 offset = origin - transform.position;
@@ -243,6 +289,21 @@ inline std::optional<RaycastHit> ray_shape_unit(Vec2 origin, Vec2 direction, flo
             return std::nullopt;
         const Vec2 point = origin + direction * distance;
         return RaycastHit{index, point, (point - transform.position).normalized(), distance};
+    }
+    return std::nullopt;
+}
+
+// Exact circle/box/convex raycast for an already-normalized unit direction.
+// Rays starting inside a shape are ignored.
+inline std::optional<RaycastHit> ray_shape_unit(Vec2 origin, Vec2 direction, float max_distance,
+                                                const Shape &shape, const Transform &transform,
+                                                std::size_t index = 0) {
+    if (std::holds_alternative<Box>(shape) || std::holds_alternative<Circle>(shape)) {
+        const bool px = std::abs(direction.x) < 1.0e-8f;
+        const bool py = std::abs(direction.y) < 1.0e-8f;
+        return ray_shape_unit_fast(origin, direction, px ? 0.0f : 1.0f / direction.x,
+                                   py ? 0.0f : 1.0f / direction.y, px, py, max_distance, shape,
+                                   transform, index);
     }
     if (const auto *capsule = std::get_if<Capsule>(&shape)) {
         // Exact, and the reason it has to be spelled out: the shape fallback

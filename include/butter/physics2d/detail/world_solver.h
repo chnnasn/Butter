@@ -644,6 +644,140 @@
             warm_start_contact(island_constraints_[k]);
     }
 
+    struct CompactPoint1 {
+        std::uint32_t slot_a{}, slot_b{};
+        float nx{}, ny{};
+        float rax{}, ray{}, rbx{}, rby{};
+        float ma{}, ia{}, mb{}, ib{};
+        float normal_inv{}, tangent_inv{};
+        float target{}, bias{}, friction{};
+        float normal_impulse{}, tangent_impulse{};
+        std::uint32_t point_index{};
+        std::uint32_t flags{}; // bit 0: movable_a, bit 1: movable_b
+    };
+    std::vector<CompactPoint1> compact_points_;
+
+    void solve_compact_island_1pt(const SolverIsland &island, const std::vector<std::size_t> &order,
+                                  int iters, bool adaptive_tol, std::size_t island_index) {
+        const std::size_t count = island.constraint_end - island.constraint_begin;
+        compact_points_.resize(count);
+        for (std::size_t k = 0; k < count; ++k) {
+            const auto &g = velocity_geometry_[order[island.constraint_begin + k]];
+            const auto &hp = points_.hot[std::size_t(g.point_begin)];
+            auto &cp = compact_points_[k];
+            cp.slot_a = g.slot_a;
+            cp.slot_b = g.slot_b;
+            cp.nx = g.normal.x;
+            cp.ny = g.normal.y;
+            cp.rax = g.ra[0].x;
+            cp.ray = g.ra[0].y;
+            cp.rbx = g.rb[0].x;
+            cp.rby = g.rb[0].y;
+            cp.ma = g.inv_mass_a;
+            cp.ia = g.inv_inertia_a;
+            cp.mb = g.inv_mass_b;
+            cp.ib = g.inv_inertia_b;
+            cp.normal_inv = g.normal_inv[0];
+            cp.tangent_inv = g.tangent_inv[0];
+            cp.target = hp.target;
+            cp.bias = g.bias[0];
+            cp.friction = g.friction;
+            cp.normal_impulse = hp.normal_impulse;
+            cp.tangent_impulse = hp.tangent_impulse;
+            cp.point_index = std::uint32_t(g.point_begin);
+            cp.flags = (g.inv_mass_a > 0.0f ? 1u : 0u) | (g.inv_mass_b > 0.0f ? 2u : 0u);
+        }
+        auto *bodies = solver_bodies_.data();
+        auto *pts = compact_points_.data();
+        const float tol = config_.velocity_tolerance;
+        for (int iteration = 0; iteration < iters; ++iteration) {
+            for (std::size_t k = 0; k < count; ++k) {
+                auto &p = pts[k];
+                auto &sa = bodies[p.slot_a];
+                auto &sb = bodies[p.slot_b];
+                const float nx = p.nx, ny = p.ny;
+                const float rax = p.rax, ray = p.ray, rbx = p.rbx, rby = p.rby;
+                const float rvx = (sb.velocity.x - sb.angular_velocity * rby) -
+                                  (sa.velocity.x - sa.angular_velocity * ray);
+                const float rvy = (sb.velocity.y + sb.angular_velocity * rbx) -
+                                  (sa.velocity.y + sa.angular_velocity * rax);
+                const float old_n = p.normal_impulse;
+                const float new_n = std::max(0.0f, old_n + (p.target - (rvx * nx + rvy * ny) - p.bias) * p.normal_inv);
+                p.normal_impulse = new_n;
+                if (new_n == 0.0f && old_n == 0.0f && p.tangent_impulse == 0.0f)
+                    continue;
+                const float dn = new_n - old_n;
+                if (dn != 0.0f) {
+                    const float ix = nx * dn, iy = ny * dn;
+                    if (p.flags & 1u) {
+                        sa.velocity.x -= ix * p.ma;
+                        sa.velocity.y -= iy * p.ma;
+                        sa.angular_velocity -= (rax * iy - ray * ix) * p.ia;
+                    }
+                    if (p.flags & 2u) {
+                        sb.velocity.x += ix * p.mb;
+                        sb.velocity.y += iy * p.mb;
+                        sb.angular_velocity += (rbx * iy - rby * ix) * p.ib;
+                    }
+                }
+                const float tx = -ny, ty = nx;
+                const float rvx2 = (sb.velocity.x - sb.angular_velocity * rby) -
+                                   (sa.velocity.x - sa.angular_velocity * ray);
+                const float rvy2 = (sb.velocity.y + sb.angular_velocity * rbx) -
+                                   (sa.velocity.y + sa.angular_velocity * rax);
+                const float old_t = p.tangent_impulse;
+                const float limit = p.friction * new_n;
+                const float new_t = std::clamp(old_t - (rvx2 * tx + rvy2 * ty) * p.tangent_inv, -limit, limit);
+                p.tangent_impulse = new_t;
+                const float dt_imp = new_t - old_t;
+                if (dt_imp != 0.0f) {
+                    const float ix = tx * dt_imp, iy = ty * dt_imp;
+                    if (p.flags & 1u) {
+                        sa.velocity.x -= ix * p.ma;
+                        sa.velocity.y -= iy * p.ma;
+                        sa.angular_velocity -= (rax * iy - ray * ix) * p.ia;
+                    }
+                    if (p.flags & 2u) {
+                        sb.velocity.x += ix * p.mb;
+                        sb.velocity.y += iy * p.mb;
+                        sb.angular_velocity += (rbx * iy - rby * ix) * p.ib;
+                    }
+                }
+            }
+            if (adaptive_tol && iteration % 2 == 0 && iteration + 1 < iters) {
+                bool ok = true;
+                for (std::size_t k = 0; k < count; ++k) {
+                    const auto &p = pts[k];
+                    const auto &sa = bodies[p.slot_a];
+                    const auto &sb = bodies[p.slot_b];
+                    const float nx = p.nx, ny = p.ny;
+                    const float tx = -ny, ty = nx;
+                    const float rvx = (sb.velocity.x - sb.angular_velocity * p.rby) -
+                                      (sa.velocity.x - sa.angular_velocity * p.ray);
+                    const float rvy = (sb.velocity.y + sb.angular_velocity * p.rbx) -
+                                      (sa.velocity.y + sa.angular_velocity * p.rax);
+                    const float vn = rvx * nx + rvy * ny;
+                    const float vt = rvx * tx + rvy * ty;
+                    const float err = vn - p.target + p.bias;
+                    if (err < -tol || (p.normal_impulse > 0.0f && err > tol)) { ok = false; break; }
+                    const float lim = p.normal_impulse * p.friction;
+                    if (std::abs(p.tangent_impulse) > lim ||
+                        (vt > tol && p.tangent_impulse > -lim) ||
+                        (vt < -tol && p.tangent_impulse < lim)) { ok = false; break; }
+                }
+                if (ok) {
+                    saved_island_visits_[island_index] = count * std::size_t(iters - iteration - 1);
+                    break;
+                }
+            }
+        }
+        for (std::size_t k = 0; k < count; ++k) {
+            auto &hp = points_.hot[pts[k].point_index];
+            hp.normal_impulse = pts[k].normal_impulse;
+            hp.tangent_impulse = pts[k].tangent_impulse;
+        }
+    }
+
     enum class VelocityPass { Initial, Substep, PostIntegration, Relaxation };
     void solve_velocities(float dt, VelocityPass pass, int iteration_override = 0) {
         const bool use_bias = pass == VelocityPass::Initial || pass == VelocityPass::Substep;
@@ -733,6 +867,24 @@
             if ((direct && solver_islands_[index].direct_stack) || !island_active_in_pass(index))
                 return;
             const auto &island = solver_islands_[index];
+            const std::size_t island_len = island.constraint_end - island.constraint_begin;
+            // Compact contiguous 1-point solver for circle piles and single-point islands.
+            // Serial-only check avoids shared compact_points_ races under parallel_for.
+            if (!config_.parallel_for && velocity_buffer_active_ && !soft_bias_ &&
+                island.joint_begin == island.joint_end && island_len >= 4) {
+                bool all_one_pt = true;
+                for (std::size_t k = island.constraint_begin; k < island.constraint_end; ++k) {
+                    const auto &g = velocity_geometry_[order[k]];
+                    if (g.count != 1 || !g.movable) {
+                        all_one_pt = false;
+                        break;
+                    }
+                }
+                if (all_one_pt) {
+                    solve_compact_island_1pt(island, order, iters, adaptive, index);
+                    return;
+                }
+            }
             for (int iteration = 0; iteration < iters; ++iteration) {
                 for (std::size_t k = island.constraint_begin; k < island.constraint_end; ++k) {
                     const auto ci = order[k];
@@ -1019,9 +1171,35 @@
         g.friction = c.friction;
         g.point_begin = c.point_begin;
         g.count = c.count;
-        const Rot rot_a = contact_rotation(*c.a), rot_b = contact_rotation(*c.b);
+        g.circle_circle = c.circle_circle;
+        g.circle_arm_a = c.circle_arm_a;
+        g.circle_arm_b = c.circle_arm_b;
         const bool needs_bias = soft_bias_ || config_.lightweight_substeps ||
                                 config_.single_detect || adaptive_subset;
+        if (c.circle_circle && c.count == 1) {
+            const float arm_a = c.circle_arm_a;
+            const float arm_b = c.circle_arm_b;
+            g.ra[0] = c.normal * arm_a;
+            g.rb[0] = -c.normal * arm_b;
+            g.bias[0] = 0.0f;
+            if (needs_bias) {
+                const float separation =
+                    (c.b->transform.position + g.rb[0] - c.a->transform.position - g.ra[0]).dot(c.normal);
+                if (separation > 0.0f) {
+                    g.bias[0] = separation / dt;
+                } else if (soft_bias_) {
+                    const auto &soft = (ma == 0 || mb == 0) ? static_softness_ : softness_;
+                    g.bias[0] = std::max(-config_.max_position_correction / dt,
+                                         soft.bias_rate * std::min(0.0f, separation + .001f));
+                }
+            }
+            g.normal_mass[0] = ma + mb + gamma;
+            const float tangent_mass = ma + mb + ia * arm_a * arm_a + ib * arm_b * arm_b + gamma;
+            g.normal_inv[0] = g.normal_mass[0] > 0 ? 1.0f / g.normal_mass[0] : 0.0f;
+            g.tangent_inv[0] = tangent_mass > 0 ? 1.0f / tangent_mass : 0.0f;
+            return;
+        }
+        const Rot rot_a = contact_rotation(*c.a), rot_b = contact_rotation(*c.b);
         const Vec2 center_a = needs_bias ? c.a->center_of_mass(rot_a) : Vec2{};
         const Vec2 center_b = needs_bias ? c.b->center_of_mass(rot_b) : Vec2{};
         for (int k = 0; k < c.count; ++k) {

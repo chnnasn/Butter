@@ -88,9 +88,29 @@ struct DistanceJoint {
     bool collide_connected{true};
     JointKind kind{JointKind::Distance};
     std::uint64_t user_data{};
+    // Breakable joint state & thresholds (0 = unbreakable).
+    float break_force{0.0f};
+    float break_torque{0.0f};
+    float damage{0.0f};
+    float max_damage{0.0f};
+    bool broken{false};
+    float last_impulse{0.0f};
+    float last_torque_impulse{0.0f};
     virtual ~DistanceJoint() = default;
+    virtual float reaction_force(float dt) const noexcept {
+        return dt > 0.0f ? std::abs(last_impulse) / dt : 0.0f;
+    }
+    virtual float reaction_torque(float dt) const noexcept {
+        return dt > 0.0f ? std::abs(last_torque_impulse) / dt : 0.0f;
+    }
+    DistanceJoint &set_break_force(float f) noexcept { break_force = std::max(0.0f, f); return *this; }
+    DistanceJoint &set_break_torque(float t) noexcept { break_torque = std::max(0.0f, t); return *this; }
+    DistanceJoint &set_max_damage(float d) noexcept { max_damage = std::max(0.0f, d); return *this; }
     // Warm starting hook, run once per step in the velocity phase.
-    virtual void warm_start() {}
+    virtual void warm_start() {
+        last_impulse = 0.0f;
+        last_torque_impulse = 0.0f;
+    }
     // Velocity phase, run before positions are integrated. Solving here is what
     // keeps a joint from injecting energy: the position update then uses a
     // velocity that already satisfies the constraint, exactly like the contact
@@ -114,6 +134,7 @@ struct DistanceJoint {
                         (g.distance - length) * dt * spring_stiffness * gamma) /
                       (g.effective_inverse_mass + gamma);
         }
+        last_impulse += impulse;
         if (a->is_dynamic()) {
             a->velocity -= g.direction * impulse * a->inverse_mass;
             a->angular_velocity -= g.lever_a * impulse * a->inverse_inertia;
@@ -243,6 +264,12 @@ struct HingeJoint : DistanceJoint {
     // Accumulated impulses, kept across steps for warm starting.
     Vec2 impulse{};
     float motor_impulse{0}, lower_impulse{0}, upper_impulse{0};
+    float reaction_force(float dt) const noexcept override {
+        return dt > 0.0f ? impulse.length() / dt : 0.0f;
+    }
+    float reaction_torque(float dt) const noexcept override {
+        return dt > 0.0f ? (std::abs(motor_impulse) + std::abs(lower_impulse) + std::abs(upper_impulse)) / dt : 0.0f;
+    }
 
     // Fluent configuration, matching the rest of the library's style. Changing
     // a joint is an external edit, so it wakes the bodies it connects: a joint

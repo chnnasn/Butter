@@ -210,6 +210,11 @@
     };
     mutable std::vector<Proxy> proxies_;
     mutable DynamicTree tree_;
+    mutable StaticBvh2D static_bvh_;
+    mutable bool static_bvh_dirty_{true};
+    mutable bool all_bodies_static_{false};
+    mutable std::vector<std::uint32_t> nonstatic_slots_;
+    mutable bool nonstatic_slots_valid_{false};
     mutable std::vector<std::uint32_t> body_first_proxy_;
     // Last state each body was filed under. These snapshots are what make a
     // direct public field write detectable without recomputing every AABB: the
@@ -351,8 +356,15 @@
             return flags;
         }
         if (body.use_default_shape) {
-            // The default shape hash is contiguous across bodies. Avoid
-            // chasing each synthetic fixture during every query and step.
+            // Fast inline check for Circle/Box avoids per-step FNV-1a shape_hash.
+            if (const auto *c = std::get_if<Circle>(&body.shape)) {
+                flags.geometry = sync_hash_[index] != fast_circle_tag(c->radius);
+                return flags;
+            }
+            if (const auto *bx = std::get_if<Box>(&body.shape)) {
+                flags.geometry = sync_hash_[index] != fast_box_tag(bx->half_extents);
+                return flags;
+            }
             flags.geometry = sync_hash_[index] != body_hash(body);
             if (flags.geometry)
                 invalidate_shape_index(body.shape);
@@ -391,7 +403,7 @@
         sync_type_[index] = body.type;
         sync_sleeping_[index] = char(body.sleeping);
         sync_default_[index] = char(body.use_default_shape);
-        sync_hash_[index] = body.use_default_shape ? body_hash(body) : 0;
+        sync_hash_[index] = body.use_default_shape ? fast_shape_tag(body) : 0;
         auto &snapshot = sync_fixtures_[index];
         if (body.use_default_shape) {
             if (snapshot.empty())
@@ -635,8 +647,41 @@
             refresh_pairs(i, margin);
         broadphase_dirty_ = false;
         obstacles_dirty_ = true;
+        static_bvh_dirty_ = true;
+        nonstatic_slots_.clear();
+        all_bodies_static_ = count > 0;
+        for (std::size_t i = 0; i < count; ++i) {
+            if (bodies_[i]->type != BodyType::Static) {
+                nonstatic_slots_.push_back(static_cast<std::uint32_t>(i));
+                all_bodies_static_ = false;
+            }
+        }
+        nonstatic_slots_valid_ = true;
         obstacle_dirty_slots_.clear();
         engine_mutations_.clear();
+    }
+    void ensure_static_bvh() const {
+        if (!static_bvh_dirty_)
+            return;
+        std::vector<StaticBvh2D::Leaf> leaves;
+        leaves.reserve(proxies_.size());
+        for (std::size_t i = 0; i < bodies_.size(); ++i) {
+            const Body &body = *bodies_[i];
+            if (body.type != BodyType::Static)
+                continue;
+            if (body.use_default_shape) {
+                const AABB box = compute_aabb(body.shape, body.transform);
+                leaves.push_back({box, (box.min + box.max) * 0.5f, static_cast<std::uint32_t>(i), kNoFixture});
+            } else {
+                for (std::size_t k = 0; k < body.fixtures.size(); ++k) {
+                    const AABB box = compute_aabb(body.fixtures[k]->shape, fixture_transform(*body.fixtures[k]));
+                    leaves.push_back({box, (box.min + box.max) * 0.5f, static_cast<std::uint32_t>(i),
+                                      static_cast<std::uint32_t>(k)});
+                }
+            }
+        }
+        static_bvh_.build(std::move(leaves));
+        static_bvh_dirty_ = false;
     }
     // Refresh the proxy set to match the current body state. Returns true when
     // the candidate pair set changed, which is the only case in which the
@@ -684,8 +729,13 @@
             if (flags.type_changed) {
                 obstacles_dirty_ = true;
                 dynamic_bodies_dirty_ = true;
-            } else if (bodies_[i]->type != BodyType::Dynamic)
+                static_bvh_dirty_ = true;
+                nonstatic_slots_valid_ = false;
+            } else if (bodies_[i]->type != BodyType::Dynamic) {
                 obstacle_dirty_slots_.push_back(i);
+                if (bodies_[i]->type == BodyType::Static)
+                    static_bvh_dirty_ = true;
+            }
         };
         if (!config_.track_direct_field_writes) {
             if (external_mutations_) {
@@ -942,6 +992,13 @@
         ref.mutation_log_ = external_mutations_.get();
         bodies_.push_back(std::move(body));
         dynamic_bodies_dirty_ = true;
+        if (ref.type == BodyType::Static) {
+            static_bvh_dirty_ = true;
+        } else {
+            all_bodies_static_ = false;
+            if (nonstatic_slots_valid_)
+                nonstatic_slots_.push_back(static_cast<std::uint32_t>(index));
+        }
         if (!world_identity_)
             world_identity_ = std::make_unique<std::uint64_t>(next_world_identity_.fetch_add(1));
         if (free_identities_.empty()) {

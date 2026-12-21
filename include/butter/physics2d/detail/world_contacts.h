@@ -350,6 +350,8 @@
         std::uint32_t slot_a{}, slot_b{};
         int point_begin{}, count{};
         bool movable{};
+        bool circle_circle{};
+        float circle_arm_a{}, circle_arm_b{};
         Body *a{}, *b{};
     };
     std::vector<VelocityGeometry> velocity_geometry_;
@@ -510,6 +512,23 @@
                state.group == body.collision_group && state.mask == body.collision_mask &&
                state.trigger == body.trigger;
     }
+    // Fast inline tag for Circle and Box avoids FNV-1a hashing on every step for
+    // the 99% primitive case while remaining collision-free against general hashes.
+    static std::uint64_t fast_circle_tag(float r) {
+        return (1ull << 62) | std::uint64_t(std::bit_cast<std::uint32_t>(r));
+    }
+    static std::uint64_t fast_box_tag(Vec2 half_extents) {
+        return (2ull << 62) |
+               (std::uint64_t(std::bit_cast<std::uint32_t>(half_extents.x)) << 30) ^
+               std::uint64_t(std::bit_cast<std::uint32_t>(half_extents.y));
+    }
+    std::uint64_t fast_shape_tag(const Body &body) const {
+        if (const auto *c = std::get_if<Circle>(&body.shape))
+            return fast_circle_tag(c->radius);
+        if (const auto *b = std::get_if<Box>(&body.shape))
+            return fast_box_tag(b->half_extents);
+        return body_hash(body);
+    }
     bool body_externally_edited(std::size_t index) const {
         const Body &body = *bodies_[index];
         const auto &state = edit_states_[index];
@@ -519,7 +538,7 @@
             !same_transform(body.transform, state.transform))
             return true;
         if (body.use_default_shape)
-            return !state_matches(body, state.shape, body_hash(body));
+            return !state_matches(body, state.shape, fast_shape_tag(body));
         const auto &snapshot = edit_fixtures_[index];
         if (snapshot.size() != body.fixtures.size())
             return true;
@@ -541,7 +560,7 @@
             state.transform_version = body.transform_version;
             state.geometry_version = body.geometry_version;
             if (body.use_default_shape) {
-                state.shape = state_of(body, body_hash(body));
+                state.shape = state_of(body, fast_shape_tag(body));
                 continue;
             }
             auto &snapshot = edit_fixtures_[i];
@@ -1022,11 +1041,21 @@
         c.default_b = c.b->use_default_shape;
         c.shape_hash_a = current_hash(fa);
         c.shape_hash_b = current_hash(fb);
-        c.friction = std::sqrt(std::max(0.0f, fa.material.friction * fb.material.friction));
+        c.friction = Material::combine_friction(fa.material, fb.material);
         if (!has_manifold)
             m = contact_manifold(*fa.shape, ta, *fb.shape, tb, contact.normal, contact.point,
                                  -contact.penetration, std::max(0.002f, spec_margin));
         c.manifold = m;
+        if (m.count == 1 && fa.body->local_center == Vec2{} && fb.body->local_center == Vec2{} &&
+            fa.local.position == Vec2{} && fb.local.position == Vec2{}) {
+            if (const auto *ca = std::get_if<Circle>(fa.shape)) {
+                if (const auto *cb = std::get_if<Circle>(fb.shape)) {
+                    c.circle_circle = true;
+                    c.circle_arm_a = ca->radius;
+                    c.circle_arm_b = cb->radius;
+                }
+            }
+        }
         // One rotation/centroid pair per constraint: every contact
         // point shares it, and the solver converts back for free.
         const Rot rot_a = contact_rotation(*c.a), rot_b = contact_rotation(*c.b);
@@ -1048,7 +1077,7 @@
             float speed = (point_velocity(*c.b, rb) - point_velocity(*c.a, ra)).dot(c.normal);
             p.target = -speed > std::max(1.0f, std::min(fa.restitution_threshold,
                                                         fb.restitution_threshold))
-                           ? -std::max(fa.material.restitution, fb.material.restitution) * speed
+                           ? -Material::combine_restitution(fa.material, fb.material) * speed
                            : 0;
             if (old && old->c.normal.dot(c.normal) > 0.95f) {
                 for (int n = 0; n < old->c.count; ++n) {

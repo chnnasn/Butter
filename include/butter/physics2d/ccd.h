@@ -28,6 +28,14 @@ struct SweepHit {
     Vec2 normal{}, point{}; // normal from A to B
     bool converged{true};
 };
+enum class CCDMode {
+    Disabled,
+    Discrete,
+    Speculative,
+    BulletsOnly,
+    Continuous,
+    Adaptive
+};
 struct CcdSettings {
     bool enabled{true};
     int max_impacts{32}; // Per moving body, not per world.
@@ -38,6 +46,29 @@ struct CcdSettings {
     // at least one dynamic body is marked `bullet = true`. Non-bullet bodies
     // integrate discretely (`p += v * dt`), matching Box2D 2.4.1's default cost.
     bool bullets_only{false};
+    CCDMode mode{CCDMode::Continuous};
+
+    CcdSettings &set_mode(CCDMode m) {
+        mode = m;
+        switch (m) {
+        case CCDMode::Disabled:
+        case CCDMode::Discrete:
+        case CCDMode::Speculative:
+            enabled = false;
+            bullets_only = false;
+            break;
+        case CCDMode::BulletsOnly:
+            enabled = true;
+            bullets_only = true;
+            break;
+        case CCDMode::Continuous:
+        case CCDMode::Adaptive:
+            enabled = true;
+            bullets_only = false;
+            break;
+        }
+        return *this;
+    }
 };
 enum class CcdFailure { ImpactBudget, NonConvergence, ZeroTimeRepeat };
 struct CcdDiagnostic {
@@ -513,6 +544,91 @@ inline std::optional<SweepHit> sweep_shapes(const Shape &a, const ShapeSweep &sa
     if (!supported(a) || !supported(b) || !swept_bounds(a, sa).overlaps(swept_bounds(b, sb)))
         return {};
     const float tolerance = std::max(settings.tolerance, 1.0e-6f);
+    // Exact analytical slab sweep for pure-translation axis-aligned Box vs Box.
+    // Eliminates iterative conservative advancement for fast axis-aligned bullets vs walls.
+    if (const auto *ba = std::get_if<Box>(&a)) {
+        if (const auto *bb = std::get_if<Box>(&b)) {
+            if (sa.start.angle == 0.0f && sa.end.angle == 0.0f && sa.local.angle == 0.0f &&
+                sb.start.angle == 0.0f && sb.end.angle == 0.0f && sb.local.angle == 0.0f) {
+                const Vec2 pa0 = sa.start.position + sa.local.position;
+                const Vec2 pb0 = sb.start.position + sb.local.position;
+                const Vec2 va = sa.end.position - sa.start.position;
+                const Vec2 vb = sb.end.position - sb.start.position;
+                const Vec2 vrel = va - vb;
+                const Vec2 ext = ba->half_extents + bb->half_extents;
+                const Vec2 d0 = pa0 - pb0;
+                const float ox = ext.x - std::abs(d0.x);
+                const float oy = ext.y - std::abs(d0.y);
+                // Only take the analytical slab fast path when strictly separated at t=0.
+                // Resting/touching pairs keep the general conservative advancement path.
+                if (ox >= -tolerance && oy >= -tolerance)
+                    goto general_sweep;
+                const float eps = 1.0e-9f;
+                float tx0 = -std::numeric_limits<float>::infinity();
+                float tx1 = std::numeric_limits<float>::infinity();
+                float ty0 = -std::numeric_limits<float>::infinity();
+                float ty1 = std::numeric_limits<float>::infinity();
+                float nx = 0.0f, ny = 0.0f;
+                const float ex = ext.x + tolerance * 0.5f;
+                const float ey = ext.y + tolerance * 0.5f;
+                if (std::abs(vrel.x) < eps) {
+                    if (std::abs(d0.x) > ex)
+                        return {};
+                } else {
+                    const float inv = 1.0f / vrel.x;
+                    float t0 = (-ex - d0.x) * inv;
+                    float t1 = (ex - d0.x) * inv;
+                    nx = vrel.x > 0.0f ? 1.0f : -1.0f;
+                    if (t0 > t1) std::swap(t0, t1);
+                    tx0 = t0;
+                    tx1 = t1;
+                }
+                if (std::abs(vrel.y) < eps) {
+                    if (std::abs(d0.y) > ey)
+                        return {};
+                } else {
+                    const float inv = 1.0f / vrel.y;
+                    float t0 = (-ey - d0.y) * inv;
+                    float t1 = (ey - d0.y) * inv;
+                    ny = vrel.y > 0.0f ? 1.0f : -1.0f;
+                    if (t0 > t1) std::swap(t0, t1);
+                    ty0 = t0;
+                    ty1 = t1;
+                }
+                const float t_enter = std::max(tx0, ty0);
+                const float t_exit = std::min(tx1, ty1);
+                if (t_enter <= t_exit && t_enter >= 0.0f && t_enter <= 1.0f) {
+                    const float frac = t_enter;
+                    Vec2 normal{};
+                    if (tx0 >= ty0 && nx != 0.0f)
+                        normal = {nx, 0.0f};
+                    else if (ny != 0.0f)
+                        normal = {0.0f, ny};
+                    else
+                        goto general_sweep;
+                    if (vrel.dot(normal) <= 1.0e-8f)
+                        return {};
+                    const Vec2 pa = pa0 + va * frac;
+                    const Vec2 pb = pb0 + vb * frac;
+                    Vec2 pt{};
+                    if (normal.x != 0.0f) {
+                        const float x = pa.x + normal.x * ba->half_extents.x;
+                        const float y0 = std::max(pa.y - ba->half_extents.y, pb.y - bb->half_extents.y);
+                        const float y1 = std::min(pa.y + ba->half_extents.y, pb.y + bb->half_extents.y);
+                        pt = {x, (y0 + y1) * 0.5f};
+                    } else {
+                        const float y = pa.y + normal.y * ba->half_extents.y;
+                        const float x0 = std::max(pa.x - ba->half_extents.x, pb.x - bb->half_extents.x);
+                        const float x1 = std::min(pa.x + ba->half_extents.x, pb.x + bb->half_extents.x);
+                        pt = {(x0 + x1) * 0.5f, y};
+                    }
+                    return SweepHit{frac, normal, pt, true};
+                }
+                return {};
+            }
+        }
+    }
+general_sweep:
     const Vec2 relative =
         (sb.end.position - sb.start.position) - (sa.end.position - sa.start.position);
     const float angular =
@@ -677,8 +793,8 @@ struct CcdWorkspace {
     // without knowing how the islands were discovered, and laid out as
     // island -> its members so that neither the swept bounds nor the integration
     // has to walk the whole group once per island.
-    std::vector<std::size_t> island_of, island_root, body_island, island_offset, island_cursor,
-        island_members;
+    std::vector<std::size_t> island_of, island_root, island_size, body_island, island_offset,
+        island_cursor, island_members;
 };
 
 // Optional swept-island partition of a group's movers. Bodies carrying the same
@@ -1763,19 +1879,50 @@ inline CcdStatistics advance_continuous_impl(std::vector<CcdMotion> &bodies, flo
     island_of.assign(movers, movers);
     auto &root_id = scratch.island_root;
     root_id.assign(movers, movers);
+    auto &root_size = scratch.island_size;
+    root_size.assign(movers, 0);
+    for (std::size_t k = 0; k < movers; ++k)
+        ++root_size[find(k)];
+    // Precompute/reuse the stationary bounding box envelope so completely isolated
+    // single-mover islands (e.g. bullets flying in open space) integrate directly
+    // without populating per-island sweep workspaces.
+    AABB stat_union{{std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity()},
+                    {-std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()}};
+    if (!statics.empty()) {
+        if (scratch.stationary_valid) {
+            stat_union = scratch.stationary_total;
+        } else {
+            for (std::size_t si : statics) {
+                const auto &s = bodies[si];
+                for (const auto &f : s.colliders) {
+                    const AABB sb = compute_aabb(*f.shape, s.sweep(0.0f, f).at(0));
+                    stat_union.min.x = std::min(stat_union.min.x, sb.min.x);
+                    stat_union.min.y = std::min(stat_union.min.y, sb.min.y);
+                    stat_union.max.x = std::max(stat_union.max.x, sb.max.x);
+                    stat_union.max.y = std::max(stat_union.max.y, sb.max.y);
+                }
+            }
+        }
+    }
+    const bool has_statics = stat_union.min.x <= stat_union.max.x;
     std::size_t islands = 0;
+    auto &body_island = scratch.body_island;
+    body_island.assign(bodies.size(), CcdIslands::kSkipIsland);
     for (std::size_t k = 0; k < movers; ++k) {
         const std::size_t r = find(k);
+        if (root_size[r] == 1 && (!has_statics || !bounds[k].box.overlaps(stat_union))) {
+            bodies[bounds[k].i].integrate(dt);
+            continue;
+        }
         if (root_id[r] == movers)
             root_id[r] = islands++;
         island_of[k] = root_id[r];
-    }
-    // Mark all non-moving bodies with `kSkipIsland` so `advance_continuous_group_impl`
-    // never merges sleeping/stationary bodies into island 0.
-    auto &body_island = scratch.body_island;
-    body_island.assign(bodies.size(), CcdIslands::kSkipIsland);
-    for (std::size_t k = 0; k < movers; ++k)
         body_island[bounds[k].i] = island_of[k];
+    }
+    if (islands == 0) {
+        total.advanced_time = dt;
+        return total;
+    }
     total = advance_continuous_group_impl(bodies, dt, settings, filter, impact, &scratch,
                                           stationary_changed,
                                           CcdIslands{body_island.data(), islands, vertical});

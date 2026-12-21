@@ -100,6 +100,8 @@ struct Constraint {
     Contact contact{};
     Manifold manifold{};
     bool event_contact{};
+    bool circle_circle{};
+    float circle_arm_a{}, circle_arm_b{};
 };
 
 struct CachedContact {
