@@ -115,6 +115,7 @@ struct Body {
     bool use_default_shape{true};
     bool fixed_rotation{false};
     std::uint8_t angular_lock_mask{0}; // bit0=X, bit1=Y, bit2=Z
+    std::uint8_t linear_lock_mask{0}; // World-space center-of-mass axes, same bits as angular_lock_mask.
     bool auto_mass{true};
     bool gravity_enabled{true};
     Vec3 force{};
@@ -124,6 +125,31 @@ struct Body {
     bool is_dynamic() const { return type == BodyType::Dynamic && inverse_mass > 0.0f && !sleeping; }
     bool is_static() const { return type == BodyType::Static; }
     bool is_kinematic() const { return type == BodyType::Kinematic; }
+
+    static constexpr std::uint8_t axis_mask(bool x, bool y, bool z) {
+        return std::uint8_t((x ? 1 : 0) | (y ? 2 : 0) | (z ? 4 : 0));
+    }
+
+    Vec3 project_linear(Vec3 v) const {
+        if (linear_lock_mask & 1) v.x = 0;
+        if (linear_lock_mask & 2) v.y = 0;
+        if (linear_lock_mask & 4) v.z = 0;
+        return v;
+    }
+
+    // n^T M^-1 n for a unit constraint direction. The caller can supply zero
+    // inverse mass for sleeping bodies or bodies held during CCD.
+    float directional_mass(const Vec3 &n, float inv_mass) const {
+        return linear_lock_mask ? inv_mass * n.dot(project_linear(n)) : inv_mass;
+    }
+
+    Body &lock_translation(bool x, bool y, bool z) {
+        linear_lock_mask = axis_mask(x, y, z);
+        velocity = project_linear(velocity);
+        wake();
+        note_mutated();
+        return *this;
+    }
 
     Vec3 center_of_mass() const {
         return transform.position + quat_rotate(transform.rotation, local_center);
@@ -232,7 +258,7 @@ struct Body {
     void apply_impulse(const Vec3 &impulse) {
         wake();
         if (inverse_mass > 0.0f)
-            velocity += impulse * inverse_mass;
+            velocity += project_linear(impulse) * inverse_mass;
         note_activity();
     }
 
@@ -240,7 +266,7 @@ struct Body {
         wake();
         if (inverse_mass <= 0.0f)
             return;
-        velocity += impulse * inverse_mass;
+        velocity += project_linear(impulse) * inverse_mass;
         const Vec3 r = point - center_of_mass();
         angular_velocity += world_inverse_inertia_tensor() * r.cross(impulse);
         note_activity();
@@ -280,7 +306,7 @@ struct Body {
     }
 
     Body &set_velocity(Vec3 value) {
-        velocity = value;
+        velocity = project_linear(value);
         wake();
         note_activity();
         return *this;

@@ -28,18 +28,31 @@ inline Mat3 skew(const Vec3 &r) {
     };
 }
 
-// 3x3 effective mass matrix K = (inv_ma + inv_mb)*I - [ra]x * Ia^-1 * [ra]x - [rb]x * Ib^-1 * [rb]x
-inline Mat3 point_to_point_k(float inv_ma, const Mat3 &inv_ia, const Vec3 &ra,
-                             float inv_mb, const Mat3 &inv_ib, const Vec3 &rb) {
+// 3x3 effective mass matrix K = M_a^-1 + M_b^-1 - [ra]x * Ia^-1 * [ra]x - [rb]x * Ib^-1 * [rb]x
+inline Mat3 point_to_point_k(const Body &a, const Mat3 &inv_ia, const Vec3 &ra,
+                             const Body &b, const Mat3 &inv_ib, const Vec3 &rb) {
     const Mat3 sa = skew(ra);
     const Mat3 sb = skew(rb);
     const Mat3 ka = sa * inv_ia * sa.transposed();
     const Mat3 kb = sb * inv_ib * sb.transposed();
-    Mat3 k = Mat3::diagonal(inv_ma + inv_mb, inv_ma + inv_mb, inv_ma + inv_mb);
+    const float ma = a.type == BodyType::Dynamic ? a.inverse_mass : 0;
+    const float mb = b.type == BodyType::Dynamic ? b.inverse_mass : 0;
+    const Vec3 diagonal = a.project_linear({ma, ma, ma}) + b.project_linear({mb, mb, mb});
+    Mat3 k = Mat3::diagonal(diagonal.x, diagonal.y, diagonal.z);
     for (int i = 0; i < 3; ++i)
         for (int j = 0; j < 3; ++j)
             k.m[i][j] += ka.m[i][j] + kb.m[i][j];
+    // A fully immovable row would make the inverse vanish for the free
+    // axes too. Its impulse has no translational or angular response.
+    if (a.linear_lock_mask || b.linear_lock_mask)
+        for (int i = 0; i < 3; ++i)
+            if (k.m[i][i] == 0) k.m[i][i] = 1;
     return k;
+}
+
+inline float linear_k(const Body &a, const Body &b, const Vec3 &axis) {
+    return (a.type == BodyType::Dynamic ? a.directional_mass(axis, a.inverse_mass) : 0) +
+           (b.type == BodyType::Dynamic ? b.directional_mass(axis, b.inverse_mass) : 0);
 }
 
 inline void apply_linear_angular_impulse(Body &a, Body &b,
@@ -47,11 +60,11 @@ inline void apply_linear_angular_impulse(Body &a, Body &b,
                                          const Mat3 &inv_ia, const Mat3 &inv_ib,
                                          const Vec3 &impulse) {
     if (a.type == BodyType::Dynamic && a.inverse_mass > 0.0f) {
-        a.velocity -= impulse * a.inverse_mass;
+        a.velocity -= a.project_linear(impulse) * a.inverse_mass;
         a.angular_velocity -= inv_ia * ra.cross(impulse);
     }
     if (b.type == BodyType::Dynamic && b.inverse_mass > 0.0f) {
-        b.velocity += impulse * b.inverse_mass;
+        b.velocity += b.project_linear(impulse) * b.inverse_mass;
         b.angular_velocity += inv_ib * rb.cross(impulse);
     }
 }
@@ -90,14 +103,14 @@ inline void apply_position_impulse(Body &a, Body &b,
                                    const Mat3 &inv_ia, const Mat3 &inv_ib,
                                    const Vec3 &impulse) {
     if (a.type == BodyType::Dynamic && a.inverse_mass > 0.0f) {
-        a.transform.position -= impulse * a.inverse_mass;
+        a.transform.position -= a.project_linear(impulse) * a.inverse_mass;
         const Vec3 dw = inv_ia * ra.cross(impulse);
         const float mag = dw.length();
         if (mag > 1.0e-7f)
             a.rotate_by(Quat::from_axis_angle(dw / mag, -mag));
     }
     if (b.type == BodyType::Dynamic && b.inverse_mass > 0.0f) {
-        b.transform.position += impulse * b.inverse_mass;
+        b.transform.position += b.project_linear(impulse) * b.inverse_mass;
         const Vec3 dw = inv_ib * rb.cross(impulse);
         const float mag = dw.length();
         if (mag > 1.0e-7f)
@@ -156,8 +169,7 @@ struct DistanceJoint {
 
         const Vec3 ran = cached_ra.cross(cached_axis);
         const Vec3 rbn = cached_rb.cross(cached_axis);
-        const float inv_m = (a->type == BodyType::Dynamic ? a->inverse_mass : 0.0f) +
-                            (b->type == BodyType::Dynamic ? b->inverse_mass : 0.0f);
+        const float inv_m = joint_detail::linear_k(*a, *b, cached_axis);
         float k = inv_m + ran.dot(cached_inv_ia * ran) + rbn.dot(cached_inv_ib * rbn);
 
         float target = length;
@@ -231,8 +243,7 @@ struct DistanceJoint {
         const Mat3 inv_ib = b->world_inverse_inertia_tensor();
         const Vec3 ran = ra.cross(axis);
         const Vec3 rbn = rb.cross(axis);
-        const float inv_m = (a->type == BodyType::Dynamic ? a->inverse_mass : 0.0f) +
-                            (b->type == BodyType::Dynamic ? b->inverse_mass : 0.0f);
+        const float inv_m = joint_detail::linear_k(*a, *b, axis);
         const float k = inv_m + ran.dot(inv_ia * ran) + rbn.dot(inv_ib * rbn);
         if (k <= 1.0e-12f)
             return 0.0f;
@@ -274,9 +285,7 @@ struct BallSocketJoint : DistanceJoint {
         cached_inv_ib = b->world_inverse_inertia_tensor();
         cached_ra = transform_point(a->transform, anchor_a) - a->center_of_mass();
         cached_rb = transform_point(b->transform, anchor_b) - b->center_of_mass();
-        const float ima = a->type == BodyType::Dynamic ? a->inverse_mass : 0.0f;
-        const float imb = b->type == BodyType::Dynamic ? b->inverse_mass : 0.0f;
-        const Mat3 K = joint_detail::point_to_point_k(ima, cached_inv_ia, cached_ra, imb, cached_inv_ib, cached_rb);
+        const Mat3 K = joint_detail::point_to_point_k(*a, cached_inv_ia, cached_ra, *b, cached_inv_ib, cached_rb);
         p2p_mass = mat3_inverse(K);
         swing_error = twist_error = 0.0f;
         if (max_swing < kPi || min_twist > -kPi || max_twist < kPi) {
@@ -339,9 +348,7 @@ struct BallSocketJoint : DistanceJoint {
         const Vec3 rb = wb - b->center_of_mass();
         const Mat3 inv_ia = a->world_inverse_inertia_tensor();
         const Mat3 inv_ib = b->world_inverse_inertia_tensor();
-        const float ima = a->type == BodyType::Dynamic ? a->inverse_mass : 0.0f;
-        const float imb = b->type == BodyType::Dynamic ? b->inverse_mass : 0.0f;
-        const Mat3 K = joint_detail::point_to_point_k(ima, inv_ia, ra, imb, inv_ib, rb);
+        const Mat3 K = joint_detail::point_to_point_k(*a, inv_ia, ra, *b, inv_ib, rb);
         const Vec3 clamped = err > 0.2f ? (C * (0.2f / err)) : C;
         const Vec3 impulse = mat3_inverse(K) * (-clamped);
         joint_detail::apply_position_impulse(*a, *b, ra, rb, inv_ia, inv_ib, impulse);
@@ -399,10 +406,8 @@ struct HingeJoint : DistanceJoint {
         cached_inv_ib = b->world_inverse_inertia_tensor();
         cached_ra = transform_point(a->transform, anchor_a) - a->center_of_mass();
         cached_rb = transform_point(b->transform, anchor_b) - b->center_of_mass();
-        const float ima = a->type == BodyType::Dynamic ? a->inverse_mass : 0.0f;
-        const float imb = b->type == BodyType::Dynamic ? b->inverse_mass : 0.0f;
         p2p_mass = mat3_inverse(joint_detail::point_to_point_k(
-            ima, cached_inv_ia, cached_ra, imb, cached_inv_ib, cached_rb));
+            *a, cached_inv_ia, cached_ra, *b, cached_inv_ib, cached_rb));
 
         const Vec3 ax_a = quat_rotate(a->transform.rotation, local_axis_a).normalized();
         const Vec3 ax_b = quat_rotate(b->transform.rotation, local_axis_b).normalized();
@@ -498,9 +503,7 @@ struct HingeJoint : DistanceJoint {
             const Vec3 rb = wb - b->center_of_mass();
             const Mat3 inv_ia = a->world_inverse_inertia_tensor();
             const Mat3 inv_ib = b->world_inverse_inertia_tensor();
-            const float ima = a->type == BodyType::Dynamic ? a->inverse_mass : 0.0f;
-            const float imb = b->type == BodyType::Dynamic ? b->inverse_mass : 0.0f;
-            const Mat3 K = joint_detail::point_to_point_k(ima, inv_ia, ra, imb, inv_ib, rb);
+            const Mat3 K = joint_detail::point_to_point_k(*a, inv_ia, ra, *b, inv_ib, rb);
             const Vec3 clamped = err > 0.2f ? (C * (0.2f / err)) : C;
             joint_detail::apply_position_impulse(*a, *b, ra, rb, inv_ia, inv_ib, mat3_inverse(K) * (-clamped));
         }
@@ -555,8 +558,6 @@ struct PrismaticJoint : DistanceJoint {
         const Vec3 wb = transform_point(b->transform, anchor_b);
         cached_ra = wa - a->center_of_mass();
         cached_rb = wb - b->center_of_mass();
-        const float ima = a->type == BodyType::Dynamic ? a->inverse_mass : 0.0f;
-        const float imb = b->type == BodyType::Dynamic ? b->inverse_mass : 0.0f;
 
         axis_world = quat_rotate(a->transform.rotation, local_axis_a).normalized();
         build_tangent_basis(axis_world, perp1, perp2);
@@ -568,7 +569,7 @@ struct PrismaticJoint : DistanceJoint {
         auto axis_k = [&](const Vec3 &u) {
             const Vec3 ra_u = cached_ra.cross(u);
             const Vec3 rb_u = cached_rb.cross(u);
-            const float k = ima + imb + ra_u.dot(cached_inv_ia * ra_u) + rb_u.dot(cached_inv_ib * rb_u);
+            const float k = joint_detail::linear_k(*a, *b, u) + ra_u.dot(cached_inv_ia * ra_u) + rb_u.dot(cached_inv_ib * rb_u);
             return k > 1.0e-12f ? 1.0f / k : 0.0f;
         };
         perp1_mass = axis_k(perp1);
@@ -651,9 +652,7 @@ struct PrismaticJoint : DistanceJoint {
             const Vec3 rb = wb - b->center_of_mass();
             const Mat3 inv_ia = a->world_inverse_inertia_tensor();
             const Mat3 inv_ib = b->world_inverse_inertia_tensor();
-            const float ima = a->type == BodyType::Dynamic ? a->inverse_mass : 0.0f;
-            const float imb = b->type == BodyType::Dynamic ? b->inverse_mass : 0.0f;
-            const Mat3 K = joint_detail::point_to_point_k(ima, inv_ia, ra, imb, inv_ib, rb);
+            const Mat3 K = joint_detail::point_to_point_k(*a, inv_ia, ra, *b, inv_ib, rb);
             const Vec3 clamped = err > 0.2f ? (lat * (0.2f / err)) : lat;
             joint_detail::apply_position_impulse(*a, *b, ra, rb, inv_ia, inv_ib, mat3_inverse(K) * (-clamped));
         }
@@ -682,10 +681,8 @@ struct WeldJoint : DistanceJoint {
         cached_inv_ib = b->world_inverse_inertia_tensor();
         cached_ra = transform_point(a->transform, anchor_a) - a->center_of_mass();
         cached_rb = transform_point(b->transform, anchor_b) - b->center_of_mass();
-        const float ima = a->type == BodyType::Dynamic ? a->inverse_mass : 0.0f;
-        const float imb = b->type == BodyType::Dynamic ? b->inverse_mass : 0.0f;
         p2p_mass = mat3_inverse(joint_detail::point_to_point_k(
-            ima, cached_inv_ia, cached_ra, imb, cached_inv_ib, cached_rb));
+            *a, cached_inv_ia, cached_ra, *b, cached_inv_ib, cached_rb));
 
         Mat3 K_ang = mat3_add(cached_inv_ia, cached_inv_ib);
         const Vec3 err = joint_detail::angular_error_world(a->transform.rotation, b->transform.rotation, reference_rotation);
@@ -738,9 +735,7 @@ struct WeldJoint : DistanceJoint {
             const Vec3 rb = wb - b->center_of_mass();
             const Mat3 inv_ia = a->world_inverse_inertia_tensor();
             const Mat3 inv_ib = b->world_inverse_inertia_tensor();
-            const float ima = a->type == BodyType::Dynamic ? a->inverse_mass : 0.0f;
-            const float imb = b->type == BodyType::Dynamic ? b->inverse_mass : 0.0f;
-            const Mat3 K = joint_detail::point_to_point_k(ima, inv_ia, ra, imb, inv_ib, rb);
+            const Mat3 K = joint_detail::point_to_point_k(*a, inv_ia, ra, *b, inv_ib, rb);
             const Vec3 clamped = err > 0.2f ? (C * (0.2f / err)) : C;
             joint_detail::apply_position_impulse(*a, *b, ra, rb, inv_ia, inv_ib, mat3_inverse(K) * (-clamped));
         }
@@ -785,8 +780,6 @@ struct WheelJoint : DistanceJoint {
         const Vec3 wb = transform_point(b->transform, anchor_b);
         cached_ra = wa - a->center_of_mass();
         cached_rb = wb - b->center_of_mass();
-        const float ima = a->type == BodyType::Dynamic ? a->inverse_mass : 0.0f;
-        const float imb = b->type == BodyType::Dynamic ? b->inverse_mass : 0.0f;
 
         susp_axis = quat_rotate(a->transform.rotation, local_axis_a).normalized();
         spin_axis = quat_rotate(a->transform.rotation, local_spin_axis_a).normalized();
@@ -800,7 +793,7 @@ struct WheelJoint : DistanceJoint {
         auto axis_k = [&](const Vec3 &u) {
             const Vec3 ra_u = cached_ra.cross(u);
             const Vec3 rb_u = cached_rb.cross(u);
-            return ima + imb + ra_u.dot(cached_inv_ia * ra_u) + rb_u.dot(cached_inv_ib * rb_u);
+            return joint_detail::linear_k(*a, *b, u) + ra_u.dot(cached_inv_ia * ra_u) + rb_u.dot(cached_inv_ib * rb_u);
         };
         const float kp1 = axis_k(perp1);
         const float kp2 = axis_k(perp2);
@@ -859,8 +852,7 @@ struct WheelJoint : DistanceJoint {
             joint_detail::apply_angular_impulse(*a, *b, cached_inv_ia, cached_inv_ib, spin_axis * imp);
         }
         if (enable_limit) {
-            const float ks_raw = (a->type == BodyType::Dynamic ? a->inverse_mass : 0.0f) +
-                                 (b->type == BodyType::Dynamic ? b->inverse_mass : 0.0f);
+            const float ks_raw = joint_detail::linear_k(*a, *b, susp_axis);
             const float lim_m = ks_raw > 1.0e-12f ? 1.0f / ks_raw : 0.0f;
             if (lim_m > 0.0f && current_translation < lower_translation) {
                 const float cdot = susp_axis.dot(rel_v());
@@ -908,9 +900,7 @@ struct WheelJoint : DistanceJoint {
             const Vec3 rb = wb - b->center_of_mass();
             const Mat3 inv_ia = a->world_inverse_inertia_tensor();
             const Mat3 inv_ib = b->world_inverse_inertia_tensor();
-            const float ima = a->type == BodyType::Dynamic ? a->inverse_mass : 0.0f;
-            const float imb = b->type == BodyType::Dynamic ? b->inverse_mass : 0.0f;
-            const Mat3 K = joint_detail::point_to_point_k(ima, inv_ia, ra, imb, inv_ib, rb);
+            const Mat3 K = joint_detail::point_to_point_k(*a, inv_ia, ra, *b, inv_ib, rb);
             const Vec3 clamped = err > 0.2f ? (lat * (0.2f / err)) : lat;
             joint_detail::apply_position_impulse(*a, *b, ra, rb, inv_ia, inv_ib, mat3_inverse(K) * (-clamped));
         }

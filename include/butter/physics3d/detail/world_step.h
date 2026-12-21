@@ -4,12 +4,15 @@
 #ifdef BUTTER_PHYSICS3D_WORLD_IMPL
 
 void integrate_body_velocity(Body &b, float dt) {
+    if (b.is_kinematic() && b.linear_lock_mask)
+        b.velocity = b.project_linear(b.velocity);
     if (b.type != BodyType::Dynamic || b.sleeping || b.inverse_mass <= 0.0f)
         return;
     any_dynamic_awake_this_step_ = true;
     if (b.gravity_enabled)
         b.velocity += config_.gravity * dt;
     b.velocity += b.force * (b.inverse_mass * dt);
+    if (b.linear_lock_mask) b.velocity = b.project_linear(b.velocity);
     if (b.torque != Vec3{})
         b.angular_velocity += (cached_inverse_inertia(b) * b.torque) * dt;
     // One backward Euler Newton step in the body frame for I*w' + w x (I*w) = 0.
@@ -580,18 +583,19 @@ bool advance_ccd_island(std::span<const std::size_t> members, float dt, float &l
             const float imb = b_dyn ? bb.inverse_mass : 0.0f;
             const Vec3 ra_n = ra.cross(h.normal);
             const Vec3 rb_n = rb.cross(h.normal);
-            const float kn = ima + imb + ra_n.dot(inv_ia * ra_n) + rb_n.dot(inv_ib * rb_n);
+            const float kn = ba.directional_mass(h.normal, ima) + bb.directional_mass(h.normal, imb)
+                           + ra_n.dot(inv_ia * ra_n) + rb_n.dot(inv_ib * rb_n);
             if (kn <= 1.0e-12f)
                 continue;
 
             const float jn = (1.0f + h.restitution) * vn / kn;
             const Vec3 pn = h.normal * jn;
             if (a_dyn) {
-                ba.velocity -= pn * ima;
+                ba.velocity -= ba.project_linear(pn) * ima;
                 ba.angular_velocity -= inv_ia * ra.cross(pn);
             }
             if (b_dyn) {
-                bb.velocity += pn * imb;
+                bb.velocity += bb.project_linear(pn) * imb;
                 bb.angular_velocity += inv_ib * rb.cross(pn);
             }
             if (h.friction > 0.0f) {
@@ -602,16 +606,17 @@ bool advance_ccd_island(std::span<const std::size_t> members, float dt, float &l
                     tang /= t_len;
                     const Vec3 ra_t = ra.cross(tang);
                     const Vec3 rb_t = rb.cross(tang);
-                    const float kt = ima + imb + ra_t.dot(inv_ia * ra_t) + rb_t.dot(inv_ib * rb_t);
+                    const float kt = ba.directional_mass(tang, ima) + bb.directional_mass(tang, imb)
+                                   + ra_t.dot(inv_ia * ra_t) + rb_t.dot(inv_ib * rb_t);
                     if (kt > 1.0e-12f) {
                         const float jt = std::clamp(t_len / kt, 0.0f, h.friction * jn);
                         const Vec3 pt = tang * jt;
                         if (a_dyn) {
-                            ba.velocity -= pt * ima;
+                            ba.velocity -= ba.project_linear(pt) * ima;
                             ba.angular_velocity -= inv_ia * ra.cross(pt);
                         }
                         if (b_dyn) {
-                            bb.velocity += pt * imb;
+                            bb.velocity += bb.project_linear(pt) * imb;
                             bb.angular_velocity += inv_ib * rb.cross(pt);
                         }
                     }

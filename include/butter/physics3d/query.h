@@ -399,17 +399,20 @@ inline std::optional<ShapeCastHit> shape_cast_pair(const Shape &moving, const Tr
 
     float t = 0.0f;
     Transform cur = start;
-    const DistanceResult init = gjk_distance(moving, cur, target, target_t);
-    if (init.overlapping)
-        return ShapeCastHit{index, init.point_b, (-init.normal).normalized(), 0.0f};
+    DistanceResult d = gjk_distance(moving, cur, target, target_t);
+    if (d.overlapping)
+        return ShapeCastHit{index, d.point_b, (-d.normal).normalized(), 0.0f};
 
     constexpr float kTol = 1.0e-4f;
+    Vec3 separating_normal = -d.normal;
+    Vec3 witness = d.point_b;
     for (int iter = 0; iter < 32; ++iter) {
-        cur.position = start.position + translation * t;
-        const DistanceResult d = gjk_distance(moving, cur, target, target_t);
-        if (d.distance <= kTol) {
-            return ShapeCastHit{index, d.point_b, (-d.normal).normalized(), t};
-        }
+        // At overlap GJK no longer has a separating axis. Keep the last
+        // reliable one, especially for glancing sweeps along a floor or wall.
+        if (d.overlapping || d.distance <= kTol)
+            return ShapeCastHit{index, d.overlapping ? witness : d.point_b, separating_normal.normalized(), t};
+        separating_normal = -d.normal;
+        witness = d.point_b;
         const float closing = translation.dot(d.normal);
         if (closing <= 1.0e-6f)
             return std::nullopt;
@@ -417,6 +420,8 @@ inline std::optional<ShapeCastHit> shape_cast_pair(const Shape &moving, const Tr
         t += dt;
         if (t > max_fraction)
             return std::nullopt;
+        cur.position = start.position + translation * t;
+        d = gjk_distance(moving, cur, target, target_t);
     }
     return std::nullopt;
 }

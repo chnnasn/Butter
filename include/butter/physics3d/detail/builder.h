@@ -60,6 +60,10 @@ class BodyBuilder {
     BodyBuilder &restitution(float value) { material_.restitution = value; return *this; }
     BodyBuilder &bounciness(float value) { return restitution(value); }
     BodyBuilder &trigger(bool value = true) { trigger_ = value; return *this; }
+    BodyBuilder &lock_translation(bool x, bool y, bool z) {
+        linear_lock_mask_ = Body::axis_mask(x, y, z);
+        return *this;
+    }
     BodyBuilder &fixed_rotation(bool value = true) { fixed_rotation_ = value; return *this; }
     BodyBuilder &gravity_enabled(bool value) { gravity_enabled_ = value; return *this; }
     BodyBuilder &damping(float linear, float angular = 0.02f) {
@@ -83,6 +87,7 @@ class BodyBuilder {
     bool trigger_{false};
     bool bullet_{false};
     bool fixed_rotation_{false};
+    std::uint8_t linear_lock_mask_{0};
     bool gravity_enabled_{true};
     float linear_damping_{0.02f};
     float angular_damping_{0.02f};

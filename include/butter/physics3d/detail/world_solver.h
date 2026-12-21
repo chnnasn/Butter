@@ -10,6 +10,7 @@ void pack_solver_body(std::size_t i) {
     sb.wx = b.angular_velocity.x; sb.wy = b.angular_velocity.y; sb.wz = b.angular_velocity.z;
     if (b.type == BodyType::Dynamic && !b.sleeping && b.inverse_mass > 0.0f) {
         sb.inv_mass = b.inverse_mass;
+        sb.linear_inv_mass = b.project_linear({sb.inv_mass, sb.inv_mass, sb.inv_mass});
         const Mat3 iw = cached_inverse_inertia(b);
         sb.i00 = iw.m[0][0]; sb.i01 = iw.m[0][1]; sb.i02 = iw.m[0][2];
         sb.i11 = iw.m[1][1]; sb.i12 = iw.m[1][2]; sb.i22 = iw.m[2][2];
@@ -264,9 +265,9 @@ static void apply_solver_impulse(SolverBody &ba, SolverBody &bb,
                                  const Vec3 &ra, const Vec3 &rb,
                                  const Vec3 &impulse) {
     if (ba.inv_mass > 0.0f) {
-        ba.vx -= impulse.x * ba.inv_mass;
-        ba.vy -= impulse.y * ba.inv_mass;
-        ba.vz -= impulse.z * ba.inv_mass;
+        ba.vx -= impulse.x * ba.linear_inv_mass.x;
+        ba.vy -= impulse.y * ba.linear_inv_mass.y;
+        ba.vz -= impulse.z * ba.linear_inv_mass.z;
         const float tx = ra.y * impulse.z - ra.z * impulse.y;
         const float ty = ra.z * impulse.x - ra.x * impulse.z;
         const float tz = ra.x * impulse.y - ra.y * impulse.x;
@@ -275,9 +276,9 @@ static void apply_solver_impulse(SolverBody &ba, SolverBody &bb,
         ba.wz -= ba.i02 * tx + ba.i12 * ty + ba.i22 * tz;
     }
     if (bb.inv_mass > 0.0f) {
-        bb.vx += impulse.x * bb.inv_mass;
-        bb.vy += impulse.y * bb.inv_mass;
-        bb.vz += impulse.z * bb.inv_mass;
+        bb.vx += impulse.x * bb.linear_inv_mass.x;
+        bb.vy += impulse.y * bb.linear_inv_mass.y;
+        bb.vz += impulse.z * bb.linear_inv_mass.z;
         const float tx = rb.y * impulse.z - rb.z * impulse.y;
         const float ty = rb.z * impulse.x - rb.x * impulse.z;
         const float tz = rb.x * impulse.y - rb.y * impulse.x;
@@ -381,7 +382,11 @@ void solve_island_velocities(SolverIsland &isl, float dt, int iterations, bool u
     }
 
     const bool use_packets = (config_.simd_contacts || config_.graph_colored_simd) &&
-                             isl.constraints.size() >= 2 && isl.joints.empty();
+                             isl.constraints.size() >= 2 && isl.joints.empty() &&
+                             // Packets encode scalar inverse mass. Only constrained
+                             // islands need the per-axis scalar solver.
+                             std::none_of(isl.bodies.begin(), isl.bodies.end(),
+                                          [&](auto i) { return bodies_[i]->linear_lock_mask != 0; });
     if (use_packets)
         build_island_packets(isl);
 
@@ -520,7 +525,8 @@ void solve_positions_subset(std::span<const std::size_t> constraint_indices,
                 const Vec3 rb = mid - b.center_of_mass();
                 const Vec3 ran = ra.cross(c.normal);
                 const Vec3 rbn = rb.cross(c.normal);
-                const float denom = ima + imb + ran.dot(inv_ia * ran) + rbn.dot(inv_ib * rbn);
+                const float denom = a.directional_mass(c.normal, ima) + b.directional_mass(c.normal, imb)
+                                  + ran.dot(inv_ia * ran) + rbn.dot(inv_ib * rbn);
                 if (denom <= 1.0e-12f)
                     continue;
 
@@ -528,14 +534,14 @@ void solve_positions_subset(std::span<const std::size_t> constraint_indices,
                 const float lambda = corr / denom;
                 const Vec3 impulse = c.normal * lambda;
                 if (ima > 0.0f) {
-                    a.transform.position -= impulse * ima;
+                    a.transform.position -= a.project_linear(impulse) * ima;
                     const Vec3 dw = inv_ia * ra.cross(impulse);
                     const float mag = dw.length();
                     if (mag > 1.0e-7f)
                         a.rotate_by(Quat::from_axis_angle(dw / mag, -mag));
                 }
                 if (imb > 0.0f) {
-                    b.transform.position += impulse * imb;
+                    b.transform.position += b.project_linear(impulse) * imb;
                     const Vec3 dw = inv_ib * rb.cross(impulse);
                     const float mag = dw.length();
                     if (mag > 1.0e-7f)

@@ -49,6 +49,7 @@ class World {
         std::size_t unchanged_contact_steps{};
         std::size_t refreshed_contact_steps{};
         std::size_t query_sync_scans{}, joint_filter_checks{};
+        std::size_t broadphase_bodies_checked{};
         std::size_t solver_island_builds{}, solver_island_reuses{};
         std::size_t simd_packets{};
         std::size_t color_waves{};
@@ -379,6 +380,7 @@ class World {
         move_slot(body_radius_, index, last);
         move_slot(sync_transform_, index, last);
         move_slot(sync_type_, index, last);
+        nonstatic_slots_valid_ = false;
         move_slot(sync_default_, index, last);
         move_slot(sync_fixture_count_, index, last);
         move_slot(sync_geom_hash_, index, last);
@@ -659,6 +661,9 @@ class World {
 
         if (config_.track_direct_field_writes)
             capture_edit_state();
+        // A callback can edit static geometry after the last broadphase sync.
+        if (!config_.enable_broadphase || on_post_solve || on_pre_solve || on_contact || on_trigger || contact_filter)
+            nonstatic_slots_valid_ = false;
         if (external_mutations_)
             external_mutations_->clear();
         if (contact_build_ran_)
@@ -814,6 +819,8 @@ class World {
     std::vector<std::size_t> sync_fixture_count_;
     std::vector<std::uint64_t> sync_geom_hash_;
     std::vector<std::size_t> moved_bodies_;
+    std::vector<std::size_t> nonstatic_slots_;
+    bool nonstatic_slots_valid_{false};
     bool broadphase_dirty_{true};
     float broadphase_synced_margin_{-1.0f};
     std::size_t broadphase_candidate_count_{0};
@@ -869,7 +876,8 @@ inline Body &BodyBuilder::build() {
     auto body = std::make_unique<Body>();
     body->type = type_;
     body->transform = {position_, rotation_};
-    body->velocity = velocity_;
+    body->linear_lock_mask = linear_lock_mask_;
+    body->velocity = body->project_linear(velocity_);
     body->angular_velocity = angular_velocity_;
     body->mass = (type_ != BodyType::Dynamic) ? 0.0f : mass_;
     body->inverse_mass = body->mass > 0.0f ? 1.0f / body->mass : 0.0f;

@@ -14,6 +14,7 @@ struct SolverBody {
     float vx{0}, vy{0}, vz{0};
     float wx{0}, wy{0}, wz{0};
     float inv_mass{0};
+    Vec3 linear_inv_mass{};
     float i00{0}, i01{0}, i02{0}, i11{0}, i12{0}, i22{0};
 };
 
@@ -303,6 +304,7 @@ void reindex_body(Body &body) {
     create_body_proxies(slot, broadphase_margin());
     refresh_body_neighbors(slot);
     sync_transform_[slot] = body.transform;
+    if (sync_type_[slot] != body.type) nonstatic_slots_valid_ = false;
     sync_type_[slot] = body.type;
     sync_default_[slot] = body.use_default_shape;
     sync_fixture_count_[slot] = body.fixtures.size();
@@ -311,6 +313,7 @@ void reindex_body(Body &body) {
 }
 
 void rebuild_broadphase() {
+    nonstatic_slots_.clear();
     tree_.clear();
     proxies_.clear();
     free_proxy_ = kNoFixture;
@@ -329,6 +332,7 @@ void rebuild_broadphase() {
 
     const float margin = broadphase_margin();
     for (std::size_t i = 0; i < n; ++i) {
+        if (!bodies_[i]->is_static()) nonstatic_slots_.push_back(i);
         create_body_proxies(i, margin);
         sync_transform_[i] = bodies_[i]->transform;
         sync_type_[i] = bodies_[i]->type;
@@ -354,6 +358,7 @@ void rebuild_broadphase() {
             });
         }
     }
+    nonstatic_slots_valid_ = true;
     broadphase_dirty_ = false;
     broadphase_synced_margin_ = margin;
 }
@@ -375,8 +380,13 @@ void sync_broadphase(bool for_query = false) const {
 
     self.moved_bodies_.clear();
     const std::size_t n = self.bodies_.size();
-    for (std::size_t i = 0; i < n; ++i) {
+    // In setter-only mode a static body cannot move between syncs unless
+    // the mutation log names it. A type change invalidates the slot list.
+    const bool sparse = !config_.track_direct_field_writes && self.nonstatic_slots_valid_ &&
+                        !on_pre_solve && !contact_filter && !on_trigger && !on_contact && !on_post_solve;
+    auto sync_slot = [&](std::size_t i) {
         const Body &b = *self.bodies_[i];
+        if (b.type != self.sync_type_[i]) self.nonstatic_slots_valid_ = false;
         const std::uint64_t ghash = self.body_geometry_hash(b, !for_query && !config_.track_direct_field_writes && !on_pre_solve && !contact_filter);
         const bool struct_changed = (b.type != self.sync_type_[i]) ||
                                     (b.use_default_shape != self.sync_default_[i]) ||
@@ -384,7 +394,7 @@ void sync_broadphase(bool for_query = false) const {
                                     (i >= self.sync_geom_hash_.size() || ghash != self.sync_geom_hash_[i]);
         const bool moved = !same_transform(b.transform, self.sync_transform_[i]);
         if (!struct_changed && !moved)
-            continue;
+            return;
 
         const Vec3 disp = b.transform.position - self.sync_transform_[i].position;
         self.sync_transform_[i] = b.transform;
@@ -398,7 +408,7 @@ void sync_broadphase(bool for_query = false) const {
             self.drop_body_proxies(i);
             self.create_body_proxies(i, margin);
             self.moved_bodies_.push_back(i);
-            continue;
+            return;
         }
 
         AABB combined = AABB::empty();
@@ -423,6 +433,24 @@ void sync_broadphase(bool for_query = false) const {
         self.body_bounds_[i] = combined;
         if (tree_moved)
             self.moved_bodies_.push_back(i);
+    };
+    if (sparse) {
+        self.step_statistics_.broadphase_bodies_checked += self.nonstatic_slots_.size();
+        for (auto i : self.nonstatic_slots_) sync_slot(i);
+        for (auto i : external_mutations_->slots) {
+            if (i < n && self.sync_type_[i] == BodyType::Static) {
+                ++self.step_statistics_.broadphase_bodies_checked;
+                sync_slot(i);
+            }
+        }
+    } else {
+        self.step_statistics_.broadphase_bodies_checked += n;
+        self.nonstatic_slots_.clear();
+        for (std::size_t i = 0; i < n; ++i) {
+            sync_slot(i);
+            if (!self.bodies_[i]->is_static()) self.nonstatic_slots_.push_back(i);
+        }
+        self.nonstatic_slots_valid_ = true;
     }
 
     for (std::size_t idx : self.moved_bodies_)

@@ -44,7 +44,8 @@ void set_point_coefficients(const Constraint &c, ContactPointHot &hp, float pene
     auto eff_mass = [&](const Vec3 &dir) -> float {
         const Vec3 ra_d = hp.ra.cross(dir);
         const Vec3 rb_d = hp.rb.cross(dir);
-        float denom = ima + imb + ra_d.dot(inv_ia * ra_d) + rb_d.dot(inv_ib * rb_d);
+        float denom = a.directional_mass(dir, ima) + b.directional_mass(dir, imb)
+                    + ra_d.dot(inv_ia * ra_d) + rb_d.dot(inv_ib * rb_d);
         if (config_.contact_stiffness > 0.0f && dt > 0.0f)
             denom += 1.0f / (dt * dt * config_.contact_stiffness);
         return denom > 1.0e-12f ? 1.0f / denom : 0.0f;
