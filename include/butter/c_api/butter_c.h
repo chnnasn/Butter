@@ -25,6 +25,11 @@ typedef struct ButterWorld2DOpaque *ButterWorld2DHandle;
 typedef struct ButterWorld3DOpaque *ButterWorld3DHandle;
 typedef struct ButterSnapshotOpaque *ButterSnapshotHandle;
 
+// Generational body handle encoding: ((uint64_t)generation << 32) | (uint64_t)index.
+// Live bodies always carry a non-zero generation; 0 is reserved as an invalid handle.
+typedef uint64_t ButterBodyHandle;
+#define BUTTER_INVALID_BODY_HANDLE ((ButterBodyHandle)0ULL)
+
 typedef enum ButterBodyType {
     BUTTER_BODY_STATIC = 0,
     BUTTER_BODY_KINEMATIC = 1,
@@ -51,7 +56,8 @@ typedef struct ButterQuat {
 
 typedef struct ButterRaycastHit2D {
     int32_t hit;
-    uint32_t body_id;
+    uint32_t _padding;
+    ButterBodyHandle body_id;
     ButterVec2 point;
     ButterVec2 normal;
     float distance;
@@ -59,7 +65,8 @@ typedef struct ButterRaycastHit2D {
 
 typedef struct ButterRaycastHit3D {
     int32_t hit;
-    uint32_t body_id;
+    uint32_t _padding;
+    ButterBodyHandle body_id;
     ButterVec3 point;
     ButterVec3 normal;
     float distance;
@@ -80,15 +87,16 @@ BUTTER_C_API const char *butter_version_string(void);
 BUTTER_C_API ButterWorld2DHandle butter_world2d_create(float gravity_x, float gravity_y);
 BUTTER_C_API void butter_world2d_destroy(ButterWorld2DHandle world);
 BUTTER_C_API void butter_world2d_step(ButterWorld2DHandle world, float dt);
-BUTTER_C_API uint32_t butter_world2d_create_box(ButterWorld2DHandle world, ButterBodyType type,
-                                                float x, float y, float hx, float hy, float mass);
-BUTTER_C_API uint32_t butter_world2d_create_circle(ButterWorld2DHandle world, ButterBodyType type,
-                                                   float x, float y, float radius, float mass);
-BUTTER_C_API int32_t butter_world2d_destroy_body(ButterWorld2DHandle world, uint32_t body_id);
-BUTTER_C_API int32_t butter_world2d_get_position(ButterWorld2DHandle world, uint32_t body_id, ButterVec2 *out_pos);
-BUTTER_C_API int32_t butter_world2d_set_position(ButterWorld2DHandle world, uint32_t body_id, ButterVec2 pos);
-BUTTER_C_API int32_t butter_world2d_get_velocity(ButterWorld2DHandle world, uint32_t body_id, ButterVec2 *out_vel);
-BUTTER_C_API int32_t butter_world2d_set_velocity(ButterWorld2DHandle world, uint32_t body_id, ButterVec2 vel);
+BUTTER_C_API ButterBodyHandle butter_world2d_create_box(ButterWorld2DHandle world, ButterBodyType type,
+                                                        float x, float y, float hx, float hy, float mass);
+BUTTER_C_API ButterBodyHandle butter_world2d_create_circle(ButterWorld2DHandle world, ButterBodyType type,
+                                                           float x, float y, float radius, float mass);
+BUTTER_C_API int32_t butter_world2d_is_body_valid(ButterWorld2DHandle world, ButterBodyHandle body_id);
+BUTTER_C_API int32_t butter_world2d_destroy_body(ButterWorld2DHandle world, ButterBodyHandle body_id);
+BUTTER_C_API int32_t butter_world2d_get_position(ButterWorld2DHandle world, ButterBodyHandle body_id, ButterVec2 *out_pos);
+BUTTER_C_API int32_t butter_world2d_set_position(ButterWorld2DHandle world, ButterBodyHandle body_id, ButterVec2 pos);
+BUTTER_C_API int32_t butter_world2d_get_velocity(ButterWorld2DHandle world, ButterBodyHandle body_id, ButterVec2 *out_vel);
+BUTTER_C_API int32_t butter_world2d_set_velocity(ButterWorld2DHandle world, ButterBodyHandle body_id, ButterVec2 vel);
 BUTTER_C_API ButterRaycastHit2D butter_world2d_raycast(ButterWorld2DHandle world, ButterVec2 origin,
                                                        ButterVec2 direction, float max_distance);
 BUTTER_C_API uint64_t butter_world2d_state_hash(ButterWorld2DHandle world);
@@ -100,16 +108,17 @@ BUTTER_C_API ButterStepStats butter_world2d_get_stats(ButterWorld2DHandle world)
 BUTTER_C_API ButterWorld3DHandle butter_world3d_create(float gravity_x, float gravity_y, float gravity_z);
 BUTTER_C_API void butter_world3d_destroy(ButterWorld3DHandle world);
 BUTTER_C_API void butter_world3d_step(ButterWorld3DHandle world, float dt);
-BUTTER_C_API uint32_t butter_world3d_create_box(ButterWorld3DHandle world, ButterBodyType type,
-                                                float x, float y, float z,
-                                                float hx, float hy, float hz, float mass);
-BUTTER_C_API uint32_t butter_world3d_create_sphere(ButterWorld3DHandle world, ButterBodyType type,
-                                                   float x, float y, float z, float radius, float mass);
-BUTTER_C_API int32_t butter_world3d_destroy_body(ButterWorld3DHandle world, uint32_t body_id);
-BUTTER_C_API int32_t butter_world3d_get_position(ButterWorld3DHandle world, uint32_t body_id, ButterVec3 *out_pos);
-BUTTER_C_API int32_t butter_world3d_set_position(ButterWorld3DHandle world, uint32_t body_id, ButterVec3 pos);
-BUTTER_C_API int32_t butter_world3d_get_velocity(ButterWorld3DHandle world, uint32_t body_id, ButterVec3 *out_vel);
-BUTTER_C_API int32_t butter_world3d_set_velocity(ButterWorld3DHandle world, uint32_t body_id, ButterVec3 vel);
+BUTTER_C_API ButterBodyHandle butter_world3d_create_box(ButterWorld3DHandle world, ButterBodyType type,
+                                                        float x, float y, float z,
+                                                        float hx, float hy, float hz, float mass);
+BUTTER_C_API ButterBodyHandle butter_world3d_create_sphere(ButterWorld3DHandle world, ButterBodyType type,
+                                                           float x, float y, float z, float radius, float mass);
+BUTTER_C_API int32_t butter_world3d_is_body_valid(ButterWorld3DHandle world, ButterBodyHandle body_id);
+BUTTER_C_API int32_t butter_world3d_destroy_body(ButterWorld3DHandle world, ButterBodyHandle body_id);
+BUTTER_C_API int32_t butter_world3d_get_position(ButterWorld3DHandle world, ButterBodyHandle body_id, ButterVec3 *out_pos);
+BUTTER_C_API int32_t butter_world3d_set_position(ButterWorld3DHandle world, ButterBodyHandle body_id, ButterVec3 pos);
+BUTTER_C_API int32_t butter_world3d_get_velocity(ButterWorld3DHandle world, ButterBodyHandle body_id, ButterVec3 *out_vel);
+BUTTER_C_API int32_t butter_world3d_set_velocity(ButterWorld3DHandle world, ButterBodyHandle body_id, ButterVec3 vel);
 BUTTER_C_API ButterRaycastHit3D butter_world3d_raycast(ButterWorld3DHandle world, ButterVec3 origin,
                                                        ButterVec3 direction, float max_distance);
 BUTTER_C_API uint64_t butter_world3d_state_hash(ButterWorld3DHandle world);

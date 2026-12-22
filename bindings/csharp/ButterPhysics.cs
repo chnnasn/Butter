@@ -31,7 +31,8 @@ namespace ButterPhysics
     public struct RaycastHit2D
     {
         public int Hit;
-        public uint BodyId;
+        private uint _padding;
+        public ulong BodyId;
         public Vec2 Point;
         public Vec2 Normal;
         public float Distance;
@@ -42,7 +43,8 @@ namespace ButterPhysics
     public struct RaycastHit3D
     {
         public int Hit;
-        public uint BodyId;
+        private uint _padding;
+        public ulong BodyId;
         public Vec3 Point;
         public Vec3 Normal;
         public float Distance;
@@ -76,25 +78,28 @@ namespace ButterPhysics
         internal static extern void butter_world2d_step(IntPtr world, float dt);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
-        internal static extern uint butter_world2d_create_box(IntPtr world, BodyType type, float x, float y, float hx, float hy, float mass);
+        internal static extern ulong butter_world2d_create_box(IntPtr world, BodyType type, float x, float y, float hx, float hy, float mass);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
-        internal static extern uint butter_world2d_create_circle(IntPtr world, BodyType type, float x, float y, float radius, float mass);
+        internal static extern ulong butter_world2d_create_circle(IntPtr world, BodyType type, float x, float y, float radius, float mass);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
-        internal static extern int butter_world2d_destroy_body(IntPtr world, uint bodyId);
+        internal static extern int butter_world2d_is_body_valid(IntPtr world, ulong bodyId);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
-        internal static extern int butter_world2d_get_position(IntPtr world, uint bodyId, out Vec2 pos);
+        internal static extern int butter_world2d_destroy_body(IntPtr world, ulong bodyId);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
-        internal static extern int butter_world2d_set_position(IntPtr world, uint bodyId, Vec2 pos);
+        internal static extern int butter_world2d_get_position(IntPtr world, ulong bodyId, out Vec2 pos);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
-        internal static extern int butter_world2d_get_velocity(IntPtr world, uint bodyId, out Vec2 vel);
+        internal static extern int butter_world2d_set_position(IntPtr world, ulong bodyId, Vec2 pos);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
-        internal static extern int butter_world2d_set_velocity(IntPtr world, uint bodyId, Vec2 vel);
+        internal static extern int butter_world2d_get_velocity(IntPtr world, ulong bodyId, out Vec2 vel);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int butter_world2d_set_velocity(IntPtr world, ulong bodyId, Vec2 vel);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
         internal static extern RaycastHit2D butter_world2d_raycast(IntPtr world, Vec2 origin, Vec2 direction, float maxDistance);
@@ -121,25 +126,28 @@ namespace ButterPhysics
         internal static extern void butter_world3d_step(IntPtr world, float dt);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
-        internal static extern uint butter_world3d_create_box(IntPtr world, BodyType type, float x, float y, float z, float hx, float hy, float hz, float mass);
+        internal static extern ulong butter_world3d_create_box(IntPtr world, BodyType type, float x, float y, float z, float hx, float hy, float hz, float mass);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
-        internal static extern uint butter_world3d_create_sphere(IntPtr world, BodyType type, float x, float y, float z, float radius, float mass);
+        internal static extern ulong butter_world3d_create_sphere(IntPtr world, BodyType type, float x, float y, float z, float radius, float mass);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
-        internal static extern int butter_world3d_destroy_body(IntPtr world, uint bodyId);
+        internal static extern int butter_world3d_is_body_valid(IntPtr world, ulong bodyId);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
-        internal static extern int butter_world3d_get_position(IntPtr world, uint bodyId, out Vec3 pos);
+        internal static extern int butter_world3d_destroy_body(IntPtr world, ulong bodyId);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
-        internal static extern int butter_world3d_set_position(IntPtr world, uint bodyId, Vec3 pos);
+        internal static extern int butter_world3d_get_position(IntPtr world, ulong bodyId, out Vec3 pos);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
-        internal static extern int butter_world3d_get_velocity(IntPtr world, uint bodyId, out Vec3 vel);
+        internal static extern int butter_world3d_set_position(IntPtr world, ulong bodyId, Vec3 pos);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
-        internal static extern int butter_world3d_set_velocity(IntPtr world, uint bodyId, Vec3 vel);
+        internal static extern int butter_world3d_get_velocity(IntPtr world, ulong bodyId, out Vec3 vel);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int butter_world3d_set_velocity(IntPtr world, ulong bodyId, Vec3 vel);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
         internal static extern RaycastHit3D butter_world3d_raycast(IntPtr world, Vec3 origin, Vec3 direction, float maxDistance);
@@ -180,6 +188,7 @@ namespace ButterPhysics
 
     public sealed class World2D : IDisposable
     {
+        public const ulong InvalidBodyHandle = 0UL;
         private IntPtr _handle;
 
         public World2D(float gravityX = 0f, float gravityY = -9.81f)
@@ -188,15 +197,16 @@ namespace ButterPhysics
         public static string Version => Marshal.PtrToStringUTF8(Native.butter_version_string()) ?? string.Empty;
 
         public void Step(float dt) => Native.butter_world2d_step(_handle, dt);
-        public uint CreateBox(BodyType type, float x, float y, float hx, float hy, float mass = 1f)
+        public ulong CreateBox(BodyType type, float x, float y, float hx, float hy, float mass = 1f)
             => Native.butter_world2d_create_box(_handle, type, x, y, hx, hy, mass);
-        public uint CreateCircle(BodyType type, float x, float y, float radius, float mass = 1f)
+        public ulong CreateCircle(BodyType type, float x, float y, float radius, float mass = 1f)
             => Native.butter_world2d_create_circle(_handle, type, x, y, radius, mass);
-        public bool DestroyBody(uint bodyId) => Native.butter_world2d_destroy_body(_handle, bodyId) != 0;
-        public bool TryGetPosition(uint bodyId, out Vec2 pos) => Native.butter_world2d_get_position(_handle, bodyId, out pos) != 0;
-        public bool SetPosition(uint bodyId, Vec2 pos) => Native.butter_world2d_set_position(_handle, bodyId, pos) != 0;
-        public bool TryGetVelocity(uint bodyId, out Vec2 vel) => Native.butter_world2d_get_velocity(_handle, bodyId, out vel) != 0;
-        public bool SetVelocity(uint bodyId, Vec2 vel) => Native.butter_world2d_set_velocity(_handle, bodyId, vel) != 0;
+        public bool IsBodyValid(ulong bodyId) => Native.butter_world2d_is_body_valid(_handle, bodyId) != 0;
+        public bool DestroyBody(ulong bodyId) => Native.butter_world2d_destroy_body(_handle, bodyId) != 0;
+        public bool TryGetPosition(ulong bodyId, out Vec2 pos) => Native.butter_world2d_get_position(_handle, bodyId, out pos) != 0;
+        public bool SetPosition(ulong bodyId, Vec2 pos) => Native.butter_world2d_set_position(_handle, bodyId, pos) != 0;
+        public bool TryGetVelocity(ulong bodyId, out Vec2 vel) => Native.butter_world2d_get_velocity(_handle, bodyId, out vel) != 0;
+        public bool SetVelocity(ulong bodyId, Vec2 vel) => Native.butter_world2d_set_velocity(_handle, bodyId, vel) != 0;
         public RaycastHit2D Raycast(Vec2 origin, Vec2 direction, float maxDistance)
             => Native.butter_world2d_raycast(_handle, origin, direction, maxDistance);
         public ulong ComputeStateHash() => Native.butter_world2d_state_hash(_handle);
@@ -220,21 +230,23 @@ namespace ButterPhysics
 
     public sealed class World3D : IDisposable
     {
+        public const ulong InvalidBodyHandle = 0UL;
         private IntPtr _handle;
 
         public World3D(float gravityX = 0f, float gravityY = -9.81f, float gravityZ = 0f)
             => _handle = Native.butter_world3d_create(gravityX, gravityY, gravityZ);
 
         public void Step(float dt) => Native.butter_world3d_step(_handle, dt);
-        public uint CreateBox(BodyType type, float x, float y, float z, float hx, float hy, float hz, float mass = 1f)
+        public ulong CreateBox(BodyType type, float x, float y, float z, float hx, float hy, float hz, float mass = 1f)
             => Native.butter_world3d_create_box(_handle, type, x, y, z, hx, hy, hz, mass);
-        public uint CreateSphere(BodyType type, float x, float y, float z, float radius, float mass = 1f)
+        public ulong CreateSphere(BodyType type, float x, float y, float z, float radius, float mass = 1f)
             => Native.butter_world3d_create_sphere(_handle, type, x, y, z, radius, mass);
-        public bool DestroyBody(uint bodyId) => Native.butter_world3d_destroy_body(_handle, bodyId) != 0;
-        public bool TryGetPosition(uint bodyId, out Vec3 pos) => Native.butter_world3d_get_position(_handle, bodyId, out pos) != 0;
-        public bool SetPosition(uint bodyId, Vec3 pos) => Native.butter_world3d_set_position(_handle, bodyId, pos) != 0;
-        public bool TryGetVelocity(uint bodyId, out Vec3 vel) => Native.butter_world3d_get_velocity(_handle, bodyId, out vel) != 0;
-        public bool SetVelocity(uint bodyId, Vec3 vel) => Native.butter_world3d_set_velocity(_handle, bodyId, vel) != 0;
+        public bool IsBodyValid(ulong bodyId) => Native.butter_world3d_is_body_valid(_handle, bodyId) != 0;
+        public bool DestroyBody(ulong bodyId) => Native.butter_world3d_destroy_body(_handle, bodyId) != 0;
+        public bool TryGetPosition(ulong bodyId, out Vec3 pos) => Native.butter_world3d_get_position(_handle, bodyId, out pos) != 0;
+        public bool SetPosition(ulong bodyId, Vec3 pos) => Native.butter_world3d_set_position(_handle, bodyId, pos) != 0;
+        public bool TryGetVelocity(ulong bodyId, out Vec3 vel) => Native.butter_world3d_get_velocity(_handle, bodyId, out vel) != 0;
+        public bool SetVelocity(ulong bodyId, Vec3 vel) => Native.butter_world3d_set_velocity(_handle, bodyId, vel) != 0;
         public RaycastHit3D Raycast(Vec3 origin, Vec3 direction, float maxDistance)
             => Native.butter_world3d_raycast(_handle, origin, direction, maxDistance);
         public ulong ComputeStateHash() => Native.butter_world3d_state_hash(_handle);

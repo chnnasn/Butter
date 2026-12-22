@@ -33,6 +33,29 @@ butter::physics3d::BodyType to_3d_type(ButterBodyType t) noexcept {
     }
 }
 
+ButterBodyHandle encode_handle(uint32_t index, uint64_t generation) noexcept {
+    const uint32_t gen32 = static_cast<uint32_t>(generation);
+    if (gen32 == 0u || index == 0xffffffffu)
+        return BUTTER_INVALID_BODY_HANDLE;
+    return (static_cast<uint64_t>(gen32) << 32) | static_cast<uint64_t>(index);
+}
+
+butter::physics2d::Body *resolve_body2d(ButterWorld2DHandle world, ButterBodyHandle handle) noexcept {
+    if (!world || handle == BUTTER_INVALID_BODY_HANDLE)
+        return nullptr;
+    const uint32_t index = static_cast<uint32_t>(handle & 0xffffffffull);
+    const uint32_t gen32 = static_cast<uint32_t>(handle >> 32);
+    return world->world.body_by_identity_gen32(index, gen32);
+}
+
+butter::physics3d::Body *resolve_body3d(ButterWorld3DHandle world, ButterBodyHandle handle) noexcept {
+    if (!world || handle == BUTTER_INVALID_BODY_HANDLE)
+        return nullptr;
+    const uint32_t index = static_cast<uint32_t>(handle & 0xffffffffull);
+    const uint32_t gen32 = static_cast<uint32_t>(handle >> 32);
+    return world->world.body_by_identity_gen32(index, gen32);
+}
+
 } // namespace
 
 extern "C" {
@@ -58,10 +81,10 @@ void butter_world2d_step(ButterWorld2DHandle world, float dt) {
         world->world.step(dt);
 }
 
-uint32_t butter_world2d_create_box(ButterWorld2DHandle world, ButterBodyType type,
-                                   float x, float y, float hx, float hy, float mass) {
+ButterBodyHandle butter_world2d_create_box(ButterWorld2DHandle world, ButterBodyType type,
+                                           float x, float y, float hx, float hy, float mass) {
     if (!world)
-        return 0;
+        return BUTTER_INVALID_BODY_HANDLE;
     auto builder = world->world.create_body().at(x, y).box(hx, hy);
     const auto bt = to_2d_type(type);
     if (bt == butter::physics2d::BodyType::Static)
@@ -70,13 +93,15 @@ uint32_t butter_world2d_create_box(ButterWorld2DHandle world, ButterBodyType typ
         builder.kinematic();
     else
         builder.dynamic().mass(mass > 0.0f ? mass : 1.0f);
-    return builder.build().identity_slot;
+    auto &b = builder.build();
+    const auto id = world->world.id(b);
+    return encode_handle(id.index, id.generation);
 }
 
-uint32_t butter_world2d_create_circle(ButterWorld2DHandle world, ButterBodyType type,
-                                      float x, float y, float radius, float mass) {
+ButterBodyHandle butter_world2d_create_circle(ButterWorld2DHandle world, ButterBodyType type,
+                                              float x, float y, float radius, float mass) {
     if (!world)
-        return 0;
+        return BUTTER_INVALID_BODY_HANDLE;
     auto builder = world->world.create_body().at(x, y).circle(radius);
     const auto bt = to_2d_type(type);
     if (bt == butter::physics2d::BodyType::Static)
@@ -85,23 +110,27 @@ uint32_t butter_world2d_create_circle(ButterWorld2DHandle world, ButterBodyType 
         builder.kinematic();
     else
         builder.dynamic().mass(mass > 0.0f ? mass : 1.0f);
-    return builder.build().identity_slot;
+    auto &b = builder.build();
+    const auto id = world->world.id(b);
+    return encode_handle(id.index, id.generation);
 }
 
-int32_t butter_world2d_destroy_body(ButterWorld2DHandle world, uint32_t body_id) {
-    if (!world)
-        return 0;
-    auto *b = world->world.body_by_identity(body_id);
+int32_t butter_world2d_is_body_valid(ButterWorld2DHandle world, ButterBodyHandle body_id) {
+    return resolve_body2d(world, body_id) != nullptr ? 1 : 0;
+}
+
+int32_t butter_world2d_destroy_body(ButterWorld2DHandle world, ButterBodyHandle body_id) {
+    auto *b = resolve_body2d(world, body_id);
     if (!b)
         return 0;
     world->world.destroy_body(*b);
     return 1;
 }
 
-int32_t butter_world2d_get_position(ButterWorld2DHandle world, uint32_t body_id, ButterVec2 *out_pos) {
-    if (!world || !out_pos)
+int32_t butter_world2d_get_position(ButterWorld2DHandle world, ButterBodyHandle body_id, ButterVec2 *out_pos) {
+    if (!out_pos)
         return 0;
-    auto *b = world->world.body_by_identity(body_id);
+    auto *b = resolve_body2d(world, body_id);
     if (!b)
         return 0;
     out_pos->x = b->transform.position.x;
@@ -109,20 +138,18 @@ int32_t butter_world2d_get_position(ButterWorld2DHandle world, uint32_t body_id,
     return 1;
 }
 
-int32_t butter_world2d_set_position(ButterWorld2DHandle world, uint32_t body_id, ButterVec2 pos) {
-    if (!world)
-        return 0;
-    auto *b = world->world.body_by_identity(body_id);
+int32_t butter_world2d_set_position(ButterWorld2DHandle world, ButterBodyHandle body_id, ButterVec2 pos) {
+    auto *b = resolve_body2d(world, body_id);
     if (!b)
         return 0;
     b->set_position({pos.x, pos.y});
     return 1;
 }
 
-int32_t butter_world2d_get_velocity(ButterWorld2DHandle world, uint32_t body_id, ButterVec2 *out_vel) {
-    if (!world || !out_vel)
+int32_t butter_world2d_get_velocity(ButterWorld2DHandle world, ButterBodyHandle body_id, ButterVec2 *out_vel) {
+    if (!out_vel)
         return 0;
-    auto *b = world->world.body_by_identity(body_id);
+    auto *b = resolve_body2d(world, body_id);
     if (!b)
         return 0;
     out_vel->x = b->velocity.x;
@@ -130,10 +157,8 @@ int32_t butter_world2d_get_velocity(ButterWorld2DHandle world, uint32_t body_id,
     return 1;
 }
 
-int32_t butter_world2d_set_velocity(ButterWorld2DHandle world, uint32_t body_id, ButterVec2 vel) {
-    if (!world)
-        return 0;
-    auto *b = world->world.body_by_identity(body_id);
+int32_t butter_world2d_set_velocity(ButterWorld2DHandle world, ButterBodyHandle body_id, ButterVec2 vel) {
+    auto *b = resolve_body2d(world, body_id);
     if (!b)
         return 0;
     b->velocity = {vel.x, vel.y};
@@ -150,7 +175,12 @@ ButterRaycastHit2D butter_world2d_raycast(ButterWorld2DHandle world, ButterVec2 
     if (hit) {
         out.hit = 1;
         auto *b = world->world.body_at(hit->body_index);
-        out.body_id = b ? b->identity_slot : 0u;
+        if (b) {
+            const auto id = world->world.id(*b);
+            out.body_id = encode_handle(id.index, id.generation);
+        } else {
+            out.body_id = BUTTER_INVALID_BODY_HANDLE;
+        }
         out.point = {hit->point.x, hit->point.y};
         out.normal = {hit->normal.x, hit->normal.y};
         out.distance = hit->distance;
@@ -177,12 +207,7 @@ ButterSnapshotHandle butter_world2d_save_snapshot(ButterWorld2DHandle world) {
 int32_t butter_world2d_restore_snapshot(ButterWorld2DHandle world, ButterSnapshotHandle snapshot) {
     if (!world || !snapshot)
         return 0;
-    try {
-        butter::tools::restore_state(world->world, snapshot->snapshot);
-        return 1;
-    } catch (...) {
-        return 0;
-    }
+    return butter::tools::try_restore_state(world->world, snapshot->snapshot) ? 1 : 0;
 }
 
 ButterStepStats butter_world2d_get_stats(ButterWorld2DHandle world) {
@@ -217,11 +242,11 @@ void butter_world3d_step(ButterWorld3DHandle world, float dt) {
         world->world.step(dt);
 }
 
-uint32_t butter_world3d_create_box(ButterWorld3DHandle world, ButterBodyType type,
-                                   float x, float y, float z,
-                                   float hx, float hy, float hz, float mass) {
+ButterBodyHandle butter_world3d_create_box(ButterWorld3DHandle world, ButterBodyType type,
+                                           float x, float y, float z,
+                                           float hx, float hy, float hz, float mass) {
     if (!world)
-        return 0;
+        return BUTTER_INVALID_BODY_HANDLE;
     auto builder = world->world.create_body().at(x, y, z).box(hx, hy, hz);
     const auto bt = to_3d_type(type);
     if (bt == butter::physics3d::BodyType::Static)
@@ -230,13 +255,15 @@ uint32_t butter_world3d_create_box(ButterWorld3DHandle world, ButterBodyType typ
         builder.kinematic();
     else
         builder.dynamic().mass(mass > 0.0f ? mass : 1.0f);
-    return builder.build().identity_slot;
+    auto &b = builder.build();
+    const auto id = world->world.id(b);
+    return encode_handle(id.index, id.generation);
 }
 
-uint32_t butter_world3d_create_sphere(ButterWorld3DHandle world, ButterBodyType type,
-                                      float x, float y, float z, float radius, float mass) {
+ButterBodyHandle butter_world3d_create_sphere(ButterWorld3DHandle world, ButterBodyType type,
+                                              float x, float y, float z, float radius, float mass) {
     if (!world)
-        return 0;
+        return BUTTER_INVALID_BODY_HANDLE;
     auto builder = world->world.create_body().at(x, y, z).sphere(radius);
     const auto bt = to_3d_type(type);
     if (bt == butter::physics3d::BodyType::Static)
@@ -245,23 +272,27 @@ uint32_t butter_world3d_create_sphere(ButterWorld3DHandle world, ButterBodyType 
         builder.kinematic();
     else
         builder.dynamic().mass(mass > 0.0f ? mass : 1.0f);
-    return builder.build().identity_slot;
+    auto &b = builder.build();
+    const auto id = world->world.id(b);
+    return encode_handle(id.index, id.generation);
 }
 
-int32_t butter_world3d_destroy_body(ButterWorld3DHandle world, uint32_t body_id) {
-    if (!world)
-        return 0;
-    auto *b = world->world.body_by_identity(body_id);
+int32_t butter_world3d_is_body_valid(ButterWorld3DHandle world, ButterBodyHandle body_id) {
+    return resolve_body3d(world, body_id) != nullptr ? 1 : 0;
+}
+
+int32_t butter_world3d_destroy_body(ButterWorld3DHandle world, ButterBodyHandle body_id) {
+    auto *b = resolve_body3d(world, body_id);
     if (!b)
         return 0;
     world->world.destroy_body(*b);
     return 1;
 }
 
-int32_t butter_world3d_get_position(ButterWorld3DHandle world, uint32_t body_id, ButterVec3 *out_pos) {
-    if (!world || !out_pos)
+int32_t butter_world3d_get_position(ButterWorld3DHandle world, ButterBodyHandle body_id, ButterVec3 *out_pos) {
+    if (!out_pos)
         return 0;
-    auto *b = world->world.body_by_identity(body_id);
+    auto *b = resolve_body3d(world, body_id);
     if (!b)
         return 0;
     out_pos->x = b->transform.position.x;
@@ -270,20 +301,18 @@ int32_t butter_world3d_get_position(ButterWorld3DHandle world, uint32_t body_id,
     return 1;
 }
 
-int32_t butter_world3d_set_position(ButterWorld3DHandle world, uint32_t body_id, ButterVec3 pos) {
-    if (!world)
-        return 0;
-    auto *b = world->world.body_by_identity(body_id);
+int32_t butter_world3d_set_position(ButterWorld3DHandle world, ButterBodyHandle body_id, ButterVec3 pos) {
+    auto *b = resolve_body3d(world, body_id);
     if (!b)
         return 0;
     b->set_position({pos.x, pos.y, pos.z});
     return 1;
 }
 
-int32_t butter_world3d_get_velocity(ButterWorld3DHandle world, uint32_t body_id, ButterVec3 *out_vel) {
-    if (!world || !out_vel)
+int32_t butter_world3d_get_velocity(ButterWorld3DHandle world, ButterBodyHandle body_id, ButterVec3 *out_vel) {
+    if (!out_vel)
         return 0;
-    auto *b = world->world.body_by_identity(body_id);
+    auto *b = resolve_body3d(world, body_id);
     if (!b)
         return 0;
     out_vel->x = b->velocity.x;
@@ -292,10 +321,8 @@ int32_t butter_world3d_get_velocity(ButterWorld3DHandle world, uint32_t body_id,
     return 1;
 }
 
-int32_t butter_world3d_set_velocity(ButterWorld3DHandle world, uint32_t body_id, ButterVec3 vel) {
-    if (!world)
-        return 0;
-    auto *b = world->world.body_by_identity(body_id);
+int32_t butter_world3d_set_velocity(ButterWorld3DHandle world, ButterBodyHandle body_id, ButterVec3 vel) {
+    auto *b = resolve_body3d(world, body_id);
     if (!b)
         return 0;
     b->velocity = {vel.x, vel.y, vel.z};
@@ -313,7 +340,12 @@ ButterRaycastHit3D butter_world3d_raycast(ButterWorld3DHandle world, ButterVec3 
     if (hit) {
         out.hit = 1;
         auto *b = world->world.body_at(hit->body_index);
-        out.body_id = b ? b->identity_slot : 0u;
+        if (b) {
+            const auto id = world->world.id(*b);
+            out.body_id = encode_handle(id.index, id.generation);
+        } else {
+            out.body_id = BUTTER_INVALID_BODY_HANDLE;
+        }
         out.point = {hit->point.x, hit->point.y, hit->point.z};
         out.normal = {hit->normal.x, hit->normal.y, hit->normal.z};
         out.distance = hit->distance;
@@ -340,12 +372,7 @@ ButterSnapshotHandle butter_world3d_save_snapshot(ButterWorld3DHandle world) {
 int32_t butter_world3d_restore_snapshot(ButterWorld3DHandle world, ButterSnapshotHandle snapshot) {
     if (!world || !snapshot)
         return 0;
-    try {
-        butter::tools::restore_state(world->world, snapshot->snapshot);
-        return 1;
-    } catch (...) {
-        return 0;
-    }
+    return butter::tools::try_restore_state(world->world, snapshot->snapshot) ? 1 : 0;
 }
 
 ButterStepStats butter_world3d_get_stats(ButterWorld3DHandle world) {
