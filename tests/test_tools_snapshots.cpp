@@ -72,6 +72,67 @@ void case_snapshot_2d_rollback_exact() {
     assert(tools::compute_state_hash(world) == target);
 }
 
+void case_snapshot_2d_lifecycle_mismatch_atomic() {
+    physics2d::World world;
+    auto &a = world.create_body().dynamic().at(1.0f, 0.0f).circle(0.5f).build();
+    auto &b = world.create_body().dynamic().at(2.0f, 0.0f).circle(0.5f).build();
+    const auto snap = tools::save_state(world, tools::SnapshotKind::Rollback);
+
+    world.destroy_body(a);
+    auto &c = world.create_body().dynamic().at(3.0f, 0.0f).circle(0.5f).build();
+    world.set_simulation_time(42.0);
+    world.mutable_config().gravity = {1.0f, -2.0f};
+
+    assert(!tools::try_restore_state(world, snap));
+    bool threw = false;
+    try {
+        tools::restore_state(world, snap);
+    } catch (const std::runtime_error &) {
+        threw = true;
+    }
+    assert(threw);
+    // World state must remain completely untouched on failed restore.
+    assert(std::abs(b.transform.position.x - 2.0f) < 1e-6f);
+    assert(std::abs(c.transform.position.x - 3.0f) < 1e-6f);
+    assert(std::abs(world.simulation_time() - 42.0) < 1e-9);
+    assert(std::abs(world.config().gravity.x - 1.0f) < 1e-6f);
+}
+
+void case_snapshot_2d_checksum_and_joints_contacts() {
+    physics2d::World world;
+    auto &ground = world.create_body().static_body().at(0.0f, -0.5f).box(20.0f, 0.5f).build();
+    auto &b1 = world.create_body().dynamic().at(0.0f, 0.5f).box(0.5f, 0.5f).build();
+    auto &b2 = world.create_body().dynamic().at(0.0f, 1.5f).box(0.5f, 0.5f).build();
+    auto &pivot = world.create_body().static_body().at(4.0f, 4.0f).circle(0.2f).build();
+    auto &pend = world.create_body().dynamic().at(5.0f, 4.0f).box(0.4f, 0.2f).build();
+    world.add_hinge_joint_at(pivot, pend, {4.0f, 4.0f});
+    (void)ground;
+    (void)b1;
+    (void)b2;
+
+    for (int i = 0; i < 25; ++i)
+        world.step(1.0f / 60.0f);
+    auto snap = tools::save_state(world, tools::SnapshotKind::Rollback, 25);
+    assert(snap.verify_checksum());
+
+    // Corrupted snapshot must fail checksum without mutating world.
+    auto bad = snap;
+    bad.payload[bad.payload.size() / 2] ^= 0x55u;
+    assert(!bad.verify_checksum());
+    const uint64_t pre_hash = tools::compute_state_hash(world);
+    assert(!tools::try_restore_state(world, bad));
+    assert(tools::compute_state_hash(world) == pre_hash);
+
+    for (int i = 0; i < 30; ++i)
+        world.step(1.0f / 60.0f);
+    const uint64_t expected = tools::compute_state_hash(world);
+
+    tools::restore_state(world, snap);
+    for (int i = 0; i < 30; ++i)
+        world.step(1.0f / 60.0f);
+    assert(tools::compute_state_hash(world) == expected);
+}
+
 void case_snapshot_3d_transform() {
     physics3d::World world;
     auto &b = world.create_body().dynamic().at(0, 5, 0).sphere(0.5f).build();
@@ -114,6 +175,62 @@ void case_snapshot_3d_rollback_exact() {
     for (int i = 0; i < 25; ++i)
         world.step(1.0f / 60.0f);
     assert(tools::compute_state_hash(world) == target);
+}
+
+void case_snapshot_3d_lifecycle_mismatch_atomic() {
+    physics3d::World world;
+    auto &a = world.create_body().dynamic().at(1.0f, 0.0f, 0.0f).sphere(0.5f).build();
+    auto &b = world.create_body().dynamic().at(2.0f, 0.0f, 0.0f).sphere(0.5f).build();
+    const auto snap = tools::save_state(world, tools::SnapshotKind::Rollback);
+
+    world.destroy_body(a);
+    auto &c = world.create_body().dynamic().at(3.0f, 0.0f, 0.0f).sphere(0.5f).build();
+    world.set_simulation_time(42.0);
+    world.mutable_config().gravity = {1.0f, -2.0f, 3.0f};
+
+    assert(!tools::try_restore_state(world, snap));
+    bool threw = false;
+    try {
+        tools::restore_state(world, snap);
+    } catch (const std::runtime_error &) {
+        threw = true;
+    }
+    assert(threw);
+    assert(std::abs(b.transform.position.x - 2.0f) < 1e-6f);
+    assert(std::abs(c.transform.position.x - 3.0f) < 1e-6f);
+    assert(std::abs(world.simulation_time() - 42.0) < 1e-9);
+    assert(std::abs(world.config().gravity.z - 3.0f) < 1e-6f);
+}
+
+void case_snapshot_3d_checksum_and_joints_contacts() {
+    physics3d::World world;
+    world.create_body().static_body().at(0.0f, -0.5f, 0.0f).box(20.0f, 0.5f, 20.0f).build();
+    world.create_body().dynamic().at(0.0f, 0.5f, 0.0f).box(0.5f, 0.5f, 0.5f).build();
+    world.create_body().dynamic().at(0.0f, 1.5f, 0.0f).box(0.5f, 0.5f, 0.5f).build();
+    auto &pivot = world.create_body().static_body().at(4.0f, 4.0f, 0.0f).sphere(0.2f).build();
+    auto &pend = world.create_body().dynamic().at(5.0f, 4.0f, 0.0f).box(0.4f, 0.2f, 0.2f).build();
+    world.add_hinge_joint_at(pivot, pend, {4.0f, 4.0f, 0.0f}, {0.0f, 0.0f, 1.0f});
+
+    for (int i = 0; i < 20; ++i)
+        world.step(1.0f / 60.0f);
+    auto snap = tools::save_state(world, tools::SnapshotKind::Rollback, 20);
+    assert(snap.verify_checksum());
+
+    auto bad = snap;
+    bad.payload[bad.payload.size() / 2] ^= 0xAAu;
+    assert(!bad.verify_checksum());
+    const uint64_t pre_hash = tools::compute_state_hash(world);
+    assert(!tools::try_restore_state(world, bad));
+    assert(tools::compute_state_hash(world) == pre_hash);
+
+    for (int i = 0; i < 25; ++i)
+        world.step(1.0f / 60.0f);
+    const uint64_t expected = tools::compute_state_hash(world);
+
+    tools::restore_state(world, snap);
+    for (int i = 0; i < 25; ++i)
+        world.step(1.0f / 60.0f);
+    assert(tools::compute_state_hash(world) == expected);
 }
 
 void case_rollback_buffer_2d_rewind() {
@@ -279,6 +396,43 @@ void case_deferred_command_queue_3d() {
     assert(w.body_count() == 0);
 }
 
+void case_static_incremental_sync_2d() {
+    physics2d::World w;
+    w.mutable_config().track_direct_field_writes = false;
+    auto &target = w.create_body().static_body().at(0.0f, 0.0f).box(0.5f, 0.5f).build();
+    for (int i = 1; i < 2000; ++i)
+        w.create_body().static_body().at(10.0f + (i % 50) * 2.5f, (i / 50) * 2.5f).box(0.4f, 0.4f).build();
+    w.step(1.0f / 60.0f);
+
+    auto h1 = w.raycast({-5.0f, 0.0f}, {1.0f, 0.0f}, 10.0f);
+    assert(h1 && std::abs(h1->distance - 4.5f) < 0.05f);
+
+    // Move target out of the ray path and verify incremental sync updates broadphase/raycast.
+    target.set_position({0.0f, 8.0f});
+    w.step(1.0f / 60.0f);
+    assert(!w.raycast({-5.0f, 0.0f}, {1.0f, 0.0f}, 10.0f));
+    auto h2 = w.raycast({-5.0f, 8.0f}, {1.0f, 0.0f}, 10.0f);
+    assert(h2 && std::abs(h2->distance - 4.5f) < 0.05f);
+}
+
+void case_static_incremental_sync_3d() {
+    physics3d::World w;
+    w.mutable_config().track_direct_field_writes = false;
+    auto &target = w.create_body().static_body().at(0.0f, 0.0f, 0.0f).box(0.5f, 0.5f, 0.5f).build();
+    for (int i = 1; i < 2000; ++i)
+        w.create_body().static_body().at(10.0f + (i % 20) * 2.5f, ((i / 20) % 10) * 2.5f, (i / 200) * 2.5f).box(0.4f, 0.4f, 0.4f).build();
+    w.step(1.0f / 60.0f);
+
+    auto h1 = w.raycast({-5.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, 10.0f);
+    assert(h1 && std::abs(h1->distance - 4.5f) < 0.05f);
+
+    target.set_position({0.0f, 8.0f, 0.0f});
+    w.step(1.0f / 60.0f);
+    assert(!w.raycast({-5.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, 10.0f));
+    auto h2 = w.raycast({-5.0f, 8.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, 10.0f);
+    assert(h2 && std::abs(h2->distance - 4.5f) < 0.05f);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -288,9 +442,13 @@ int main(int argc, char **argv) {
         {"snapshot_2d_transform", case_snapshot_2d_transform},
         {"snapshot_2d_simulation", case_snapshot_2d_simulation},
         {"snapshot_2d_rollback_exact", case_snapshot_2d_rollback_exact},
+        {"snapshot_2d_lifecycle_mismatch_atomic", case_snapshot_2d_lifecycle_mismatch_atomic},
+        {"snapshot_2d_checksum_and_joints_contacts", case_snapshot_2d_checksum_and_joints_contacts},
         {"snapshot_3d_transform", case_snapshot_3d_transform},
         {"snapshot_3d_simulation", case_snapshot_3d_simulation},
         {"snapshot_3d_rollback_exact", case_snapshot_3d_rollback_exact},
+        {"snapshot_3d_lifecycle_mismatch_atomic", case_snapshot_3d_lifecycle_mismatch_atomic},
+        {"snapshot_3d_checksum_and_joints_contacts", case_snapshot_3d_checksum_and_joints_contacts},
         {"rollback_buffer_2d_rewind", case_rollback_buffer_2d_rewind},
         {"rollback_buffer_3d_rewind", case_rollback_buffer_3d_rewind},
         {"determinism_2d_level1_repeat", case_determinism_2d_level1_repeat},
@@ -303,6 +461,8 @@ int main(int argc, char **argv) {
         {"audit_world_3d_clean_and_nan", case_audit_world_3d_clean_and_nan},
         {"deferred_command_queue_2d", case_deferred_command_queue_2d},
         {"deferred_command_queue_3d", case_deferred_command_queue_3d},
+        {"static_incremental_sync_2d", case_static_incremental_sync_2d},
+        {"static_incremental_sync_3d", case_static_incremental_sync_3d},
     };
     int ran = 0;
     for (const auto &c : cases) {
