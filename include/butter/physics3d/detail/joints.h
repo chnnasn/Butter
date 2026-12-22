@@ -154,6 +154,17 @@ struct DistanceJoint {
     virtual float reaction_torque(float dt) const noexcept {
         return dt > 0.0f ? std::abs(last_torque_impulse) / dt : 0.0f;
     }
+    virtual std::uint8_t save_solver_state(float out[12]) const noexcept {
+        out[0] = accumulated_impulse;
+        out[1] = last_torque_impulse;
+        return 2;
+    }
+    virtual void load_solver_state(const float *in, std::uint8_t count) noexcept {
+        if (count >= 2) {
+            accumulated_impulse = in[0];
+            last_torque_impulse = in[1];
+        }
+    }
 
     // Cached solver state
     float accumulated_impulse{0.0f};
@@ -295,6 +306,16 @@ struct BallSocketJoint : DistanceJoint {
     float swing_error{}, twist_error{};
 
     JointKind kind() const override { return JointKind::BallSocket; }
+    std::uint8_t save_solver_state(float out[12]) const noexcept override {
+        out[0] = p2p_impulse.x;
+        out[1] = p2p_impulse.y;
+        out[2] = p2p_impulse.z;
+        return 3;
+    }
+    void load_solver_state(const float *in, std::uint8_t count) noexcept override {
+        if (count >= 3)
+            p2p_impulse = {in[0], in[1], in[2]};
+    }
 
     void prepare_velocity(float dt) override {
         if (!enabled || !a || !b || dt <= 0.0f)
@@ -405,6 +426,25 @@ struct HingeJoint : DistanceJoint {
     float ang_bias2{0.0f};
 
     JointKind kind() const override { return JointKind::Hinge; }
+    std::uint8_t save_solver_state(float out[12]) const noexcept override {
+        out[0] = p2p_impulse.x;
+        out[1] = p2p_impulse.y;
+        out[2] = p2p_impulse.z;
+        out[3] = ang_imp1;
+        out[4] = ang_imp2;
+        out[5] = motor_impulse;
+        out[6] = limit_impulse;
+        return 7;
+    }
+    void load_solver_state(const float *in, std::uint8_t count) noexcept override {
+        if (count >= 7) {
+            p2p_impulse = {in[0], in[1], in[2]};
+            ang_imp1 = in[3];
+            ang_imp2 = in[4];
+            motor_impulse = in[5];
+            limit_impulse = in[6];
+        }
+    }
     void clear_inactive_impulses() override {
         if (!enabled || !enable_motor) motor_impulse = 0;
         if (!enabled || !enable_limit) limit_impulse = 0;
@@ -554,6 +594,25 @@ struct PrismaticJoint : DistanceJoint {
     float current_translation{0.0f};
 
     JointKind kind() const override { return JointKind::Prismatic; }
+    std::uint8_t save_solver_state(float out[12]) const noexcept override {
+        out[0] = ang_impulse.x;
+        out[1] = ang_impulse.y;
+        out[2] = ang_impulse.z;
+        out[3] = perp1_imp;
+        out[4] = perp2_imp;
+        out[5] = motor_imp;
+        out[6] = limit_imp;
+        return 7;
+    }
+    void load_solver_state(const float *in, std::uint8_t count) noexcept override {
+        if (count >= 7) {
+            ang_impulse = {in[0], in[1], in[2]};
+            perp1_imp = in[3];
+            perp2_imp = in[4];
+            motor_imp = in[5];
+            limit_imp = in[6];
+        }
+    }
     void clear_inactive_impulses() override {
         if (!enabled || !enable_motor) motor_imp = 0;
         if (!enabled || !enable_limit) limit_imp = 0;
@@ -691,6 +750,21 @@ struct WeldJoint : DistanceJoint {
     float ang_gamma{0.0f};
 
     JointKind kind() const override { return JointKind::Weld; }
+    std::uint8_t save_solver_state(float out[12]) const noexcept override {
+        out[0] = p2p_impulse.x;
+        out[1] = p2p_impulse.y;
+        out[2] = p2p_impulse.z;
+        out[3] = ang_impulse.x;
+        out[4] = ang_impulse.y;
+        out[5] = ang_impulse.z;
+        return 6;
+    }
+    void load_solver_state(const float *in, std::uint8_t count) noexcept override {
+        if (count >= 6) {
+            p2p_impulse = {in[0], in[1], in[2]};
+            ang_impulse = {in[3], in[4], in[5]};
+        }
+    }
 
     void prepare_velocity(float dt) override {
         if (!enabled || !a || !b || dt <= 0.0f)
@@ -784,6 +858,23 @@ struct WheelJoint : DistanceJoint {
     float current_translation{0.0f};
 
     JointKind kind() const override { return JointKind::Wheel; }
+    std::uint8_t save_solver_state(float out[12]) const noexcept override {
+        out[0] = perp1_imp;
+        out[1] = perp2_imp;
+        out[2] = susp_imp;
+        out[3] = limit_imp;
+        out[4] = motor_imp;
+        return 5;
+    }
+    void load_solver_state(const float *in, std::uint8_t count) noexcept override {
+        if (count >= 5) {
+            perp1_imp = in[0];
+            perp2_imp = in[1];
+            susp_imp = in[2];
+            limit_imp = in[3];
+            motor_imp = in[4];
+        }
+    }
     void clear_inactive_impulses() override {
         if (!enabled || !enable_motor) motor_imp = 0;
         if (!enabled || !enable_limit) limit_imp = 0;

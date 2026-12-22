@@ -193,6 +193,11 @@ class FlatContactCache {
             if (slot.state == Occupied)
                 visitor(slot.key, slot.value);
     }
+    template <class Visitor> void each(Visitor visitor) const {
+        for (const Slot &slot : slots_)
+            if (slot.state == Occupied)
+                visitor(slot.key, slot.value);
+    }
 
   private:
     Slot *find_slot(const ContactKey &key) {

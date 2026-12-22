@@ -547,27 +547,48 @@
                 return true;
         return false;
     }
+    void capture_edit_state_slot(std::size_t i) const {
+        const Body &body = *bodies_[i];
+        auto &state = edit_states_[i];
+        state.transform = body.transform;
+        state.type = body.type;
+        state.default_shape = body.use_default_shape;
+        state.transform_version = body.transform_version;
+        state.geometry_version = body.geometry_version;
+        if (body.use_default_shape) {
+            state.shape = state_of(body, fast_shape_tag(body));
+            return;
+        }
+        auto &snapshot = edit_fixtures_[i];
+        snapshot.resize(body.fixtures.size());
+        for (std::size_t k = 0; k < body.fixtures.size(); ++k)
+            snapshot[k] = state_of(body, *body.fixtures[k], fixture_hash(*body.fixtures[k]));
+    }
     void capture_edit_state() const {
         const std::size_t count = bodies_.size();
+        const bool sparse = !edit_states_full_dirty_ && edit_states_.size() == count &&
+                            edit_fixtures_.size() == count && nonstatic_slots_valid_ &&
+                            !on_contact && !on_trigger && !on_pre_solve && !on_post_solve &&
+                            !contact_filter && !on_joint_break;
+        if (sparse) {
+            for (std::uint32_t s : nonstatic_slots_)
+                if (s < count)
+                    capture_edit_state_slot(s);
+            for (std::size_t s : dirty_bodies_)
+                if (s < count)
+                    capture_edit_state_slot(s);
+            for (std::size_t s : edited_bodies_)
+                if (s < count)
+                    capture_edit_state_slot(s);
+            edit_registry_covers_sync_ = (!broadphase_dirty_ && body_first_proxy_.size() == count);
+            return;
+        }
         edit_states_.resize(count);
         edit_fixtures_.resize(count);
-        for (std::size_t i = 0; i < count; ++i) {
-            const Body &body = *bodies_[i];
-            auto &state = edit_states_[i];
-            state.transform = body.transform;
-            state.type = body.type;
-            state.default_shape = body.use_default_shape;
-            state.transform_version = body.transform_version;
-            state.geometry_version = body.geometry_version;
-            if (body.use_default_shape) {
-                state.shape = state_of(body, fast_shape_tag(body));
-                continue;
-            }
-            auto &snapshot = edit_fixtures_[i];
-            snapshot.resize(body.fixtures.size());
-            for (std::size_t k = 0; k < body.fixtures.size(); ++k)
-                snapshot[k] = state_of(body, *body.fixtures[k], fixture_hash(*body.fixtures[k]));
-        }
+        for (std::size_t i = 0; i < count; ++i)
+            capture_edit_state_slot(i);
+        edit_states_full_dirty_ = false;
+        edit_registry_covers_sync_ = (!broadphase_dirty_ && body_first_proxy_.size() == count);
     }
     // Rebuild the dirty list for this step. Bodies the engine edited itself
     // (through integration or the position solve) happened after this snapshot,
@@ -597,6 +618,8 @@
             return;
         }
         if (edit_states_.size() != count) {
+            edit_states_full_dirty_ = true;
+            edit_registry_covers_sync_ = false;
             dirty_stamp_.assign(count, stamp);
             for (std::size_t i = 0; i < count; ++i)
                 dirty_bodies_.push_back(i);
@@ -605,6 +628,8 @@
         if (dirty_stamp_.size() != count)
             dirty_stamp_.assign(count, 0);
         for (std::size_t i = 0; i < count; ++i) {
+            if (i + 8 < count)
+                core::prefetch_read(bodies_[i + 8].get());
             if (body_externally_edited(i)) {
                 dirty_stamp_[i] = stamp;
                 dirty_bodies_.push_back(i);
@@ -1334,42 +1359,69 @@
             solid_contacts_.clear();
             pair_hints_.resize(bodies_.size());
             std::size_t visited = 0;
-            for (std::size_t i = 0; i < neighbors_.size(); ++i) {
-                auto &hints = pair_hints_[i];
-                std::size_t cursor = 0;
-                for (auto j : neighbors_[i]) {
-                    if (j <= i) continue;
-                    ++step_statistics_.candidate_pairs;
-                    // Diagonal neighbors in a circle pile often overlap only
-                    // at the corners of their AABBs. Use the same speculative
-                    // limit as the narrow phase before allocating a cache slot.
-                    // Filters must still see every eligible candidate.
-                    const Body &a_body = *bodies_[i], &b_body = *bodies_[j];
-                    if (!contact_filter && a_body.use_default_shape && b_body.use_default_shape) {
-                        const auto *ca = std::get_if<Circle>(&a_body.shape);
-                        const auto *cb = std::get_if<Circle>(&b_body.shape);
-                        if (ca && cb) {
-                            const bool dynamic_pair = a_body.type == BodyType::Dynamic &&
-                                                      b_body.type == BodyType::Dynamic;
-                            const float limit = ca->radius + cb->radius + speculative_margin(dynamic_pair);
-                            const Vec2 d = b_body.transform.position - a_body.transform.position;
-                            if (d.length_squared() > limit * limit) continue;
-                        }
+            auto process_single_pair = [&](std::size_t i, std::size_t j, std::vector<std::size_t> &hints,
+                                           std::size_t &cursor) {
+                ++step_statistics_.candidate_pairs;
+                const Body &a_body = *bodies_[i], &b_body = *bodies_[j];
+                if (!contact_filter && a_body.use_default_shape && b_body.use_default_shape) {
+                    const auto *ca = std::get_if<Circle>(&a_body.shape);
+                    const auto *cb = std::get_if<Circle>(&b_body.shape);
+                    if (ca && cb) {
+                        const bool dynamic_pair = a_body.type == BodyType::Dynamic &&
+                                                  b_body.type == BodyType::Dynamic;
+                        const float limit = ca->radius + cb->radius + speculative_margin(dynamic_pair);
+                        const Vec2 d = b_body.transform.position - a_body.transform.position;
+                        if (d.length_squared() > limit * limit) return;
                     }
-                    visit_pair_views(*bodies_[i], *bodies_[j], [&](const FixtureView &a, const FixtureView &b) {
-                        if (cursor == hints.size()) {
-                            reserve_neighbor_row(hints);
-                            hints.push_back(std::size_t(-1));
-                        }
-                        auto &hint = hints[cursor++];
-                        auto &pair = contact_cache_.acquire(contact_key(a, b), hint);
-                        pair.generation = cache_generation_;
-                        if (!assemble_pair(i, j, a, b, dt, warm, nullptr, &pair, hint))
-                            pair.c.a = nullptr;
-                    });
                 }
-                hints.resize(cursor);
-                visited += cursor;
+                visit_pair_views(*bodies_[i], *bodies_[j], [&](const FixtureView &a, const FixtureView &b) {
+                    if (cursor == hints.size()) {
+                        reserve_neighbor_row(hints);
+                        hints.push_back(std::size_t(-1));
+                    }
+                    auto &hint = hints[cursor++];
+                    auto &pair = contact_cache_.acquire(contact_key(a, b), hint);
+                    pair.generation = cache_generation_;
+                    if (!assemble_pair(i, j, a, b, dt, warm, nullptr, &pair, hint))
+                        pair.c.a = nullptr;
+                });
+            };
+            if (broadphase_candidate_count_ == 0) {
+                visited = 0;
+            } else if (nonstatic_slots_valid_ && nonstatic_slots_.size() * 4 < neighbors_.size()) {
+                sparse_pairs_.clear();
+                for (std::uint32_t i : nonstatic_slots_) {
+                    if (i >= neighbors_.size()) continue;
+                    for (std::size_t j : neighbors_[i]) {
+                        if (bodies_[j]->type != BodyType::Static && j <= i)
+                            continue;
+                        sparse_pairs_.emplace_back(std::min<std::size_t>(i, j), std::max<std::size_t>(i, j));
+                    }
+                }
+                std::sort(sparse_pairs_.begin(), sparse_pairs_.end());
+                std::size_t idx = 0;
+                while (idx < sparse_pairs_.size()) {
+                    const std::size_t i = sparse_pairs_[idx].first;
+                    auto &hints = pair_hints_[i];
+                    std::size_t cursor = 0;
+                    while (idx < sparse_pairs_.size() && sparse_pairs_[idx].first == i) {
+                        process_single_pair(i, sparse_pairs_[idx].second, hints, cursor);
+                        ++idx;
+                    }
+                    hints.resize(cursor);
+                    visited += cursor;
+                }
+            } else {
+                for (std::size_t i = 0; i < neighbors_.size(); ++i) {
+                    auto &hints = pair_hints_[i];
+                    std::size_t cursor = 0;
+                    for (auto j : neighbors_[i]) {
+                        if (j <= i) continue;
+                        process_single_pair(i, j, hints, cursor);
+                    }
+                    hints.resize(cursor);
+                    visited += cursor;
+                }
             }
             if (contact_cache_.size() > visited)
                 contact_cache_.erase_if([&](const ContactKey &, const CachedContact &p) {

@@ -486,13 +486,28 @@ int main(int argc, char **argv) {
         for (int i = 0; i < n; ++i)
             w.create_body().dynamic().at((i % 100) * 4.0f, (i / 100) * 4.0f).circle(0.35f).velocity(1.0f, 0.5f).build();
     }, step2d, quick ? 3 : 8);
-    run_2d("stress", "static_100k_incremental_sync", [&](auto &w) {
-        const int n = quick ? 10000 : 100000;
-        for (int i = 0; i < n; ++i)
-            w.create_body().static_body().at((i % 320) * 2.5f, (i / 320) * 2.5f).box(0.4f, 0.4f).build();
-        w.create_body().dynamic().at(10.0f, 10.0f).circle(0.35f).build();
-        w.step(dt);
-    }, [&](physics2d::World &w, int) { w.step(dt); }, quick ? 3 : 6);
+    {
+        std::vector<physics2d::Body *> static_movers;
+        run_2d("stress", "static_100k_incremental_sync", [&](auto &w) {
+            w.mutable_config().track_direct_field_writes = false;
+            static_movers.clear();
+            const int n = quick ? 10000 : 100000;
+            for (int i = 0; i < n; ++i) {
+                auto &b = w.create_body().static_body().at((i % 320) * 2.5f, (i / 320) * 2.5f).box(0.4f, 0.4f).build();
+                if (i < 10)
+                    static_movers.push_back(&b);
+            }
+            w.create_body().dynamic().at(10.0f, 12.0f).circle(0.35f).build();
+            w.step(dt);
+        }, [&](physics2d::World &w, int step_idx) {
+            for (std::size_t k = 0; k < static_movers.size(); ++k) {
+                const float dx = ((step_idx & 1) == 0 ? 0.02f : -0.02f);
+                const auto p = static_movers[k]->transform.position;
+                static_movers[k]->set_position({p.x + dx, p.y});
+            }
+            w.step(dt);
+        }, quick ? 6 : 20);
+    }
     run_2d("stress", "dense_circles_1000", [&](auto &w) {
         w.create_body().static_body().at(0, -0.5f).box(20, 0.5f).build();
         w.create_body().static_body().at(-16, 15).box(0.5f, 18).build();
@@ -809,13 +824,28 @@ int main(int argc, char **argv) {
             b.velocity = {1.0f, 0.5f, 0.0f};
         }
     }, step3d, quick ? 3 : 8);
-    run_3d("stress", "static_100k_incremental_sync", [&](auto &w) {
-        const int n = quick ? 10000 : 100000;
-        for (int i = 0; i < n; ++i)
-            w.create_body().static_body().at((i % 100) * 3.0f, ((i / 100) % 10) * 3.0f, (i / 1000) * 3.0f).box(0.4f, 0.4f, 0.4f).build();
-        w.create_body().dynamic().at(10, 40, 10).sphere(0.35f).build();
-        w.step(dt);
-    }, [&](physics3d::World &w, int) { w.step(dt); }, quick ? 3 : 6);
+    {
+        std::vector<physics3d::Body *> static_movers;
+        run_3d("stress", "static_100k_incremental_sync", [&](auto &w) {
+            w.mutable_config().track_direct_field_writes = false;
+            static_movers.clear();
+            const int n = quick ? 10000 : 100000;
+            for (int i = 0; i < n; ++i) {
+                auto &b = w.create_body().static_body().at((i % 100) * 3.0f, ((i / 100) % 10) * 3.0f, (i / 1000) * 3.0f).box(0.4f, 0.4f, 0.4f).build();
+                if (i < 10)
+                    static_movers.push_back(&b);
+            }
+            w.create_body().dynamic().at(10, 40, 10).sphere(0.35f).build();
+            w.step(dt);
+        }, [&](physics3d::World &w, int step_idx) {
+            for (std::size_t k = 0; k < static_movers.size(); ++k) {
+                const float dx = ((step_idx & 1) == 0 ? 0.02f : -0.02f);
+                const auto p = static_movers[k]->transform.position;
+                static_movers[k]->set_position({p.x + dx, p.y, p.z});
+            }
+            w.step(dt);
+        }, quick ? 6 : 20);
+    }
     run_3d("stress", "dense_spheres_500", [&](auto &w) {
         w.create_body().static_body().at(0, -0.5f, 0).box(16, 0.5f, 16).build();
         const int n = quick ? 180 : 500;

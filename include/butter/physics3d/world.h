@@ -3,6 +3,7 @@
 #include <span>
 
 #include "butter/core/collision_matrix.h"
+#include "butter/core/object_pool.h"
 #include "butter/material.h"
 #include "butter/physics3d/broadphase.h"
 #include "butter/physics3d/ccd.h"
@@ -219,8 +220,119 @@ class World {
     template <class Fn> void for_each_body(Fn &&fn) const {
         for (const auto &b : bodies_) fn(*b);
     }
+    template <class Fn> void for_each_joint(Fn &&fn) {
+        for (auto &j : joints_) if (j) fn(*j);
+    }
     template <class Fn> void for_each_joint(Fn &&fn) const {
         for (const auto &j : joints_) if (j) fn(*j);
+    }
+    struct SnapshotContactPoint {
+        Vec3 position{}, local_a{}, local_b{};
+        std::uint32_t feature_id{};
+        float normal_impulse{}, t1_impulse{}, t2_impulse{};
+    };
+    struct SnapshotCachedContact {
+        std::uint32_t id_a{}, id_b{};
+        std::uint64_t gen_a{}, gen_b{};
+        std::uint32_t fixture_a{0xffffffffu}, fixture_b{0xffffffffu};
+        float impulse_dt{};
+        Vec3 normal{0.0f, 1.0f, 0.0f}, tangent1{1.0f, 0.0f, 0.0f}, tangent2{0.0f, 0.0f, 1.0f};
+        std::uint8_t count{};
+        SnapshotContactPoint points[4]{};
+    };
+    std::vector<SnapshotCachedContact> export_cached_contacts_for_snapshot() const {
+        std::vector<SnapshotCachedContact> out;
+        out.reserve(contact_cache_.size());
+        std::vector<std::pair<std::uintptr_t, const Body *>> live_bodies;
+        live_bodies.reserve(bodies_.size());
+        for (const auto &bp : bodies_)
+            live_bodies.emplace_back(reinterpret_cast<std::uintptr_t>(bp.get()), bp.get());
+        std::sort(live_bodies.begin(), live_bodies.end(),
+                  [](const auto &x, const auto &y) { return x.first < y.first; });
+        auto find_body = [&](std::uintptr_t ptr) -> const Body * {
+            const auto it = std::lower_bound(
+                live_bodies.begin(), live_bodies.end(), ptr,
+                [](const auto &entry, std::uintptr_t v) { return entry.first < v; });
+            return (it != live_bodies.end() && it->first == ptr) ? it->second : nullptr;
+        };
+        auto find_fixture_idx = [](const Body &body, std::uintptr_t token) -> std::uint32_t {
+            if (token == 0)
+                return 0xffffffffu;
+            for (std::size_t k = 0; k < body.fixtures.size(); ++k)
+                if (reinterpret_cast<std::uintptr_t>(body.fixtures[k].get()) == token)
+                    return static_cast<std::uint32_t>(k);
+            return 0xfffffffeu;
+        };
+        contact_cache_.each([&](const ContactKey &key, const CachedContact &cc) {
+            if (cc.count <= 0 || cc.count > 4)
+                return;
+            const Body *a = find_body(key[0]);
+            const Body *b = find_body(key[1]);
+            if (!a || !b)
+                return;
+            const BodyId ida = id(*a);
+            const BodyId idb = id(*b);
+            if (!ida.valid() || !idb.valid())
+                return;
+            const std::uint32_t fa = find_fixture_idx(*a, key[2]);
+            const std::uint32_t fb = find_fixture_idx(*b, key[3]);
+            if (fa == 0xfffffffeu || fb == 0xfffffffeu)
+                return;
+            SnapshotCachedContact sc{};
+            sc.id_a = ida.index;
+            sc.gen_a = ida.generation;
+            sc.id_b = idb.index;
+            sc.gen_b = idb.generation;
+            sc.fixture_a = fa;
+            sc.fixture_b = fb;
+            sc.impulse_dt = cc.impulse_dt;
+            sc.normal = cc.normal;
+            sc.tangent1 = cc.tangent1;
+            sc.tangent2 = cc.tangent2;
+            sc.count = static_cast<std::uint8_t>(cc.count);
+            for (int k = 0; k < cc.count; ++k) {
+                sc.points[k] = {cc.points[k].position, cc.points[k].local_a, cc.points[k].local_b,
+                                cc.points[k].feature_id, cc.points[k].normal_impulse,
+                                cc.points[k].t1_impulse, cc.points[k].t2_impulse};
+            }
+            out.push_back(sc);
+        });
+        std::sort(out.begin(), out.end(), [](const SnapshotCachedContact &x, const SnapshotCachedContact &y) {
+            return std::tie(x.id_a, x.gen_a, x.fixture_a, x.id_b, x.gen_b, x.fixture_b) <
+                   std::tie(y.id_a, y.gen_a, y.fixture_a, y.id_b, y.gen_b, y.fixture_b);
+        });
+        return out;
+    }
+    void import_cached_contacts_for_snapshot(const std::vector<SnapshotCachedContact> &contacts) {
+        for (const auto &sc : contacts) {
+            Body *a = body_by_identity(sc.id_a, sc.gen_a);
+            Body *b = body_by_identity(sc.id_b, sc.gen_b);
+            if (!a || !b || sc.count == 0 || sc.count > 4)
+                continue;
+            Fixture *fa = (sc.fixture_a == 0xffffffffu)
+                              ? nullptr
+                              : (sc.fixture_a < a->fixtures.size() ? a->fixtures[sc.fixture_a].get() : nullptr);
+            Fixture *fb = (sc.fixture_b == 0xffffffffu)
+                              ? nullptr
+                              : (sc.fixture_b < b->fixtures.size() ? b->fixtures[sc.fixture_b].get() : nullptr);
+            if ((sc.fixture_a != 0xffffffffu && !fa) || (sc.fixture_b != 0xffffffffu && !fb))
+                continue;
+            const ContactKey key{reinterpret_cast<std::uintptr_t>(a), reinterpret_cast<std::uintptr_t>(b),
+                                 reinterpret_cast<std::uintptr_t>(fa), reinterpret_cast<std::uintptr_t>(fb)};
+            auto &cc = contact_cache_.upsert(key);
+            cc = CachedContact{};
+            cc.impulse_dt = sc.impulse_dt;
+            cc.normal = sc.normal;
+            cc.tangent1 = sc.tangent1;
+            cc.tangent2 = sc.tangent2;
+            cc.count = sc.count;
+            cc.last_epoch = motion_epoch_;
+            for (int k = 0; k < sc.count; ++k) {
+                cc.points[k] = {sc.points[k].position, sc.points[k].local_a, sc.points[k].local_b,
+                                sc.points[k].feature_id, sc.points[k].normal_impulse,
+                                sc.points[k].t1_impulse, sc.points[k].t2_impulse};
+            }
+        }
     }
     void invalidate_cached_contacts_for_restore() {
         contact_cache_.clear();
@@ -231,6 +343,16 @@ class World {
         broadphase_dirty_ = true;
         solver_islands_valid_ = false;
         all_sleeping_ = false;
+        edit_states_full_dirty_ = true;
+        edit_registry_covers_sync_ = false;
+        contact_stamps_valid_ = false;
+    }
+    void sync_edit_baseline_after_restore() {
+        if (config_.track_direct_field_writes)
+            capture_edit_state();
+        if (external_mutations_)
+            external_mutations_->clear();
+        edit_registry_covers_sync_ = false;
     }
     std::size_t broadphase_candidate_count() const { return broadphase_candidate_count_; }
 
@@ -278,6 +400,33 @@ class World {
     const Body *body_by_identity(std::uint32_t identity_slot) const {
         return identity_slot < identities_.size() ? identities_[identity_slot].body : nullptr;
     }
+    Body *body_by_identity(std::uint32_t identity_slot, std::uint64_t generation) {
+        if (generation == 0 || identity_slot >= identities_.size() || !identities_[identity_slot].body ||
+            identities_[identity_slot].generation != generation)
+            return nullptr;
+        return identities_[identity_slot].body;
+    }
+    const Body *body_by_identity(std::uint32_t identity_slot, std::uint64_t generation) const {
+        if (generation == 0 || identity_slot >= identities_.size() || !identities_[identity_slot].body ||
+            identities_[identity_slot].generation != generation)
+            return nullptr;
+        return identities_[identity_slot].body;
+    }
+    Body *body_by_identity_gen32(std::uint32_t identity_slot, std::uint32_t generation32) {
+        if (generation32 == 0 || identity_slot >= identities_.size() || !identities_[identity_slot].body)
+            return nullptr;
+        return static_cast<std::uint32_t>(identities_[identity_slot].generation) == generation32
+                   ? identities_[identity_slot].body
+                   : nullptr;
+    }
+    const Body *body_by_identity_gen32(std::uint32_t identity_slot, std::uint32_t generation32) const {
+        if (generation32 == 0 || identity_slot >= identities_.size() || !identities_[identity_slot].body)
+            return nullptr;
+        return static_cast<std::uint32_t>(identities_[identity_slot].generation) == generation32
+                   ? identities_[identity_slot].body
+                   : nullptr;
+    }
+    std::size_t identity_capacity() const noexcept { return identities_.size(); }
     Body *body_at(std::size_t slot) {
         return slot < bodies_.size() ? bodies_[slot].get() : nullptr;
     }
@@ -296,7 +445,7 @@ class World {
     // -----------------------------------------------------------------------
     Body &create_empty_body() {
         require_unlocked();
-        auto body = std::make_unique<Body>();
+        auto body = allocate_body();
         body->use_default_shape = false;
         return add_body(std::move(body));
     }
@@ -367,7 +516,8 @@ class World {
             }
         }
         identities_[body.identity_slot].body = nullptr;
-        ++identities_[body.identity_slot].generation;
+        if (static_cast<std::uint32_t>(++identities_[body.identity_slot].generation) == 0u)
+            ++identities_[body.identity_slot].generation;
         free_identities_.push_back(body.identity_slot);
 
         drop_constraints_for([&](const Constraint &c) { return c.a == dead || c.b == dead; });
@@ -438,6 +588,12 @@ class World {
         move_slot(edit_geom_ver_, index, last);
         move_slot(edit_mat_ver_, index, last);
         move_slot(edit_filter_ver_, index, last);
+        move_slot(edit_geom_hash_, index, last);
+        move_slot(edit_prop_hash_, index, last);
+        move_slot(edit_default_, index, last);
+        move_slot(edit_fixture_count_, index, last);
+        edit_states_full_dirty_ = true;
+        edit_registry_covers_sync_ = false;
         move_adaptive_slot(index, last);
 
         // Remap surviving constraints referencing `last`.
@@ -846,7 +1002,23 @@ class World {
         return counter.fetch_add(1, std::memory_order_relaxed);
     }
 
-    Body &add_body(std::unique_ptr<Body> body) {
+    struct BodyDeleter {
+        core::ObjectPool<Body> *pool{};
+        void operator()(Body *p) const noexcept {
+            if (!p) return;
+            if (pool) pool->destroy(p);
+            else delete p;
+        }
+    };
+    using BodyPtr = std::unique_ptr<Body, BodyDeleter>;
+
+    BodyPtr allocate_body() {
+        if (!body_pool_)
+            body_pool_ = std::make_unique<core::ObjectPool<Body>>(256);
+        return BodyPtr(body_pool_->create(), BodyDeleter{body_pool_.get()});
+    }
+
+    Body &add_body(BodyPtr body) {
         require_unlocked();
         const std::uint32_t slot = static_cast<std::uint32_t>(bodies_.size());
         body->slot = slot;
@@ -864,6 +1036,8 @@ class World {
         Body &ref = *body;
         bodies_.push_back(std::move(body));
         nonstatic_slots_valid_ = false;
+        edit_states_full_dirty_ = true;
+        edit_registry_covers_sync_ = false;
         broadphase_dirty_ = true;
         all_sleeping_ = false;
         solver_islands_valid_ = false;
@@ -920,7 +1094,8 @@ class World {
     }
     std::shared_ptr<std::uint64_t> world_identity_;
     std::unique_ptr<MutationLog> external_mutations_;
-    std::vector<std::unique_ptr<Body>> bodies_;
+    std::unique_ptr<core::ObjectPool<Body>> body_pool_;
+    std::vector<BodyPtr> bodies_;
     std::vector<std::unique_ptr<DistanceJoint>> joints_;
     std::vector<Identity> identities_;
     std::vector<std::uint32_t> free_identities_;
@@ -940,6 +1115,12 @@ class World {
     std::vector<std::size_t> moved_bodies_;
     std::vector<std::size_t> nonstatic_slots_;
     bool nonstatic_slots_valid_{false};
+    std::size_t static_trigger_count_{0};
+    bool edit_registry_covers_sync_{false};
+    bool edit_states_full_dirty_{true};
+    mutable std::vector<std::uint32_t> sync_inspect_stamp_;
+    mutable std::uint32_t sync_inspect_epoch_{0};
+    std::vector<std::pair<std::size_t, std::size_t>> sparse_pairs_;
     bool broadphase_dirty_{true};
     float broadphase_synced_margin_{-1.0f};
     std::size_t broadphase_candidate_count_{0};
@@ -949,6 +1130,10 @@ class World {
     std::vector<std::uint32_t> edit_geom_ver_;
     std::vector<std::uint32_t> edit_mat_ver_;
     std::vector<std::uint32_t> edit_filter_ver_;
+    std::vector<std::uint64_t> edit_geom_hash_;
+    std::vector<std::uint64_t> edit_prop_hash_;
+    std::vector<bool> edit_default_;
+    std::vector<std::size_t> edit_fixture_count_;
     std::vector<std::size_t> dirty_bodies_;
 
     std::vector<Constraint> constraints_;
@@ -992,7 +1177,7 @@ class World {
 };
 
 inline Body &BodyBuilder::build() {
-    auto body = std::make_unique<Body>();
+    auto body = world_.allocate_body();
     body->type = type_;
     body->transform = {position_, rotation_};
     body->linear_lock_mask = linear_lock_mask_;

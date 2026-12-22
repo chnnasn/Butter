@@ -155,11 +155,33 @@ std::uint64_t cached_shape_hash(const Fixture &f) const {
     return f.shape_hash_cache;
 }
 
+static std::uint64_t fast_primitive_tag(const Shape &s) noexcept {
+    if (const auto *sp = std::get_if<Sphere>(&s)) {
+        return (1ull << 62) | static_cast<std::uint64_t>(std::bit_cast<std::uint32_t>(sp->radius));
+    }
+    if (const auto *bx = std::get_if<Box>(&s)) {
+        const std::uint64_t x = std::bit_cast<std::uint32_t>(bx->half_extents.x);
+        const std::uint64_t y = std::bit_cast<std::uint32_t>(bx->half_extents.y);
+        const std::uint64_t z = std::bit_cast<std::uint32_t>(bx->half_extents.z);
+        return (2ull << 62) ^ (x * 0x9e3779b185ebca87ull) ^
+               (y * 0xc2b2ae3d27d4eb4full) ^ (z * 0x165667b19e3779f9ull);
+    }
+    if (const auto *cp = std::get_if<Capsule>(&s)) {
+        const std::uint64_t r = std::bit_cast<std::uint32_t>(cp->radius);
+        const std::uint64_t h = std::bit_cast<std::uint32_t>(cp->half_length);
+        return (3ull << 62) | ((r << 30) ^ h);
+    }
+    return 0ull;
+}
+
 std::uint64_t body_geometry_hash(const Body &b, bool cached = false) const {
-    std::uint64_t h = hash_combine_u64(b.use_default_shape ? 1u : 2u, b.geometry_version);
     if (b.use_default_shape) {
+        if (const std::uint64_t tag = fast_primitive_tag(b.shape); tag != 0ull)
+            return tag ^ (static_cast<std::uint64_t>(b.geometry_version) * 0x9e3779b97f4a7c15ull);
+        const std::uint64_t h = hash_combine_u64(1u, b.geometry_version);
         return hash_combine_u64(h, cached ? cached_shape_hash(b) : shape_hash(b.shape));
     }
+    std::uint64_t h = hash_combine_u64(2u, b.geometry_version);
     h = hash_combine_u64(h, b.fixtures.size());
     for (const auto &f : b.fixtures) {
         if (!f) continue;
@@ -279,6 +301,8 @@ void refresh_body_neighbors(std::size_t slot) {
     broadphase_candidate_count_ -= neighbors_[slot].size();
     neighbors_[slot].clear();
 
+    const Body &self_body = *bodies_[slot];
+    const bool self_plain_static = self_body.is_static() && !self_body.trigger && self_body.use_default_shape;
     for (std::uint32_t p = body_first_proxy_[slot]; p != kNoFixture; p = proxies_[p].next) {
         if (proxies_[p].tree_id == DynamicTree::kNull)
             continue;
@@ -287,6 +311,11 @@ void refresh_body_neighbors(std::size_t slot) {
             const std::size_t other = proxies_[other_pid].body;
             if (other == slot)
                 return;
+            if (self_plain_static) {
+                const Body &ob = *bodies_[other];
+                if (ob.is_static() && !ob.trigger && ob.use_default_shape)
+                    return;
+            }
             const auto it = std::lower_bound(neighbors_[slot].begin(), neighbors_[slot].end(), other);
             if (it == neighbors_[slot].end() || *it != other) {
                 neighbors_[slot].insert(it, other);
@@ -332,24 +361,37 @@ void rebuild_broadphase() {
     broadphase_candidate_count_ = 0;
 
     const float margin = broadphase_margin();
+    static_trigger_count_ = 0;
     for (std::size_t i = 0; i < n; ++i) {
-        if (!bodies_[i]->is_static()) nonstatic_slots_.push_back(i);
+        const Body &b = *bodies_[i];
+        if (!b.is_static()) {
+            nonstatic_slots_.push_back(i);
+        } else if (b.trigger || !b.use_default_shape) {
+            ++static_trigger_count_;
+        }
         create_body_proxies(i, margin);
-        sync_transform_[i] = bodies_[i]->transform;
-        sync_type_[i] = bodies_[i]->type;
-        sync_default_[i] = bodies_[i]->use_default_shape;
-        sync_fixture_count_[i] = bodies_[i]->fixtures.size();
-        sync_geom_hash_[i] = body_geometry_hash(*bodies_[i]);
+        sync_transform_[i] = b.transform;
+        sync_type_[i] = b.type;
+        sync_default_[i] = b.use_default_shape;
+        sync_fixture_count_[i] = b.fixtures.size();
+        sync_geom_hash_[i] = body_geometry_hash(b);
     }
-    for (std::size_t i = 0; i < n; ++i) {
+    auto query_neighbors_for = [&](std::size_t i, bool only_greater) {
+        const Body &bi = *bodies_[i];
+        const bool i_plain_static = bi.is_static() && !bi.trigger && bi.use_default_shape;
         for (std::uint32_t p = body_first_proxy_[i]; p != kNoFixture; p = proxies_[p].next) {
             if (proxies_[p].tree_id == DynamicTree::kNull)
                 continue;
             const AABB &fat = tree_.fat_bounds(proxies_[p].tree_id);
             tree_.query(fat, [&](std::uint32_t other_pid) {
                 const std::size_t other = proxies_[other_pid].body;
-                if (other <= i)
+                if (other == i || (only_greater && other <= i))
                     return;
+                if (i_plain_static) {
+                    const Body &bo = *bodies_[other];
+                    if (bo.is_static() && !bo.trigger && bo.use_default_shape)
+                        return;
+                }
                 const auto it = std::lower_bound(neighbors_[i].begin(), neighbors_[i].end(), other);
                 if (it == neighbors_[i].end() || *it != other) {
                     neighbors_[i].insert(it, other);
@@ -358,8 +400,16 @@ void rebuild_broadphase() {
                 }
             });
         }
+    };
+    if (static_trigger_count_ == 0) {
+        for (std::size_t i : nonstatic_slots_)
+            query_neighbors_for(i, false);
+    } else {
+        for (std::size_t i = 0; i < n; ++i)
+            query_neighbors_for(i, true);
     }
     nonstatic_slots_valid_ = true;
+    edit_registry_covers_sync_ = false;
     broadphase_dirty_ = false;
     broadphase_synced_margin_ = margin;
 }
@@ -444,12 +494,40 @@ void sync_broadphase(bool for_query = false) const {
                 sync_slot(i);
             }
         }
+    } else if (!for_query && self.nonstatic_slots_valid_ && self.edit_registry_covers_sync_ &&
+               !on_pre_solve && !contact_filter && !on_trigger && !on_contact && !on_post_solve) {
+        if (sync_inspect_stamp_.size() != n) {
+            sync_inspect_stamp_.assign(n, 0);
+            sync_inspect_epoch_ = 0;
+        }
+        if (++sync_inspect_epoch_ == 0) {
+            std::fill(sync_inspect_stamp_.begin(), sync_inspect_stamp_.end(), 0);
+            ++sync_inspect_epoch_;
+        }
+        const std::uint32_t mark = sync_inspect_epoch_;
+        for (auto i : self.nonstatic_slots_) {
+            if (i < n && sync_inspect_stamp_[i] != mark) {
+                sync_inspect_stamp_[i] = mark;
+                ++self.step_statistics_.broadphase_bodies_checked;
+                sync_slot(i);
+            }
+        }
+        for (auto i : self.dirty_bodies_) {
+            if (i < n && sync_inspect_stamp_[i] != mark) {
+                sync_inspect_stamp_[i] = mark;
+                ++self.step_statistics_.broadphase_bodies_checked;
+                sync_slot(i);
+            }
+        }
     } else {
         self.step_statistics_.broadphase_bodies_checked += n;
         self.nonstatic_slots_.clear();
+        self.static_trigger_count_ = 0;
         for (std::size_t i = 0; i < n; ++i) {
             sync_slot(i);
-            if (!self.bodies_[i]->is_static()) self.nonstatic_slots_.push_back(i);
+            const Body &b = *self.bodies_[i];
+            if (!b.is_static()) self.nonstatic_slots_.push_back(i);
+            else if (b.trigger || !b.use_default_shape) ++self.static_trigger_count_;
         }
         self.nonstatic_slots_valid_ = true;
     }
@@ -480,10 +558,32 @@ void wake_neighbors(Body &body, bool wake_self = true) {
     solver_islands_valid_ = false;
 }
 
+static std::uint64_t fast_body_prop_tag(const Body &b) noexcept {
+    if (b.use_default_shape) {
+        std::uint64_t h = (static_cast<std::uint64_t>(b.collision_group) << 32) |
+                          static_cast<std::uint64_t>(b.collision_mask);
+        h ^= static_cast<std::uint64_t>(std::bit_cast<std::uint32_t>(b.material.friction)) * 0x9e3779b185ebca87ull;
+        h ^= static_cast<std::uint64_t>(std::bit_cast<std::uint32_t>(b.material.restitution)) * 0xc2b2ae3d27d4eb4full;
+        if (b.trigger) h ^= 0x165667b19e3779f9ull;
+        return h;
+    }
+    std::uint64_t h = 0x517cc1b727220a95ull ^ b.fixtures.size();
+    for (const auto &f : b.fixtures) {
+        if (!f) continue;
+        h ^= ((static_cast<std::uint64_t>(f->collision_group) << 32) | f->collision_mask) * 0x9e3779b97f4a7c15ull;
+        h ^= static_cast<std::uint64_t>(std::bit_cast<std::uint32_t>(f->material.friction)) * 0xc2b2ae3d27d4eb4full;
+        h ^= static_cast<std::uint64_t>(std::bit_cast<std::uint32_t>(f->material.restitution)) * 0x165667b19e3779f9ull;
+        h ^= static_cast<std::uint64_t>(std::bit_cast<std::uint32_t>(f->restitution_threshold)) * 0x85ebca77c2b2ae63ull;
+        if (f->trigger) h ^= 0x27d4eb2f165667c5ull;
+    }
+    return h;
+}
+
 void invalidate_edited_contacts() {
     dirty_bodies_.clear();
     const std::size_t n = bodies_.size();
     if (!config_.track_direct_field_writes) {
+        edit_registry_covers_sync_ = false;
         if (external_mutations_) {
             for (std::uint32_t s : external_mutations_->slots) {
                 if (s < n)
@@ -492,43 +592,85 @@ void invalidate_edited_contacts() {
         }
         return;
     }
-    if (edit_transform_.size() != n) {
+    if (edit_transform_.size() != n || edit_geom_hash_.size() != n || edit_prop_hash_.size() != n) {
+        edit_states_full_dirty_ = true;
+        edit_registry_covers_sync_ = false;
         edit_transform_.resize(n);
         edit_type_.resize(n);
         edit_geom_ver_.resize(n, 0);
         edit_mat_ver_.resize(n, 0);
         edit_filter_ver_.resize(n, 0);
+        edit_geom_hash_.resize(n, 0);
+        edit_prop_hash_.resize(n, 0);
+        edit_default_.resize(n, true);
+        edit_fixture_count_.resize(n, 0);
         for (std::size_t i = 0; i < n; ++i)
             dirty_bodies_.push_back(i);
         return;
     }
     for (std::size_t i = 0; i < n; ++i) {
+        if (i + 8 < n)
+            core::prefetch_read(bodies_[i + 8].get());
         const Body &b = *bodies_[i];
         if (!same_transform(b.transform, edit_transform_[i]) ||
             b.type != edit_type_[i] ||
+            b.use_default_shape != edit_default_[i] ||
+            b.fixtures.size() != edit_fixture_count_[i] ||
             b.geometry_version != edit_geom_ver_[i] ||
             b.material_version != edit_mat_ver_[i] ||
-            b.filter_version != edit_filter_ver_[i]) {
+            b.filter_version != edit_filter_ver_[i] ||
+            body_geometry_hash(b, false) != edit_geom_hash_[i] ||
+            fast_body_prop_tag(b) != edit_prop_hash_[i]) {
             dirty_bodies_.push_back(i);
         }
     }
 }
 
+void capture_edit_state_slot(std::size_t i) {
+    const Body &b = *bodies_[i];
+    edit_transform_[i] = b.transform;
+    edit_type_[i] = b.type;
+    edit_geom_ver_[i] = b.geometry_version;
+    edit_mat_ver_[i] = b.material_version;
+    edit_filter_ver_[i] = b.filter_version;
+    edit_geom_hash_[i] = body_geometry_hash(b, false);
+    edit_prop_hash_[i] = fast_body_prop_tag(b);
+    edit_default_[i] = b.use_default_shape;
+    edit_fixture_count_[i] = b.fixtures.size();
+}
+
 void capture_edit_state() {
     const std::size_t n = bodies_.size();
+    const bool sparse = !edit_states_full_dirty_ && edit_transform_.size() == n &&
+                        edit_geom_hash_.size() == n && edit_prop_hash_.size() == n &&
+                        nonstatic_slots_valid_ &&
+                        !on_pre_solve && !contact_filter && !on_trigger && !on_contact && !on_post_solve;
+    if (sparse) {
+        for (std::size_t i : nonstatic_slots_)
+            if (i < n)
+                capture_edit_state_slot(i);
+        for (std::size_t i : dirty_bodies_)
+            if (i < n)
+                capture_edit_state_slot(i);
+        for (std::size_t i : moved_bodies_)
+            if (i < n)
+                capture_edit_state_slot(i);
+        edit_registry_covers_sync_ = (!broadphase_dirty_ && body_first_proxy_.size() == n);
+        return;
+    }
     edit_transform_.resize(n);
     edit_type_.resize(n);
     edit_geom_ver_.resize(n);
     edit_mat_ver_.resize(n);
     edit_filter_ver_.resize(n);
-    for (std::size_t i = 0; i < n; ++i) {
-        const Body &b = *bodies_[i];
-        edit_transform_[i] = b.transform;
-        edit_type_[i] = b.type;
-        edit_geom_ver_[i] = b.geometry_version;
-        edit_mat_ver_[i] = b.material_version;
-        edit_filter_ver_[i] = b.filter_version;
-    }
+    edit_geom_hash_.resize(n);
+    edit_prop_hash_.resize(n);
+    edit_default_.resize(n);
+    edit_fixture_count_.resize(n);
+    for (std::size_t i = 0; i < n; ++i)
+        capture_edit_state_slot(i);
+    edit_states_full_dirty_ = false;
+    edit_registry_covers_sync_ = (!broadphase_dirty_ && body_first_proxy_.size() == n);
 }
 
 // ---------------------------------------------------------------------------

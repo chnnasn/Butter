@@ -87,43 +87,50 @@
     // Single detection retains its manifolds through integration. A new TOI
     // pair or a limited sweep refreshes them before the position solve.
     void advance(float dt, bool first, bool last) {
-        bool has_event_bodies = false;
+        bool has_event_bodies = nonstatic_slots_valid_ && (static_event_body_count_ > 0);
         bool any_moving_kinematic = false;
         bool any_bullet_active = false;
-        for (auto &p : bodies_) {
-            if (p->type == BodyType::Static) {
-                has_event_bodies |= !p->use_default_shape || p->trigger;
-                continue;
+        auto prep_body = [&](Body &b) {
+            if (b.type == BodyType::Static) {
+                has_event_bodies |= !b.use_default_shape || b.trigger;
+                return;
             }
-            sync_ccd_properties(*p);
-            has_event_bodies |= !p->use_default_shape || p->trigger;
-            if (p->type == BodyType::Kinematic) {
+            sync_ccd_properties(b);
+            has_event_bodies |= !b.use_default_shape || b.trigger;
+            if (b.type == BodyType::Kinematic) {
                 any_moving_kinematic |=
-                    (p->velocity.x != 0.0f || p->velocity.y != 0.0f || p->angular_velocity != 0.0f);
-                continue;
+                    (b.velocity.x != 0.0f || b.velocity.y != 0.0f || b.angular_velocity != 0.0f);
+                return;
             }
             if (first) {
-                if (p->sleeping &&
-                    (p->force.length_squared() > 0 || p->torque != 0 ||
-                     p->velocity.length_squared() > 0 || p->angular_velocity != 0))
-                    p->wake();
+                if (b.sleeping &&
+                    (b.force.length_squared() > 0 || b.torque != 0 ||
+                     b.velocity.length_squared() > 0 || b.angular_velocity != 0))
+                    b.wake();
             }
-            if (p->is_dynamic()) {
+            if (b.is_dynamic()) {
                 any_dynamic_awake_this_step_ = true;
-                any_bullet_active |= p->bullet;
-                p->velocity += (config_.gravity + p->force * p->inverse_mass) * dt;
-                p->angular_velocity += p->torque * p->inverse_inertia * dt;
+                any_bullet_active |= b.bullet;
+                b.velocity += (config_.gravity + b.force * b.inverse_mass) * dt;
+                b.angular_velocity += b.torque * b.inverse_inertia * dt;
             }
             if (last) {
-                p->force = {};
-                p->torque = 0;
+                b.force = {};
+                b.torque = 0;
             }
-            if (p->is_dynamic()) {
-                p->velocity *= std::max(0.0f, 1.0f - p->linear_damping * dt);
-                p->angular_velocity *= std::max(0.0f, 1.0f - p->angular_damping * dt);
+            if (b.is_dynamic()) {
+                b.velocity *= std::max(0.0f, 1.0f - b.linear_damping * dt);
+                b.angular_velocity *= std::max(0.0f, 1.0f - b.angular_damping * dt);
             }
-            if (p->fixed_rotation)
-                p->angular_velocity = 0;
+            if (b.fixed_rotation)
+                b.angular_velocity = 0;
+        };
+        if (nonstatic_slots_valid_) {
+            for (std::uint32_t slot : nonstatic_slots_)
+                prep_body(*bodies_[slot]);
+        } else {
+            for (auto &p : bodies_)
+                prep_body(*p);
         }
         // Resting contacts absorb gravity before CCD sees them as new impacts.
         // Joints warm start alongside them: applying the previous window's
@@ -148,11 +155,20 @@
         // change during integration: retain its constraints and event candidates.
         bool stationary = false;
         if (!any_dynamic_awake_this_step_ && !any_moving_kinematic) {
-            stationary = std::all_of(bodies_.begin(), bodies_.end(), [](const auto &b) {
-                return (b->type != BodyType::Dynamic || b->sleeping) &&
-                       (b->type != BodyType::Kinematic ||
-                        (b->velocity.length_squared() == 0 && b->angular_velocity == 0));
-            });
+            auto is_idle = [](const Body &b) {
+                return (b.type != BodyType::Dynamic || b.sleeping) &&
+                       (b.type != BodyType::Kinematic ||
+                        (b.velocity.length_squared() == 0 && b.angular_velocity == 0));
+            };
+            if (nonstatic_slots_valid_) {
+                stationary = true;
+                for (std::uint32_t slot : nonstatic_slots_) {
+                    if (!is_idle(*bodies_[slot])) { stationary = false; break; }
+                }
+            } else {
+                stationary = std::all_of(bodies_.begin(), bodies_.end(),
+                                         [&](const auto &b) { return is_idle(*b); });
+            }
         }
         // `step_continuous` publishes its own counters, so a frame with several
         // windows needs to fold them together rather than let the last window
@@ -170,18 +186,25 @@
             ++step_statistics_.stationary_steps;
         } else if (!config_.ccd.enabled || (config_.ccd.bullets_only && !any_bullet_active)) {
             bool moved = false;
-            for (auto &p : bodies_) {
-                if (p->is_dynamic() || p->type == BodyType::Kinematic) {
-                    if (p->velocity.x == 0.0f && p->velocity.y == 0.0f &&
-                        p->angular_velocity == 0.0f)
-                        continue;
-                    p->transform.position += p->velocity * dt;
-                    if (p->angular_velocity != 0.0f)
-                        p->rotate_by(p->angular_velocity * dt);
+            auto integrate_one = [&](Body &b) {
+                if (b.is_dynamic() || b.type == BodyType::Kinematic) {
+                    if (b.velocity.x == 0.0f && b.velocity.y == 0.0f &&
+                        b.angular_velocity == 0.0f)
+                        return;
+                    b.transform.position += b.velocity * dt;
+                    if (b.angular_velocity != 0.0f)
+                        b.rotate_by(b.angular_velocity * dt);
                     moved = true;
                     if (!config_.track_direct_field_writes)
-                        engine_mutations_.mark(p->slot);
+                        engine_mutations_.mark(b.slot);
                 }
+            };
+            if (nonstatic_slots_valid_) {
+                for (std::uint32_t slot : nonstatic_slots_)
+                    integrate_one(*bodies_[slot]);
+            } else {
+                for (auto &p : bodies_)
+                    integrate_one(*p);
             }
             CcdStatistics disc;
             disc.advanced_time = dt;
@@ -1004,19 +1027,31 @@
                 return info.enabled;
             }
         } ccd_filter{*this};
-        ccd_statistics_ = advance_continuous_impl(
-            motions, dt, config_.ccd, ccd_filter,
-            [&](const CcdCollider &a, const CcdCollider &b, const SweepHit &) {
-                auto *fa = static_cast<Fixture *>(a.tag);
-                auto *fb = static_cast<Fixture *>(b.tag);
-                if (fa->body->slot > fb->body->slot) std::swap(fa, fb);
-                if (!new_impact) new_impact = !has_constraint(*fa, *fb);
-                if (fa->body->use_default_shape || fb->body->use_default_shape)
-                    return;
-                if (insert_active_contact({fa, fb}) && on_contact)
-                    on_contact(*fa, *fb, true);
-            },
-            &ccd_workspace_, stationary_changed);
+        auto ccd_impact = [&](const CcdCollider &a, const CcdCollider &b, const SweepHit &) {
+            auto *fa = static_cast<Fixture *>(a.tag);
+            auto *fb = static_cast<Fixture *>(b.tag);
+            if (fa->body->slot > fb->body->slot) std::swap(fa, fb);
+            if (!new_impact) new_impact = !has_constraint(*fa, *fb);
+            if (fa->body->use_default_shape || fb->body->use_default_shape)
+                return;
+            if (insert_active_contact({fa, fb}) && on_contact)
+                on_contact(*fa, *fb, true);
+        };
+        const auto *nonstatic_ptr = nonstatic_slots_valid_ ? &nonstatic_slots_ : nullptr;
+        if (config_.enable_broadphase && !broadphase_dirty_ && body_first_proxy_.size() == count) {
+            auto tree_query = [&](const AABB &qbox, auto &&visit) {
+                tree_.query(qbox, 0.0f, [&](std::uint32_t payload) {
+                    visit(static_cast<std::size_t>(proxies_[payload].body));
+                });
+            };
+            ccd_statistics_ = advance_continuous_impl(
+                motions, dt, config_.ccd, ccd_filter, ccd_impact,
+                &ccd_workspace_, stationary_changed, nonstatic_ptr, tree_query);
+        } else {
+            ccd_statistics_ = advance_continuous_impl(
+                motions, dt, config_.ccd, ccd_filter, ccd_impact,
+                &ccd_workspace_, stationary_changed, nonstatic_ptr);
+        }
         if (!config_.track_direct_field_writes) {
             for (std::size_t i : ccd_workspace_.active)
                 if (i < count)

@@ -8,7 +8,21 @@
 #include <utility>
 #include <vector>
 
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <xmmintrin.h>
+#endif
+
 namespace butter::core {
+
+inline void prefetch_read(const void *ptr) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(ptr, 0, 1);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_prefetch(static_cast<const char *>(ptr), _MM_HINT_T0);
+#else
+    (void)ptr;
+#endif
+}
 
 // Chunked O(1) pool allocator with pointer stability and full slot reuse.
 template <typename T>
@@ -63,7 +77,7 @@ class ObjectPool {
         const std::size_t bytes = block_capacity_ * sizeof(Slot);
         auto *raw = static_cast<Slot *>(allocator_->allocate(bytes, alignof(Slot)));
         blocks_.push_back(raw);
-        for (std::size_t i = 0; i < block_capacity_; ++i) {
+        for (std::size_t i = block_capacity_; i-- > 0;) {
             raw[i].next = free_head_;
             free_head_ = &raw[i];
         }

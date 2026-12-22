@@ -304,8 +304,9 @@ void build_contacts(float dt, bool emit_events, bool reuse_topology = true) {
     if (empty_graph) {
         unchanged = false;
     } else if (reusable) {
-        const bool sparse_stamps = !config_.track_direct_field_writes && nonstatic_slots_valid_ &&
-                                   contact_stamps_valid_ && contact_body_stamps_.size() == bodies_.size();
+        const bool sparse_stamps = (!config_.track_direct_field_writes || edit_registry_covers_sync_) &&
+                                   nonstatic_slots_valid_ && contact_stamps_valid_ &&
+                                   contact_body_stamps_.size() == bodies_.size();
         contact_body_stamps_.resize(bodies_.size());
         if (sparse_stamps) {
             auto check_slot = [&](std::size_t i) {
@@ -315,8 +316,12 @@ void build_contacts(float dt, bool emit_events, bool reuse_topology = true) {
                 stamp = {bodies_[i]->transform, hash};
             };
             for (std::size_t i : nonstatic_slots_) check_slot(i);
-            if (external_mutations_) {
+            if (!config_.track_direct_field_writes && external_mutations_) {
                 for (std::uint32_t s : external_mutations_->slots)
+                    if (s < bodies_.size() && bodies_[s]->is_static())
+                        check_slot(s);
+            } else if (config_.track_direct_field_writes) {
+                for (std::size_t s : dirty_bodies_)
                     if (s < bodies_.size() && bodies_[s]->is_static())
                         check_slot(s);
             }
@@ -491,11 +496,29 @@ void build_contacts(float dt, bool emit_events, bool reuse_topology = true) {
     };
 
     if (config_.enable_broadphase) {
-        for (std::size_t i = 0; !empty_graph && i < n; ++i) {
-            for (std::size_t j : neighbors_[i]) {
-                if (j <= i) continue;
+        if (!empty_graph && nonstatic_slots_valid_ && static_trigger_count_ == 0 &&
+            nonstatic_slots_.size() * 4 < n) {
+            sparse_pairs_.clear();
+            for (std::size_t i : nonstatic_slots_) {
+                if (i >= neighbors_.size()) continue;
+                for (std::size_t j : neighbors_[i]) {
+                    if (!bodies_[j]->is_static() && j <= i)
+                        continue;
+                    sparse_pairs_.emplace_back(std::min(i, j), std::max(i, j));
+                }
+            }
+            std::sort(sparse_pairs_.begin(), sparse_pairs_.end());
+            for (const auto &[ia, ib] : sparse_pairs_) {
                 ++step_statistics_.candidate_pairs;
-                process_pair(i, j);
+                process_pair(ia, ib);
+            }
+        } else {
+            for (std::size_t i = 0; !empty_graph && i < n; ++i) {
+                for (std::size_t j : neighbors_[i]) {
+                    if (j <= i) continue;
+                    ++step_statistics_.candidate_pairs;
+                    process_pair(i, j);
+                }
             }
         }
     } else {

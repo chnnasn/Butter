@@ -103,6 +103,17 @@ struct DistanceJoint {
     virtual float reaction_torque(float dt) const noexcept {
         return dt > 0.0f ? std::abs(last_torque_impulse) / dt : 0.0f;
     }
+    virtual std::uint8_t save_solver_state(float out[8]) const noexcept {
+        out[0] = last_impulse;
+        out[1] = last_torque_impulse;
+        return 2;
+    }
+    virtual void load_solver_state(const float *in, std::uint8_t count) noexcept {
+        if (count >= 2) {
+            last_impulse = in[0];
+            last_torque_impulse = in[1];
+        }
+    }
     DistanceJoint &set_break_force(float f) noexcept { break_force = std::max(0.0f, f); return *this; }
     DistanceJoint &set_break_torque(float t) noexcept { break_torque = std::max(0.0f, t); return *this; }
     DistanceJoint &set_max_damage(float d) noexcept { max_damage = std::max(0.0f, d); return *this; }
@@ -269,6 +280,23 @@ struct HingeJoint : DistanceJoint {
     }
     float reaction_torque(float dt) const noexcept override {
         return dt > 0.0f ? (std::abs(motor_impulse) + std::abs(lower_impulse) + std::abs(upper_impulse)) / dt : 0.0f;
+    }
+    std::uint8_t save_solver_state(float out[8]) const noexcept override {
+        out[0] = impulse.x;
+        out[1] = impulse.y;
+        out[2] = motor_impulse;
+        out[3] = lower_impulse;
+        out[4] = upper_impulse;
+        return 5;
+    }
+    void load_solver_state(const float *in, std::uint8_t count) noexcept override {
+        if (count >= 5) {
+            impulse.x = in[0];
+            impulse.y = in[1];
+            motor_impulse = in[2];
+            lower_impulse = in[3];
+            upper_impulse = in[4];
+        }
     }
 
     // Fluent configuration, matching the rest of the library's style. Changing
@@ -555,6 +583,23 @@ struct PrismaticJoint : DistanceJoint {
     float max_position_correction{0.2f};
     float perp_impulse{0}, rot_impulse{0}, motor_impulse{0};
     float lower_impulse{0}, upper_impulse{0};
+    std::uint8_t save_solver_state(float out[8]) const noexcept override {
+        out[0] = perp_impulse;
+        out[1] = rot_impulse;
+        out[2] = motor_impulse;
+        out[3] = lower_impulse;
+        out[4] = upper_impulse;
+        return 5;
+    }
+    void load_solver_state(const float *in, std::uint8_t count) noexcept override {
+        if (count >= 5) {
+            perp_impulse = in[0];
+            rot_impulse = in[1];
+            motor_impulse = in[2];
+            lower_impulse = in[3];
+            upper_impulse = in[4];
+        }
+    }
 
     PrismaticJoint &axis(Vec2 local_axis) {
         const float len = local_axis.length();
@@ -796,6 +841,19 @@ struct WeldJoint : DistanceJoint {
     float max_position_correction{0.2f};
     Vec2 linear_impulse{};
     float angular_impulse{0};
+    std::uint8_t save_solver_state(float out[8]) const noexcept override {
+        out[0] = linear_impulse.x;
+        out[1] = linear_impulse.y;
+        out[2] = angular_impulse;
+        return 3;
+    }
+    void load_solver_state(const float *in, std::uint8_t count) noexcept override {
+        if (count >= 3) {
+            linear_impulse.x = in[0];
+            linear_impulse.y = in[1];
+            angular_impulse = in[2];
+        }
+    }
 
     WeldJoint &softness(float hz, float damping = 0.7f) {
         stiffness_hz = std::max(0.0f, hz);
@@ -950,6 +1008,23 @@ struct WheelJoint : DistanceJoint {
     float max_position_correction{0.2f};
     float perp_impulse{0}, spring_impulse{0}, motor_impulse{0};
     float lower_impulse{0}, upper_impulse{0};
+    std::uint8_t save_solver_state(float out[8]) const noexcept override {
+        out[0] = perp_impulse;
+        out[1] = spring_impulse;
+        out[2] = motor_impulse;
+        out[3] = lower_impulse;
+        out[4] = upper_impulse;
+        return 5;
+    }
+    void load_solver_state(const float *in, std::uint8_t count) noexcept override {
+        if (count >= 5) {
+            perp_impulse = in[0];
+            spring_impulse = in[1];
+            motor_impulse = in[2];
+            lower_impulse = in[3];
+            upper_impulse = in[4];
+        }
+    }
 
     WheelJoint &axis(Vec2 local_axis) {
         const float len = local_axis.length();

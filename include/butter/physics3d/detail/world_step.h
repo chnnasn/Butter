@@ -216,7 +216,16 @@ bool advance_positions_with_ccd(float dt) {
     }
     const auto t0 = detail_clock();
 
-    if (std::none_of(bodies_.begin(), bodies_.end(), [&](const auto &p) { return ccd_eligible(*p); })) {
+    bool any_ccd_eligible = false;
+    if (nonstatic_slots_valid_) {
+        for (std::size_t i : nonstatic_slots_) {
+            if (ccd_eligible(*bodies_[i])) { any_ccd_eligible = true; break; }
+        }
+    } else {
+        any_ccd_eligible = std::any_of(bodies_.begin(), bodies_.end(),
+                                       [&](const auto &p) { return ccd_eligible(*p); });
+    }
+    if (!any_ccd_eligible) {
         integrate_positions(dt);
         return false;
     }
@@ -227,14 +236,8 @@ bool advance_positions_with_ccd(float dt) {
     AABB centers = AABB::empty();
     double energy2 = 0.0;
     bool partition = config_.enable_broadphase && !on_pre_solve && !contact_filter;
-    for (std::size_t i = 0; i < n; ++i) {
+    auto collect_member = [&](std::size_t i) {
         const Body &body = *bodies_[i];
-        if (body.is_static()) {
-            if (ccd_static_count_ < ccd_static_proxies_.size())
-                ccd_static_proxies_[ccd_static_count_].first = i;
-            ++ccd_static_count_;
-            continue;
-        }
         ccd_members_.push_back(i);
         centers.encapsulate(body.center_of_mass());
         // A moving prescribed body can inject energy without a finite mass bound.
@@ -247,6 +250,28 @@ bool advance_positions_with_ccd(float dt) {
         if (body.material.restitution > 1.0f) partition = false;
         for (const auto &f : body.fixtures)
             if (f && f->material.restitution > 1.0f) partition = false;
+    };
+    if (nonstatic_slots_valid_) {
+        ccd_static_count_ = n >= nonstatic_slots_.size() ? (n - nonstatic_slots_.size()) : 0;
+        for (std::size_t i : nonstatic_slots_)
+            collect_member(i);
+        if (ccd_static_count_ > 0 && ccd_static_count_ <= ccd_static_proxies_.size()) {
+            std::size_t found = 0;
+            for (std::size_t i = 0; i < n && found < ccd_static_count_; ++i)
+                if (bodies_[i]->is_static())
+                    ccd_static_proxies_[found++].first = i;
+        }
+    } else {
+        for (std::size_t i = 0; i < n; ++i) {
+            const Body &body = *bodies_[i];
+            if (body.is_static()) {
+                if (ccd_static_count_ < ccd_static_proxies_.size())
+                    ccd_static_proxies_[ccd_static_count_].first = i;
+                ++ccd_static_count_;
+                continue;
+            }
+            collect_member(i);
+        }
     }
     if (config_.enable_broadphase) {
         if (ccd_static_count_ <= ccd_static_proxies_.size()) {

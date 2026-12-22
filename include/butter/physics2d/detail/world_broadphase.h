@@ -4,7 +4,22 @@
 
     friend class BodyBuilder;
     Config config_;
-    std::vector<std::unique_ptr<Body>> bodies_;
+    struct BodyDeleter {
+        core::ObjectPool<Body> *pool{};
+        void operator()(Body *p) const noexcept {
+            if (!p) return;
+            if (pool) pool->destroy(p);
+            else delete p;
+        }
+    };
+    using BodyPtr = std::unique_ptr<Body, BodyDeleter>;
+    std::unique_ptr<core::ObjectPool<Body>> body_pool_;
+    std::vector<BodyPtr> bodies_;
+    BodyPtr allocate_body() {
+        if (!body_pool_)
+            body_pool_ = std::make_unique<core::ObjectPool<Body>>(256);
+        return BodyPtr(body_pool_->create(), BodyDeleter{body_pool_.get()});
+    }
     struct Identity { Body *body{}; std::uint64_t generation{}; };
     std::vector<Identity> identities_;
     std::vector<std::uint32_t> free_identities_;
@@ -215,6 +230,12 @@
     mutable bool all_bodies_static_{false};
     mutable std::vector<std::uint32_t> nonstatic_slots_;
     mutable bool nonstatic_slots_valid_{false};
+    mutable std::size_t static_event_body_count_{0};
+    mutable bool edit_registry_covers_sync_{false};
+    mutable bool edit_states_full_dirty_{true};
+    mutable std::vector<std::uint32_t> sync_inspect_stamp_;
+    mutable std::uint32_t sync_inspect_epoch_{0};
+    mutable std::vector<std::pair<std::size_t, std::size_t>> sparse_pairs_;
     mutable std::vector<std::uint32_t> body_first_proxy_;
     // Last state each body was filed under. These snapshots are what make a
     // direct public field write detectable without recomputing every AABB: the
@@ -649,14 +670,18 @@
         obstacles_dirty_ = true;
         static_bvh_dirty_ = true;
         nonstatic_slots_.clear();
+        static_event_body_count_ = 0;
         all_bodies_static_ = count > 0;
         for (std::size_t i = 0; i < count; ++i) {
             if (bodies_[i]->type != BodyType::Static) {
                 nonstatic_slots_.push_back(static_cast<std::uint32_t>(i));
                 all_bodies_static_ = false;
+            } else if (!bodies_[i]->use_default_shape || bodies_[i]->trigger) {
+                ++static_event_body_count_;
             }
         }
         nonstatic_slots_valid_ = true;
+        edit_registry_covers_sync_ = false;
         obstacle_dirty_slots_.clear();
         engine_mutations_.clear();
     }
@@ -747,6 +772,30 @@
                 if (s < count)
                     inspect_slot(s);
             engine_mutations_.clear();
+        } else if (!force && nonstatic_slots_valid_ && edit_registry_covers_sync_ &&
+                   !on_contact && !on_trigger && !on_pre_solve && !on_post_solve &&
+                   !contact_filter && !on_joint_break) {
+            if (sync_inspect_stamp_.size() != count) {
+                sync_inspect_stamp_.assign(count, 0);
+                sync_inspect_epoch_ = 0;
+            }
+            if (++sync_inspect_epoch_ == 0) {
+                std::fill(sync_inspect_stamp_.begin(), sync_inspect_stamp_.end(), 0);
+                ++sync_inspect_epoch_;
+            }
+            const std::uint32_t mark = sync_inspect_epoch_;
+            for (std::uint32_t s : nonstatic_slots_) {
+                if (s < count && sync_inspect_stamp_[s] != mark) {
+                    sync_inspect_stamp_[s] = mark;
+                    inspect_slot(s);
+                }
+            }
+            for (std::size_t s : dirty_bodies_) {
+                if (s < count && sync_inspect_stamp_[s] != mark) {
+                    sync_inspect_stamp_[s] = mark;
+                    inspect_slot(s);
+                }
+            }
         } else {
             for (std::size_t i = 0; i < count; ++i)
                 inspect_slot(i);
@@ -780,6 +829,23 @@
     // flat list used: ascending i, then ascending j.
     template <class Visitor> void for_each_candidate_pair(Visitor &&visit) const {
         sync_broadphase();
+        if (broadphase_candidate_count_ == 0)
+            return;
+        if (nonstatic_slots_valid_ && nonstatic_slots_.size() * 4 < neighbors_.size()) {
+            sparse_pairs_.clear();
+            for (std::uint32_t i : nonstatic_slots_) {
+                if (i >= neighbors_.size()) continue;
+                for (std::size_t j : neighbors_[i]) {
+                    if (bodies_[j]->type != BodyType::Static && j <= i)
+                        continue;
+                    sparse_pairs_.emplace_back(std::min<std::size_t>(i, j), std::max<std::size_t>(i, j));
+                }
+            }
+            std::sort(sparse_pairs_.begin(), sparse_pairs_.end());
+            for (const auto &[a, b] : sparse_pairs_)
+                visit(a, b);
+            return;
+        }
         for (std::size_t i = 0; i < neighbors_.size(); ++i)
             for (std::size_t j : neighbors_[i])
                 if (j > i)
@@ -982,7 +1048,7 @@
         });
         return found;
     }
-    Body &add_body(std::unique_ptr<Body> body) {
+    Body &add_body(BodyPtr body) {
         require_unlocked();
         const std::size_t index = bodies_.size();
         Body &ref = *body;
@@ -994,20 +1060,26 @@
         dynamic_bodies_dirty_ = true;
         if (ref.type == BodyType::Static) {
             static_bvh_dirty_ = true;
+            if (!ref.use_default_shape || ref.trigger)
+                ++static_event_body_count_;
         } else {
             all_bodies_static_ = false;
             if (nonstatic_slots_valid_)
                 nonstatic_slots_.push_back(static_cast<std::uint32_t>(index));
         }
+        edit_states_full_dirty_ = true;
+        edit_registry_covers_sync_ = false;
         if (!world_identity_)
             world_identity_ = std::make_unique<std::uint64_t>(next_world_identity_.fetch_add(1));
+        if (static_cast<std::uint32_t>(++generation_counter_) == 0u)
+            ++generation_counter_;
         if (free_identities_.empty()) {
             ref.identity_slot = std::uint32_t(identities_.size());
-            identities_.push_back({&ref, ++generation_counter_});
+            identities_.push_back({&ref, generation_counter_});
         } else {
             ref.identity_slot = free_identities_.back();
             free_identities_.pop_back();
-            identities_[ref.identity_slot] = {&ref, ++generation_counter_};
+            identities_[ref.identity_slot] = {&ref, generation_counter_};
         }
         // Appending needs an entry in every per-slot view, but only this body's
         // proxies and candidate list have to be derived: a world that creates

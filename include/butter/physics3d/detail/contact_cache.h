@@ -147,6 +147,13 @@ class ContactCache {
     void prune_stale(std::uint64_t current_epoch, std::uint64_t max_age = 2) {
         erase_if([&](const ContactKey &, const CachedContact &c) { return current_epoch > c.last_epoch + max_age; });
     }
+    template <class Visitor>
+    void each(Visitor &&visitor) const {
+        for (const Slot &slot : slots_) {
+            if (slot.state == Occupied)
+                visitor(slot.key, slot.value);
+        }
+    }
 
   private:
     static std::uint64_t hash_key(const ContactKey &k) noexcept {
