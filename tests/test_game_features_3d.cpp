@@ -94,6 +94,32 @@ void case_char3d_moving_platform() {
     assert(cc.position.x > 1.0f);
 }
 
+void case_char3d_destroyed_moving_platform() {
+    World world;
+    auto &plat = world.create_body().kinematic().at(0, 0, 0).box(3.0f, 0.25f, 3.0f).build();
+    auto cc = CharacterController::create().at(0, 1.3f, 0).capsule(0.35f, 1.8f).build();
+    auto r1 = cc.move(world, {0, -0.3f, 0});
+    assert(r1.grounded && r1.ground_body == &plat && cc.ground_body_id == world.id(plat));
+
+    plat.transform.position.x += 1.2f;
+    world.step(1.0f / 60.0f);
+    cc.move(world, {0, -0.05f, 0});
+    assert(cc.position.x > 1.0f);
+    const float prev_x = cc.position.x;
+
+    // Destroy the platform and reuse its identity slot with a distant decoy body.
+    world.destroy_body(plat);
+    auto &decoy = world.create_body().kinematic().at(100.0f, 0.0f, 0.0f).box(3.0f, 0.25f, 3.0f).build();
+    (void)decoy;
+    world.step(1.0f / 60.0f);
+
+    // Must NOT dereference the destroyed platform or follow the reused slot's decoy.
+    auto r2 = cc.move(world, {0.0f, -0.1f, 0.0f});
+    assert(!r2.grounded && r2.ground_body == nullptr);
+    assert(cc.ground_body == nullptr && !cc.ground_body_id.valid());
+    assert(std::abs(cc.position.x - prev_x) < 0.05f);
+}
+
 void case_char3d_penetration_recovery() {
     World world;
     world.create_body().static_body().at(0, 0, 0).box(1.0f, 1.0f, 1.0f).build();
@@ -234,6 +260,7 @@ int main(int argc, char **argv) {
         {"char3d_builder_and_ground", case_char3d_builder_and_ground},
         {"char3d_slope_and_step", case_char3d_slope_and_step},
         {"char3d_moving_platform", case_char3d_moving_platform},
+        {"char3d_destroyed_moving_platform", case_char3d_destroyed_moving_platform},
         {"char3d_penetration_recovery", case_char3d_penetration_recovery},
         {"char3d_dynamic_push", case_char3d_dynamic_push},
         {"char3d_crouch_resize", case_char3d_crouch_resize},

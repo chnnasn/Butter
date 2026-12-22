@@ -25,8 +25,11 @@ struct CharacterController {
     bool follow_moving_platforms{true};
     bool climbing{false};
 
-    // Previous-step moving platform state.
+    // Previous-step moving platform state (validated via World::BodyId;
+    // `ground_body` is a non-owning reflection of the last move result and is
+    // never dereferenced across frames).
     const Body *ground_body{nullptr};
+    World::BodyId ground_body_id{};
     Transform last_ground_transform{};
 
     struct Result {
@@ -99,10 +102,17 @@ struct CharacterController {
         };
 
         Vec3 platform_delta{};
-        if (follow_moving_platforms && ground_body && !climbing) {
-            const Vec3 local = inv_transform_point(last_ground_transform, position);
-            const Vec3 carried = transform_point(ground_body->transform, local);
-            platform_delta = carried - position;
+        if (follow_moving_platforms && ground_body && ground_body_id.valid() && !climbing) {
+            if (const Body *tracked = world.body(ground_body_id)) {
+                const Vec3 local = inv_transform_point(last_ground_transform, position);
+                const Vec3 carried = transform_point(tracked->transform, local);
+                platform_delta = carried - position;
+            } else {
+                ground_body = nullptr;
+                ground_body_id = {};
+            }
+        } else if (!ground_body) {
+            ground_body_id = {};
         }
 
         const Vec3 start_pos = position;
@@ -161,15 +171,11 @@ struct CharacterController {
                 Vec3 n = hit->normal;
 
                 if (push_strength > 0.0f) {
-                    const auto nearby = queries.query_aabb({hit->point - Vec3{0.1f, 0.1f, 0.1f},
-                                                            hit->point + Vec3{0.1f, 0.1f, 0.1f}});
-                    for (Body *cand : nearby) {
-                        if (cand && cand->slot == hit->body_index && cand->type == BodyType::Dynamic &&
-                            cand->inverse_mass > 0.0f) {
+                    if (Body *cand = world.body_at(hit->body_index)) {
+                        if (cand->type == BodyType::Dynamic && cand->inverse_mass > 0.0f) {
                             const float closing = -remaining.dot(n);
                             if (closing > 0.0f)
                                 cand->apply_impulse(-n * (closing * push_strength));
-                            break;
                         }
                     }
                 }
@@ -212,18 +218,12 @@ struct CharacterController {
                 result.ground_normal = result.grounded ? floor->normal : Vec3{};
                 if (result.grounded) {
                     pos += probe * travel(*floor, probe);
-                    const auto nearby = queries.query_aabb({floor->point - Vec3{0.1f, 0.1f, 0.1f},
-                                                            floor->point + Vec3{0.1f, 0.1f, 0.1f}});
-                    for (Body *cand : nearby) {
-                        if (cand && cand->slot == floor->body_index) {
-                            result.ground_body = cand;
-                            break;
-                        }
-                    }
+                    result.ground_body = world.body_at(floor->body_index);
                 }
             }
         });
         ground_body = result.ground_body;
+        ground_body_id = ground_body ? world.id(*ground_body) : World::BodyId{};
         if (ground_body)
             last_ground_transform = ground_body->transform;
         result.displacement = pos - start_pos;

@@ -130,6 +130,32 @@ void case_char2d_moving_platform() {
     assert(cc.position.x > 1.2f);
 }
 
+void case_char2d_destroyed_moving_platform() {
+    World world;
+    auto &plat = world.create_body().kinematic().at(0, 0).box(3.0f, 0.25f).build();
+    auto cc = CharacterController2D::create().at(0, 1.05f).capsule(0.3f, 1.4f).build();
+    auto r1 = cc.move(world, {0, -0.3f});
+    assert(r1.grounded && r1.ground_body == &plat && cc.ground_body_id == world.id(plat));
+
+    plat.transform.position.x += 1.5f;
+    world.step(1.0f / 60.0f);
+    cc.move(world, {0, -0.05f});
+    assert(cc.position.x > 1.2f);
+    const float prev_x = cc.position.x;
+
+    // Destroy the platform and reuse its identity slot with a distant decoy body.
+    world.destroy_body(plat);
+    auto &decoy = world.create_body().kinematic().at(100.0f, 0.0f).box(3.0f, 0.25f).build();
+    (void)decoy;
+    world.step(1.0f / 60.0f);
+
+    // Must NOT dereference the destroyed platform or follow the reused slot's decoy.
+    auto r2 = cc.move(world, {0.0f, -0.1f});
+    assert(!r2.grounded && r2.ground_body == nullptr);
+    assert(cc.ground_body == nullptr && !cc.ground_body_id.valid());
+    assert(std::abs(cc.position.x - prev_x) < 0.05f);
+}
+
 void case_char2d_one_way_platform() {
     World world;
     auto &plat = world.create_body().static_body().at(0, 2.0f).box(4.0f, 0.1f).build();
@@ -323,6 +349,7 @@ int main(int argc, char **argv) {
         {"char2d_slope_limit", case_char2d_slope_limit},
         {"char2d_step_climb", case_char2d_step_climb},
         {"char2d_moving_platform", case_char2d_moving_platform},
+        {"char2d_destroyed_moving_platform", case_char2d_destroyed_moving_platform},
         {"char2d_one_way_platform", case_char2d_one_way_platform},
         {"char2d_crouch_resize", case_char2d_crouch_resize},
         {"char2d_penetration_recovery", case_char2d_penetration_recovery},

@@ -48,14 +48,14 @@ butter_add_case_suite(test_jobs_multithread test_jobs_multithread.cpp
 butter_add_case_suite(test_game_features_2d test_game_features_2d.cpp
     material_combine_all_modes material_ice_low_friction collision_matrix_layers
     collision_matrix_pair_ignore query_filter_builder char2d_ground_and_walk
-    char2d_slope_limit char2d_step_climb char2d_moving_platform char2d_one_way_platform
+    char2d_slope_limit char2d_step_climb char2d_moving_platform char2d_destroyed_moving_platform char2d_one_way_platform
     char2d_crouch_resize char2d_penetration_recovery char2d_dynamic_push tilemap_greedy_merge
     tilemap_world_build effector_platform_one_way effector_surface_conveyor effector_area_wind
     effector_point_attractor effector_buoyancy_float queries_2d_non_alloc_and_casts breakable_joint_2d)
 
 butter_add_case_suite(test_game_features_3d test_game_features_3d.cpp
     material3d_combine_modes collision_matrix_3d static_bvh3d_vs_dynamic_tree
-    char3d_builder_and_ground char3d_slope_and_step char3d_moving_platform
+    char3d_builder_and_ground char3d_slope_and_step char3d_moving_platform char3d_destroyed_moving_platform
     char3d_penetration_recovery char3d_dynamic_push char3d_crouch_resize
     char3d_custom_up_gravity char3d_climbing_mode char3d_pair_resolution
     query3d_raycast_any query3d_raycast_all_non_alloc query3d_sphere_cast
@@ -64,11 +64,14 @@ butter_add_case_suite(test_game_features_3d test_game_features_3d.cpp
 
 butter_add_case_suite(test_tools_snapshots test_tools_snapshots.cpp
     snapshot_2d_transform snapshot_2d_simulation snapshot_2d_rollback_exact
+    snapshot_2d_lifecycle_mismatch_atomic snapshot_2d_checksum_and_joints_contacts
     snapshot_3d_transform snapshot_3d_simulation snapshot_3d_rollback_exact
+    snapshot_3d_lifecycle_mismatch_atomic snapshot_3d_checksum_and_joints_contacts
     rollback_buffer_2d_rewind rollback_buffer_3d_rewind determinism_2d_level1_repeat
     determinism_3d_level1_repeat recorder_2d_record_and_diff recorder_3d_record_and_diff
     debug_draw_2d_all_flags debug_draw_3d_all_flags audit_world_2d_clean_and_nan
-    audit_world_3d_clean_and_nan deferred_command_queue_2d deferred_command_queue_3d)
+    audit_world_3d_clean_and_nan deferred_command_queue_2d deferred_command_queue_3d
+    static_incremental_sync_2d static_incremental_sync_3d)
 
 butter_add_case_suite(test_extensions test_extensions.cpp
     buoyancy_3d_floating_box buoyancy_3d_flow_and_drag wind_field_3d
@@ -88,8 +91,10 @@ if(TARGET butter_c)
     endif()
     foreach(case_name
             c_api_version c_api_world2d_lifecycle_and_fall c_api_world2d_raycast
-            c_api_world2d_snapshot_rollback c_api_world3d_lifecycle_and_fall
-            c_api_world3d_raycast c_api_world3d_snapshot_rollback c_api_stats_and_destroy)
+            c_api_world2d_snapshot_rollback c_api_world2d_stale_handle_generation
+            c_api_world3d_lifecycle_and_fall c_api_world3d_raycast
+            c_api_world3d_snapshot_rollback c_api_world3d_stale_handle_generation
+            c_api_stats_and_destroy)
         add_test(NAME test_c_api.${case_name} COMMAND test_c_api --case ${case_name})
     endforeach()
 endif()

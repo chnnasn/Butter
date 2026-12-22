@@ -28,8 +28,11 @@ struct CharacterController2D {
     // Optional predicate identifying one-way platform bodies/fixtures.
     std::function<bool(const Body &, const Fixture *)> is_one_way;
 
-    // Platform tracking state from previous move.
+    // Platform tracking state from previous move (validated via World::BodyId;
+    // `ground_body` is a non-owning reflection of the last move result and is
+    // never dereferenced across frames).
     const Body *ground_body{nullptr};
+    World::BodyId ground_body_id{};
     Vec2 last_ground_position{};
 
     struct Result {
@@ -84,10 +87,17 @@ struct CharacterController2D {
         const Shape shape = Capsule{capsule.radius - skin, capsule.half_length};
         const float capsule_angle = std::atan2(-up.x, up.y);
 
-        // Follow moving platform displacement before player displacement.
+        // Follow moving platform displacement using world-validated generational handle.
         Vec2 platform_delta{};
-        if (follow_moving_platforms && ground_body) {
-            platform_delta = ground_body->transform.position - last_ground_position;
+        if (follow_moving_platforms && ground_body && ground_body_id.valid()) {
+            if (const Body *tracked = world.body(ground_body_id)) {
+                platform_delta = tracked->transform.position - last_ground_position;
+            } else {
+                ground_body = nullptr;
+                ground_body_id = {};
+            }
+        } else if (!ground_body) {
+            ground_body_id = {};
         }
         const Vec2 start_pos = position;
         Vec2 pos = position;
@@ -168,18 +178,14 @@ struct CharacterController2D {
                 const float up_dot = n.dot(up);
 
                 // Push dynamic body if enabled.
-                if (push_strength > 0.0f && hit->body_index < world.body_count()) {
-                    const auto nearby = queries.query_aabb({hit->point - Vec2{0.05f, 0.05f},
-                                                            hit->point + Vec2{0.05f, 0.05f}});
-                    for (Body *cand : nearby) {
-                        if (cand && cand->slot == hit->body_index && cand->type == BodyType::Dynamic &&
-                            cand->inverse_mass > 0.0f) {
+                if (push_strength > 0.0f) {
+                    if (Body *cand = world.body_at(hit->body_index)) {
+                        if (cand->type == BodyType::Dynamic && cand->inverse_mass > 0.0f) {
                             const float closing = -remaining.dot(n);
                             if (closing > 0.0f) {
                                 cand->wake();
                                 cand->velocity -= n * (closing * push_strength * cand->inverse_mass);
                             }
-                            break;
                         }
                     }
                 }
@@ -223,14 +229,7 @@ struct CharacterController2D {
                     result.grounded = true;
                     result.ground_normal = floor->normal;
                     pos += probe * travel(*floor, probe);
-                    const auto nearby = queries.query_aabb({floor->point - Vec2{0.05f, 0.05f},
-                                                            floor->point + Vec2{0.05f, 0.05f}});
-                    for (Body *cand : nearby) {
-                        if (cand && cand->slot == floor->body_index) {
-                            result.ground_body = cand;
-                            break;
-                        }
-                    }
+                    result.ground_body = world.body_at(floor->body_index);
                 } else {
                     result.grounded = false;
                     result.ground_normal = {};
@@ -240,6 +239,7 @@ struct CharacterController2D {
         });
 
         ground_body = result.ground_body;
+        ground_body_id = ground_body ? world.id(*ground_body) : World::BodyId{};
         if (ground_body)
             last_ground_position = ground_body->transform.position;
 
